@@ -64,7 +64,9 @@ async fn trim(tx: &Transaction<'_>, key: &str, target: u32) -> Result<()> {
 async fn capacity(tx: &Transaction<'_>, key: &str, idle: u32, config: &PoolConfig) -> Result<u32> {
     // Allow the build timeout for replacement, bounded by half the spare's lifetime.
     let replacement_seconds = (config.idle_ttl_seconds / 2).min(120);
-    let row = tx.query_one("SELECT count(*) FILTER (WHERE pool_key = $1 AND expires_at > clock_timestamp() AND (status = 'starting' OR (status = 'ready' AND expires_at > clock_timestamp() + make_interval(secs => $2)))) AS available, count(*) FILTER (WHERE pool_key = $1) AS occupied, count(*) AS fleet, count(*) FILTER (WHERE status = 'starting') AS starting FROM durable_actors_spares WHERE status IN ('ready', 'starting') OR (status = 'retiring' AND host_id IS NULL AND handle IS NOT NULL)", &[&key, &f64::from(replacement_seconds)]).await?;
+    // Backoff rows exist only for current pools, so ready spares of replaced images, kept while
+    // their successors fill, do not take the fleet budget those successors need.
+    let row = tx.query_one("SELECT count(*) FILTER (WHERE pool_key = $1 AND expires_at > clock_timestamp() AND (status = 'starting' OR (status = 'ready' AND expires_at > clock_timestamp() + make_interval(secs => $2)))) AS available, count(*) FILTER (WHERE pool_key = $1) AS occupied, count(*) FILTER (WHERE status != 'ready' OR pool_key IN (SELECT pool_key FROM durable_actors_pool_backoffs)) AS fleet, count(*) FILTER (WHERE status = 'starting') AS starting FROM durable_actors_spares WHERE status IN ('ready', 'starting') OR (status = 'retiring' AND host_id IS NULL AND handle IS NOT NULL)", &[&key, &f64::from(replacement_seconds)]).await?;
     let remaining = |limit: u32, field| {
         limit.saturating_sub(row.get::<_, i64>(field).min(i64::from(u32::MAX)) as u32)
     };

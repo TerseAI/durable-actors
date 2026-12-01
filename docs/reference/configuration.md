@@ -82,7 +82,7 @@ A process with `DURABLE_ACTORS_PROCESS_ROLE=socket_edge` serves `/v1/socket` and
 
 ### Spare pools across releases
 
-Spare pools are keyed by runtime image, so a release that changes the image starts new, empty pools. The pool manager keeps the previous image's ready spares while the new pools fill and for 5 minutes after they reach 90% of their target, so control planes still on the previous release keep claiming them. A starting control plane reports unready on `/readyz` while previous-image spares remain and its own pools are below 90%, for at most 3 minutes; use `/readyz` as its readiness probe and `/healthz` for liveness.
+Spare pools are keyed by runtime image, so a release that changes the image starts new, empty pools. The pool manager keeps the previous image's ready spares while the new pools fill and for 5 minutes after they reach 90% of their target, so control planes still on the previous release keep claiming them; they do not count against `DURABLE_ACTORS_SPARE_FLEET_MAX` meanwhile. A starting control plane reports unready on `/readyz` while previous-image spares remain and its own pools are below 90%, for at most 3 minutes; use `/readyz` as its readiness probe and `/healthz` for liveness.
 
 ## Organization actor limits
 

@@ -16,14 +16,16 @@ impl SparePool {
                 () = stop.cancelled() => return,
                 _ = interval.tick() => {},
             }
-            if self.started.elapsed() >= WARMUP_LIMIT {
-                warn!(
-                    event = "spare_pool_warmup_timeout",
-                    "serving before spare pools are warm"
-                );
-                self.warm_at.get_or_init(Instant::now);
-            } else {
-                report(self.note_warmth(registry.as_ref()).await);
+            let remaining = WARMUP_LIMIT.saturating_sub(self.started.elapsed());
+            match tokio::time::timeout(remaining, self.note_warmth(registry.as_ref())).await {
+                Ok(result) => report(result),
+                Err(_) => {
+                    warn!(
+                        event = "spare_pool_warmup_timeout",
+                        "serving before spare pools are warm"
+                    );
+                    self.warm_at.get_or_init(Instant::now);
+                }
             }
         }
     }

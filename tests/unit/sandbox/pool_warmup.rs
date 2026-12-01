@@ -8,10 +8,11 @@ use crate::{
 async fn replaced_image_spares_outlive_the_new_pool_warmup_and_grace() -> Result<()> {
     with_postgres(async |fixture| {
         let database = PostgresDatabase::connect(&fixture.url).await?;
-        let pool = pool(database.clone());
+        let pool = pool(database.clone(), 1);
         let registry = registry("im-new").await?;
         let old = publish(&pool, "im-old").await?;
         let builds = pool.reconcile(&registry).await?;
+        assert_eq!(builds.len(), 1);
         assert!(!pool.serving_ready());
         assert!(pool.store.retiring().await?.is_empty());
         for build in builds {
@@ -20,7 +21,7 @@ async fn replaced_image_spares_outlive_the_new_pool_warmup_and_grace() -> Result
         pool.reconcile(&registry).await?;
         assert!(pool.serving_ready());
         assert!(pool.store.retiring().await?.is_empty());
-        let after_grace = self::pool(database);
+        let after_grace = self::pool(database, 1);
         after_grace
             .warm_at
             .set(std::time::Instant::now().checked_sub(STALE_GRACE).unwrap())
@@ -36,7 +37,7 @@ async fn replaced_image_spares_outlive_the_new_pool_warmup_and_grace() -> Result
 async fn control_planes_wait_for_pools_that_replace_old_images() -> Result<()> {
     with_postgres(async |fixture| {
         let database = PostgresDatabase::connect(&fixture.url).await?;
-        let pool = pool(database.clone());
+        let pool = pool(database.clone(), 64);
         let registry = registry("im-new").await?;
         publish(&pool, "im-old").await?;
         pool.note_warmth(&registry).await?;
@@ -52,7 +53,7 @@ async fn control_planes_wait_for_pools_that_replace_old_images() -> Result<()> {
 #[tokio::test]
 async fn control_planes_serve_from_a_drained_pool_outside_rollouts() -> Result<()> {
     with_postgres(async |fixture| {
-        let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
+        let pool = pool(PostgresDatabase::connect(&fixture.url).await?, 64);
         pool.note_warmth(&registry("im").await?).await?;
         assert!(pool.serving_ready());
         Ok(())
@@ -60,7 +61,7 @@ async fn control_planes_serve_from_a_drained_pool_outside_rollouts() -> Result<(
     .await
 }
 
-fn pool(database: PostgresDatabase) -> Arc<SparePool> {
+fn pool(database: PostgresDatabase, fleet_maximum: u32) -> Arc<SparePool> {
     SparePool::new(
         database,
         Arc::new(crate::sandbox::testing::UnusedSandboxProvider),
@@ -68,7 +69,7 @@ fn pool(database: PostgresDatabase) -> Arc<SparePool> {
             otlp_endpoint: None,
             control_plane_url: None,
             kind: SpareKind::Actor,
-            fleet_maximum: 64,
+            fleet_maximum,
             max_starting: 8,
             idle_ttl_seconds: 600,
             refill_interval: Duration::from_secs(1),
