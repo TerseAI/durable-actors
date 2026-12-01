@@ -17,6 +17,7 @@ use super::{
     admin::{AdminService, HostLaunchSpec},
     contracts::PublicActorContract,
     service::{ControlPlaneService, TargetResolutionTimings},
+    socket_gateway::{EdgeSocketEvent, SocketEventReply},
 };
 
 #[derive(Clone)]
@@ -31,7 +32,7 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
     let gateway = invocations
         .gateway
         .clone()
-        .map(|gateway| gateway.router(invocations.clone()))
+        .map(|gateway| gateway.router(std::sync::Arc::new(invocations.clone())))
         .unwrap_or_default();
     let hosts = invocations.host_client();
     Router::new()
@@ -64,6 +65,7 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
             "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/find-websocket",
             post(find_websocket),
         )
+        .route("/v1/internal/socket-events", post(edge_socket_event))
         .layer(DefaultBodyLimit::max(MAX_CONTROL_PLANE_MESSAGE_BYTES))
         .with_state(PublicApiState {
             invocations,
@@ -205,6 +207,44 @@ async fn find_websocket(
         .issue_socket(grant, &gateway.origin)
         .map_err(ApiError::internal)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(issued)).into_response())
+}
+
+/// Runs a socket event that a socket edge received, as a gateway runs its own.
+async fn edge_socket_event(
+    State(state): State<PublicApiState>,
+    headers: HeaderMap,
+    request: Result<Json<EdgeSocketEvent>, JsonRejection>,
+) -> Result<Json<SocketEventReply>, ApiError> {
+    authorized_admin(&state.admin, &headers)?;
+    let Json(EdgeSocketEvent {
+        home_region,
+        invocation,
+    }) = request.map_err(ApiError::json)?;
+    invocation.actor.validate().map_err(ApiError::bad_request)?;
+    state
+        .invocations
+        .validate_home_region(home_region.as_deref())
+        .map_err(ApiError::assignment)?;
+    let gateway =
+        state.invocations.gateway.as_ref().ok_or_else(|| {
+            ApiError::internal(anyhow::anyhow!("socket gateway is not configured"))
+        })?;
+    let (actor, event) = (invocation.actor.clone(), invocation.event.clone());
+    let dispatched = gateway
+        .connections
+        .dispatch(&state.invocations, home_region.as_deref(), invocation)
+        .await;
+    Ok(Json(match dispatched {
+        Ok(effects) => {
+            state
+                .invocations
+                .log_committed_socket_message(&actor, &event);
+            SocketEventReply::Completed { effects }
+        }
+        Err(error) => SocketEventReply::Failed {
+            message: format!("{error:#}"),
+        },
+    }))
 }
 
 #[derive(Deserialize, Serialize)]

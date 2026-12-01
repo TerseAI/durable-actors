@@ -30,6 +30,14 @@ pub(crate) struct SocketEventRequest {
     pub invocation: ActorSocketInvocation,
 }
 
+/// A socket event a socket edge hands to the control plane.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct EdgeSocketEvent {
+    #[serde(default)]
+    pub home_region: Option<String>,
+    pub invocation: ActorSocketInvocation,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum SocketEventReply {
@@ -111,7 +119,7 @@ impl SocketGateway {
     async fn target(
         &self,
         service: &ControlPlaneService,
-        ticket: &SocketTicket,
+        home_region: Option<&str>,
         invocation: &ActorSocketInvocation,
         started: Instant,
     ) -> Result<ActorTarget> {
@@ -122,13 +130,7 @@ impl SocketGateway {
             routing_ms: started.elapsed().as_secs_f64() * 1000.0,
         };
         service
-            .resolve_actor_route(
-                &ticket.actor,
-                ticket.home_region.as_deref(),
-                None,
-                None,
-                Some(&operation),
-            )
+            .resolve_actor_route(&invocation.actor, home_region, None, None, Some(&operation))
             .await
     }
 
@@ -141,10 +143,10 @@ impl SocketGateway {
         service.routes.remove(actor, &target.identity).await;
     }
 
-    async fn dispatch(
+    pub(super) async fn dispatch(
         &self,
         service: &ControlPlaneService,
-        ticket: &SocketTicket,
+        home_region: Option<&str>,
         invocation: ActorSocketInvocation,
     ) -> Result<Vec<ActorSocketEffect>> {
         let started = Instant::now();
@@ -158,7 +160,7 @@ impl SocketGateway {
             );
             let target = tokio::time::timeout_at(
                 retry_deadline,
-                self.target(service, ticket, &invocation, started),
+                self.target(service, home_region, &invocation, started),
             )
             .await
             .context("actor remained unavailable during socket handoff")?;
@@ -173,7 +175,7 @@ impl SocketGateway {
             if target.host_state == HostState::Cold {
                 host_state = HostState::Cold;
             }
-            let actor = &ticket.actor;
+            let actor = &invocation.actor;
             let url = format!(
                 "{}/v1/projects/{}/actors/{}/{}/socket-events",
                 target.route.trim_end_matches('/'),
@@ -243,6 +245,17 @@ impl SocketGateway {
         }
     }
 
+    /// Delivery goes through the bus because the actor's sockets may be held by other gateways.
+    pub(super) fn publish(&self, actor: &ActorKey, effects: Vec<ActorSocketEffect>) {
+        let bus = self.bus.clone();
+        let actor = actor.clone();
+        tokio::spawn(async move {
+            if let Err(error) = bus.publish(&actor, effects).await {
+                tracing::warn!(actor = %actor.storage_key().as_str(), error = %format!("{error:#}"), "socket effects were not published");
+            }
+        });
+    }
+
     async fn wait_to_retry(&self) -> Result<()> {
         tokio::select! {
             _ = self.stop.cancelled() => anyhow::bail!("socket gateway stopped"),
@@ -269,7 +282,7 @@ impl SocketDispatcher for GatewaySocketDispatcher {
     ) -> Result<Vec<ActorSocketEffect>> {
         let result = self
             .gateway
-            .dispatch(&self.service, ticket, invocation)
+            .dispatch(&self.service, ticket.home_region.as_deref(), invocation)
             .await;
         if let Err(error) = &result {
             tracing::warn!(actor = %ticket.actor.storage_key().as_str(), error = %format!("{error:#}"), "socket event delivery failed");
@@ -282,13 +295,7 @@ impl SocketDispatcher for GatewaySocketDispatcher {
         actor: &ActorKey,
         effects: Vec<ActorSocketEffect>,
     ) -> Result<()> {
-        let bus = self.gateway.bus.clone();
-        let actor = actor.clone();
-        tokio::spawn(async move {
-            if let Err(error) = bus.publish(&actor, effects).await {
-                tracing::warn!(actor = %actor.storage_key().as_str(), error = %format!("{error:#}"), "socket effects were not published");
-            }
-        });
+        self.gateway.publish(actor, effects);
         Ok(())
     }
     fn notify(&self, ticket: &SocketTicket, event: &crate::actor::ActorSocketEvent) {

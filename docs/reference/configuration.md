@@ -39,6 +39,20 @@ Configuration uses environment variables. Precedence is to use exported variable
 | --------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `DURABLE_ACTORS_SOCKET_MAX_CONNECTIONS` | `32768` | Per-actor connection limit on each process; 1–32,768, including pending connect handlers. Actual capacity depends on workload and gateway resources. |
 
+### Socket edges
+
+A process with `DURABLE_ACTORS_PROCESS_ROLE=socket_edge` serves `/v1/socket` and `/healthz` and nothing else. It holds each browser connection with its ID, tags and the actor's automatic response, and sends every socket event to `POST /v1/internal/socket-events` on the control plane, which runs it on the actor's host as a gateway would. The edge reads no database or bucket, so control-plane releases leave its sockets open; it restarts only when its own image or settings change. Its contracts with the control plane are the socket ticket, the socket-events request, and the Redis socket bus messages. Run control planes with `DURABLE_ACTORS_GATEWAY_ACCEPT_CONNECTIONS=false` and route `/v1/socket` to the edges.
+
+| Variable | Description |
+| --- | --- |
+| `DURABLE_ACTORS_CONTROL_PLANE_URL` | Required. Control-plane Service origin that receives socket events. |
+| `DURABLE_ACTORS_REDIS_URL` | Required. The same Redis as the control plane, which publishes the actor's socket effects there. `DURABLE_ACTORS_REDIS_CA_CERT` applies as for the control plane. |
+| `DURABLE_ACTORS_JWT_SIGNING_KEY` | Required. The control plane's signing key, used only to verify socket tickets. `DURABLE_ACTORS_JWT_KEY_ID`, `DURABLE_ACTORS_JWT_ISSUER` and `DURABLE_ACTORS_AUTHORITY_JWT_AUDIENCE` must match the control plane. |
+| `DURABLE_ACTORS_SECRET` | The control plane's admin key, sent with each socket event. |
+| `DURABLE_ACTORS_CONTROL_PLANE_BIND` | Listen address, `127.0.0.1:7100` by default. |
+
+`DURABLE_ACTORS_SOCKET_MAX_CONNECTIONS` and the `DURABLE_ACTORS_PLATFORM_TELEMETRY_*` variables apply as for the control plane. A socket event that no control plane accepts is retried for 30 seconds; one whose outcome is unknown is not replayed.
+
 ## Capacity and placement
 
 | Variable                                | Default | Description                                                                                                                                                                                                                                                                                 |
@@ -111,7 +125,7 @@ Use the [self-hosting guide](../self-hosting.md) and [Helm chart](../../charts/d
 
 | Variable | Description |
 | --- | --- |
-| `DURABLE_ACTORS_PROCESS_ROLE` | `control_plane` serves the API; `pool_manager` fills, trims and cleans up the warm pool with the same settings and must run as exactly one replica. In Rapid mode the pool manager also deletes history that bases cover. The provider assigns actor/spare roles. |
+| `DURABLE_ACTORS_PROCESS_ROLE` | `control_plane` serves the API; `pool_manager` fills, trims and cleans up the warm pool with the same settings and must run as exactly one replica. In Rapid mode the pool manager also deletes history that bases cover. `socket_edge` only holds browser WebSockets; see [Socket edges](#socket-edges). The provider assigns actor/spare roles. |
 | `DURABLE_ACTORS_CONTROL_PLANE_BIND` | Listen address, `0.0.0.0:7100` in the chart. |
 | `DURABLE_ACTORS_ALARM_POLL_INTERVAL_MS` | Interval for checking due alarms, default `100` milliseconds. The chart sets it from `alarms.pollIntervalMs`. Shorter intervals reduce polling delay and increase database load. |
 | `DURABLE_ACTORS_CONTROL_PLANE_URL` | Private Kubernetes Service origin reachable from sandboxes. |

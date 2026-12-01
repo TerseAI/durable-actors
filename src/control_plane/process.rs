@@ -25,10 +25,10 @@ use super::{ActorJwtVerifier, ControlPlaneService};
 
 pub(crate) const DEFAULT_JWT_ISSUER: &str = "durable-actors-control-plane";
 pub(crate) const DEFAULT_AUTHORITY_AUDIENCE: &str = "durable-actors-authority";
-const DEFAULT_INVOCATION_AUDIENCE: &str = "durable-actors-invoke";
+pub(super) const DEFAULT_INVOCATION_AUDIENCE: &str = "durable-actors-invoke";
 pub(crate) const DEFAULT_JWT_TTL_SECONDS: u64 = 86_400;
 /// Bump the version when the bus's messages change.
-const SOCKET_BUS_NAMESPACE: &str = "durable-actors:v1:sockets";
+pub(super) const SOCKET_BUS_NAMESPACE: &str = "durable-actors:v1:sockets";
 
 pub struct ControlPlaneProcessConfig {
     pub bind: SocketAddr,
@@ -829,7 +829,9 @@ fn trace_retention(get: &mut impl FnMut(&str) -> Option<String>) -> Result<Durat
 }
 
 // The URL carries its password, so errors never quote it.
-fn redis_config(get: &mut impl FnMut(&str) -> Option<String>) -> Result<Option<RedisConfig>> {
+pub(super) fn redis_config(
+    get: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<Option<RedisConfig>> {
     let set = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
     let ca_cert = set(get("DURABLE_ACTORS_REDIS_CA_CERT"));
     let Some(url) = set(get("DURABLE_ACTORS_REDIS_URL")) else {
@@ -872,7 +874,7 @@ fn republish_deployments(service: ControlPlaneService) {
 }
 
 // A fresh ID per process: a restarted gateway must not vouch for the connections it lost.
-fn platform_events(
+pub(super) fn platform_events(
     config: Option<&super::PlatformTelemetryConfig>,
 ) -> Result<Option<Arc<super::platform_telemetry::OtlpPlatformEvents>>> {
     config
@@ -886,7 +888,7 @@ fn platform_events(
         .transpose()
 }
 
-fn platform_telemetry_config(
+pub(super) fn platform_telemetry_config(
     get: &mut impl FnMut(&str) -> Option<String>,
 ) -> Result<Option<super::PlatformTelemetryConfig>> {
     let Some(endpoint) = get("DURABLE_ACTORS_PLATFORM_TELEMETRY_ENDPOINT") else {
@@ -1350,13 +1352,13 @@ fn optional_number(
         .with_context(|| format!("invalid {name}"))
 }
 
-fn required(get: &mut impl FnMut(&str) -> Option<String>, name: &str) -> Result<String> {
+pub(super) fn required(get: &mut impl FnMut(&str) -> Option<String>, name: &str) -> Result<String> {
     let value = get(name).with_context(|| format!("{name} is required"))?;
     ensure!(!value.is_empty(), "{name} must not be empty");
     Ok(value)
 }
 
-fn validated_http_url(value: &str, name: &str) -> Result<String> {
+pub(super) fn validated_http_url(value: &str, name: &str) -> Result<String> {
     let url = reqwest::Url::parse(value).with_context(|| format!("{name} must be a URL"))?;
     ensure!(
         matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
