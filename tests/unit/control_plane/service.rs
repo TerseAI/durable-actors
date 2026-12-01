@@ -1137,7 +1137,7 @@ async fn actor_discovery_authenticates_and_validates_each_request_contract() -> 
     for url in ["find-actor", "find-websocket"]
         .map(|suffix| format!("{origin}/v1/projects/default/actors/Counter/one/{suffix}"))
         .into_iter()
-        .chain([format!("{origin}/v1/internal/socket-events")])
+        .chain([format!("{origin}/internal/socket-events")])
     {
         for key in ["", "wrong-key"] {
             assert_eq!(

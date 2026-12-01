@@ -65,7 +65,7 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
             "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/find-websocket",
             post(find_websocket),
         )
-        .route("/v1/internal/socket-events", post(edge_socket_event))
+        .route("/internal/socket-events", post(edge_socket_event))
         .layer(DefaultBodyLimit::max(MAX_CONTROL_PLANE_MESSAGE_BYTES))
         .with_state(PublicApiState {
             invocations,

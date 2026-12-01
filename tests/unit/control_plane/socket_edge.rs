@@ -33,7 +33,7 @@ async fn edge_sends_events_to_the_control_plane_until_one_runs_them() -> Result<
     let attempts = Arc::new(AtomicUsize::new(0));
     let seen = attempts.clone();
     let control_plane = Router::new().route(
-        "/v1/internal/socket-events",
+        "/internal/socket-events",
         post(
             move |headers: HeaderMap, Json(event): Json<EdgeSocketEvent>| {
                 let seen = seen.clone();
@@ -67,7 +67,7 @@ async fn edge_sends_events_to_the_control_plane_until_one_runs_them() -> Result<
     let dispatcher = EdgeSocketDispatcher {
         backend: ControlPlaneBackend {
             http: reqwest::Client::new(),
-            url: format!("{url}/v1/internal/socket-events"),
+            url: format!("{url}/internal/socket-events"),
             api_key: Some("secret".into()),
         },
         sockets,

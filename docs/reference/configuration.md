@@ -41,7 +41,7 @@ Configuration uses environment variables. Precedence is to use exported variable
 
 ### Socket edges
 
-A process with `DURABLE_ACTORS_PROCESS_ROLE=socket_edge` serves `/v1/socket` and `/healthz` and nothing else. It holds each browser connection with its ID, tags and the actor's automatic response, and sends every socket event to `POST /v1/internal/socket-events` on the control plane, which runs it on the actor's host as a gateway would. The edge reads no database or bucket, so control-plane releases leave its sockets open; it restarts only when its own image or settings change. Its contracts with the control plane are the socket ticket, the socket-events request, and the Redis socket bus messages. Run control planes with `DURABLE_ACTORS_GATEWAY_ACCEPT_CONNECTIONS=false` and route `/v1/socket` to the edges.
+A process with `DURABLE_ACTORS_PROCESS_ROLE=socket_edge` serves `/v1/socket` and `/healthz` and nothing else. It holds each browser connection with its ID, tags and the actor's automatic response, and sends every socket event to `POST /internal/socket-events` on the control plane, which runs it on the actor's host as a gateway would. The edge reads no database or bucket, so control-plane releases leave its sockets open; it restarts only when its own image or settings change. Its contracts with the control plane are the socket ticket, the socket-events request, and the Redis socket bus messages. Run control planes with `DURABLE_ACTORS_GATEWAY_ACCEPT_CONNECTIONS=false` and route `/v1/socket` to the edges.
 
 | Variable | Description |
 | --- | --- |

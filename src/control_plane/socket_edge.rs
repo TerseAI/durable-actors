@@ -156,7 +156,7 @@ impl ControlPlaneBackend {
                 .connect_timeout(Duration::from_secs(2))
                 .build()?,
             url: format!(
-                "{}/v1/internal/socket-events",
+                "{}/internal/socket-events",
                 config.control_plane_url.trim_end_matches('/')
             ),
             api_key: config.api_key.clone(),
