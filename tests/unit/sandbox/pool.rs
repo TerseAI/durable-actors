@@ -211,26 +211,34 @@ async fn only_live_claims_can_become_routable() -> Result<()> {
 async fn deferred_hosts_keep_serving_until_their_retirement_is_due() -> Result<()> {
     with_postgres(async |fixture| {
         let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
-        pool.reserve_host("session", "host", "revision", None)
-            .await?;
-        let spare = SpareHandle {
+        let actor = ActorKey {
+            project_id: "project".into(),
+            actor_name: "Counter".into(),
+            actor_id: "one".into(),
+        };
+        let spare = |session: &str| SpareHandle {
             node: String::new(),
             control_route: String::new(),
             control_token: String::new(),
-            name: "do-actor-session".into(),
-            resource_id: "sb-test".into(),
+            name: format!("do-actor-{session}"),
+            resource_id: format!("sb-{session}"),
             route: "https://spare.test".into(),
             canonical_region: "region".into(),
         };
-        pool.remember("host", "revision", &spare).await?;
-        pool.retire_config_after("revision", Duration::from_secs(60))
+        pool.reserve_host("old", "old-host", "v1", Some(&actor))
+            .await?;
+        pool.remember("old-host", "v1", &spare("old")).await?;
+        pool.retire_config_after("v1", Duration::from_secs(60))
+            .await?;
+        pool.reserve_host("late", "late-host", "v1", Some(&actor))
             .await?;
         assert!(pool.store.retiring().await?.is_empty());
-        pool.wait_ready("host").await?;
+        assert!(pool.retirement_deferred("old-host").await?);
+        assert!(!pool.retirement_deferred("late-host").await?);
 
-        pool.retire_config_after("revision", Duration::ZERO).await?;
-        assert_eq!(pool.store.retiring().await?, vec![spare]);
-        assert!(pool.wait_ready("host").await.is_err());
+        pool.retire_config("v2", "project").await?;
+        assert_eq!(pool.store.retiring().await?, vec![spare("old")]);
+        assert!(!pool.retirement_deferred("old-host").await?);
         Ok(())
     })
     .await

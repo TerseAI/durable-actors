@@ -1038,13 +1038,15 @@ impl ControlPlaneService {
                 _ => Err(ClaimPending.into()),
             };
         }
-        // A host on replaced code stays routable only while its retirement is deferred.
-        match self.provisioner.wait_ready(&placement.owner).await {
-            Err(error) if !current_code && error.is::<crate::sandbox::HostNotReady>() => {
-                return Ok(None);
-            }
-            result => result?,
+        if !current_code
+            && !self
+                .provisioner
+                .retirement_deferred(&placement.owner)
+                .await?
+        {
+            return Ok(None);
         }
+        self.provisioner.wait_ready(&placement.owner).await?;
         Ok(Some(RoutedActor {
             initial_reply: None,
             host_state: HostState::Warm,
@@ -1191,6 +1193,11 @@ pub(crate) trait HostProvisioner: Send + Sync {
         _spec: &HostLaunchSpec,
         _delay: std::time::Duration,
     ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Whether `host`, on replaced code, may keep serving until its deferred retirement.
+    async fn retirement_deferred(&self, _host: &HostId) -> Result<bool> {
         Ok(false)
     }
 
@@ -1344,6 +1351,13 @@ impl HostProvisioner for SandboxHostProvisioner {
         Ok(true)
     }
 
+    async fn retirement_deferred(&self, host: &HostId) -> Result<bool> {
+        match &self.pool {
+            Some(pool) => pool.retirement_deferred(host.as_str()).await,
+            None => Ok(false),
+        }
+    }
+
     async fn host_node(&self, host: &HostId) -> Option<String> {
         let pool = self.pool.as_ref()?;
         pool.host_node(host.as_str())
@@ -1374,7 +1388,9 @@ impl HostProvisioner for SandboxHostProvisioner {
         if let Some(pool) = &self.pool {
             return Ok(HostTermination {
                 provider: "gke".into(),
-                resource_ids: pool.retire_config(&spec.host_config_key()).await?,
+                resource_ids: pool
+                    .retire_config(&spec.host_config_key(), &spec.project_id)
+                    .await?,
             });
         }
         self.provider

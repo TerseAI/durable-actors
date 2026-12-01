@@ -682,11 +682,8 @@ impl HostProvisioner for DeferredRetirement {
         Ok((source.clone(), None))
     }
 
-    async fn wait_ready(&self, _host: &HostId) -> Result<()> {
-        if self.0.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(crate::sandbox::HostNotReady.into());
-        }
-        Ok(())
+    async fn retirement_deferred(&self, _host: &HostId) -> Result<bool> {
+        Ok(!self.0.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     async fn ensure_actor_host(
