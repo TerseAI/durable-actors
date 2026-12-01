@@ -915,5 +915,13 @@ async fn resources_count_only_samples_from_the_actors_claimed_sandboxes() -> Res
         )
         .await?;
     assert_eq!(later.sandboxes.len(), 1);
+    assert_eq!(
+        later.usage,
+        [UsageBucket {
+            at_ms: 12_000,
+            cpu_cores: Some(0.5),
+            memory_bytes: Some(200 * 1024 * 1024),
+        }]
+    );
     Ok(())
 }
