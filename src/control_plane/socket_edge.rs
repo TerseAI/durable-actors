@@ -151,9 +151,9 @@ struct ControlPlaneBackend {
 impl ControlPlaneBackend {
     fn new(config: &SocketEdgeConfig) -> Result<Self> {
         Ok(Self {
+            // No total timeout: like a gateway's, an accepted event may wait on its actor.
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(2))
-                .timeout(CONTROL_PLANE_REQUEST_TIMEOUT + Duration::from_secs(5))
                 .build()?,
             url: format!(
                 "{}/v1/internal/socket-events",
