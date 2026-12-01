@@ -76,7 +76,7 @@ async fn platform_spares_follow_current_images_while_custom_spares_remain_pinned
         let images: std::collections::BTreeSet<_> =
             builds.iter().map(|build| build.target.image.as_str()).collect();
         assert_eq!(images, ["im-b", "im-custom"].into_iter().collect());
-        assert_eq!(pool.store.retiring().await?, [handle.clone()]);
+        assert!(pool.store.retiring().await?.is_empty());
         for build in builds {
             pool.store
                 .publish(
@@ -258,7 +258,7 @@ control_token: String::new(), name: "do-actor-expired".into(), resource_id: "sb-
            let old = reserve(&pool.store, "old-runtime", 1).await?.unwrap();
            pool.store.publish("old-runtime", &SpareHandle { name: old.clone(), ..spare.clone() }, 600).await?;
            let current = reserve(&pool.store, "current-runtime", 1).await?.unwrap();
-           pool.store.retire_unwanted(&["current-runtime".into()], true).await?;
+           pool.store.retire_unwanted(&["current-runtime".into()], true, true).await?;
            let retiring = pool.store.retiring().await?;
            assert!(retiring.iter().any(|s| s.name == old));
            assert!(retiring.iter().any(|s| s.name == abandoned));
@@ -451,7 +451,7 @@ async fn zero_capacity_and_runtime_changes_retire_only_unassigned_spares() -> Re
             canonical_region: "region".into(),
         };
         store.publish("runtime", &spare, 600).await?;
-        store.retire_unwanted(&[], false).await?;
+        store.retire_unwanted(&[], false, true).await?;
         assert!(
             store
                 .claim("runtime", "host", "rev", None, None)

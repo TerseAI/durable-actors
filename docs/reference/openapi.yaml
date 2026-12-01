@@ -52,6 +52,23 @@ paths:
                     content:
                         text/plain:
                             schema: { type: string, const: ok }
+    /readyz:
+        get:
+            operationId: getReadiness
+            tags: [Discovery]
+            summary: Check whether the server should receive traffic
+            security: []
+            responses:
+                "200":
+                    description: Server is ready.
+                    content:
+                        text/plain:
+                            schema: { type: string, const: ok }
+                "503":
+                    description: Spare pools are still warming after a release, or the socket gateway is stopping.
+                    content:
+                        text/plain:
+                            schema: { type: string }
     /v1/organizations/{organization_id}/access:
         parameters:
             - name: organization_id

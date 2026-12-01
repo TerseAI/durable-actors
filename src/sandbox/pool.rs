@@ -16,6 +16,7 @@ pub(crate) mod claims;
 mod cleanup;
 mod prewarming;
 mod replenishment;
+mod warmup;
 
 #[derive(Clone)]
 pub(crate) struct PoolConfig {
@@ -65,6 +66,12 @@ impl SpareMiss {
 /// How often the pool manager logs each pool's size.
 const STATUS_INTERVAL_MS: u64 = 60_000;
 
+/// How long a starting control plane waits for warm pools before it serves anyway.
+const WARMUP_LIMIT: Duration = Duration::from_secs(180);
+
+/// How long spares for replaced images outlive warm pools, for replicas still rolling out.
+const STALE_GRACE: Duration = Duration::from_secs(300);
+
 pub(crate) struct SparePool {
     store: PoolStore,
     provider: Arc<dyn SandboxProvider>,
@@ -74,6 +81,8 @@ pub(crate) struct SparePool {
     heartbeat: std::sync::atomic::AtomicU64,
     status_reported: std::sync::atomic::AtomicU64,
     refills: replenishment::RefillTurns,
+    started: std::time::Instant,
+    warm_at: std::sync::OnceLock<std::time::Instant>,
 }
 
 impl SparePool {
@@ -109,6 +118,8 @@ impl SparePool {
             heartbeat: now_ms().into(),
             status_reported: 0.into(),
             refills: Default::default(),
+            started: std::time::Instant::now(),
+            warm_at: Default::default(),
         })
     }
 
@@ -289,8 +300,14 @@ impl SparePool {
     }
 
     /// Keeps this replica's connections to ready spares warm; every serving replica needs this.
-    pub fn start(self: &Arc<Self>, stop: CancellationToken) {
-        tokio::spawn(self.clone().prewarm(stop));
+    pub fn start(self: &Arc<Self>, registry: Arc<dyn AdminRegistry>, stop: CancellationToken) {
+        tokio::spawn(self.clone().prewarm(stop.clone()));
+        tokio::spawn(self.clone().warm_up(registry, stop));
+    }
+
+    /// Whether this replica's pools were warm once, so it can take traffic without cold starts.
+    pub fn serving_ready(&self) -> bool {
+        self.warm_at.get().is_some()
     }
 
     /// Fills, trims and cleans up the pool. Only the single pool manager runs this.
@@ -372,7 +389,8 @@ impl SparePool {
         report(self.report_status(&targets).await);
         let keys: Vec<String> = targets.iter().map(|target| target.key.clone()).collect();
         let enabled = self.config.tiers.iter().any(|tier| tier.idle > 0);
-        self.store.retire_unwanted(&keys, enabled).await?;
+        let stale = self.stale_retirable(&targets).await?;
+        self.store.retire_unwanted(&keys, enabled, stale).await?;
         let batch = (self.config.max_starting / keys.len().max(1) as u32).max(1);
         let mut builds = Vec::new();
         for target in self.refills.order(targets) {
@@ -629,12 +647,12 @@ impl PoolStore {
         ).await?.map(|row| serde_json::from_str(row.get::<_, &str>(0)).context("decode spare handle")).transpose()
     }
 
-    async fn retire_unwanted(&self, keys: &[String], enabled: bool) -> Result<()> {
+    async fn retire_unwanted(&self, keys: &[String], enabled: bool, stale: bool) -> Result<()> {
         // Active hosts retire through their ownership lease and explicit shutdown.
         self.0.execute(
             "UPDATE durable_actors_spares SET status = 'retiring' WHERE kind = $3 AND ((expires_at <= clock_timestamp() AND status != 'active') \
-             OR (status = 'ready' AND (NOT (pool_key = ANY($1)) OR NOT $2)))",
-            &[&keys, &enabled, &self.1.as_str()],
+             OR (status = 'ready' AND ((NOT (pool_key = ANY($1)) AND $4) OR NOT $2)))",
+            &[&keys, &enabled, &self.1.as_str(), &stale],
         ).await?;
         self.0.execute("DELETE FROM durable_actors_pool_backoffs WHERE kind = $2 AND NOT (pool_key = ANY($1))", &[&keys, &self.1.as_str()]).await?;
         Ok(())

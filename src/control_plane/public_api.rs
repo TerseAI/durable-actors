@@ -38,6 +38,7 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
     Router::new()
         .route("/openapi.yaml", get(openapi))
         .route("/healthz", get(health))
+        .route("/readyz", get(ready))
         .route(
             "/v1/organizations/{organization_id}/access",
             put(set_organization_access),
@@ -86,6 +87,13 @@ async fn health(State(state): State<PublicApiState>) -> (StatusCode, &'static st
         return (StatusCode::SERVICE_UNAVAILABLE, "socket gateway stopping");
     }
     (StatusCode::OK, "ok")
+}
+
+async fn ready(State(state): State<PublicApiState>) -> (StatusCode, &'static str) {
+    if !state.invocations.serving_ready() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "spare pools warming");
+    }
+    health(State(state)).await
 }
 
 async fn openapi() -> impl IntoResponse {

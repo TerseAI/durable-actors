@@ -154,6 +154,11 @@ impl ControlPlaneService {
             .max_encoding_message_size(MAX_CONTROL_PLANE_MESSAGE_BYTES)
     }
 
+    /// Whether new actors can start on warm spares; a starting replica waits for this.
+    pub(super) fn serving_ready(&self) -> bool {
+        self.provisioner.serving_ready()
+    }
+
     pub(super) fn default_region(&self) -> &str {
         self.region.as_deref().unwrap_or(FALLBACK_REGION)
     }
@@ -1205,6 +1210,10 @@ pub(crate) trait HostProvisioner: Send + Sync {
         None
     }
 
+    fn serving_ready(&self) -> bool {
+        true
+    }
+
     async fn ensure_actor_host(
         &self,
         spec: &HostLaunchSpec,
@@ -1356,6 +1365,10 @@ impl HostProvisioner for SandboxHostProvisioner {
             Some(pool) => pool.retirement_deferred(host.as_str()).await,
             None => Ok(false),
         }
+    }
+
+    fn serving_ready(&self) -> bool {
+        self.pool.as_ref().is_none_or(|pool| pool.serving_ready())
     }
 
     async fn host_node(&self, host: &HostId) -> Option<String> {

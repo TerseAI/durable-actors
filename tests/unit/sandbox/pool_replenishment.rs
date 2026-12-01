@@ -130,7 +130,7 @@ async fn retiring_spares_hold_build_slots_until_ready_and_budget_until_terminati
         let store = PoolStore(database.clone(), SpareKind::Actor);
         let mut config = config(1);
         let name = store.replenish("old", 1, &config, 8).await?.remove(0);
-        store.retire_unwanted(&["new".into()], true).await?;
+        store.retire_unwanted(&["new".into()], true, true).await?;
         for (fleet, starting) in [(1, 8), (64, 1)] {
             config.fleet_maximum = fleet;
             config.max_starting = starting;
@@ -138,7 +138,7 @@ async fn retiring_spares_hold_build_slots_until_ready_and_budget_until_terminati
         }
         assert!(store.retiring().await?.is_empty());
         assert!(store.publish("old", &handle(name), 600).await?);
-        store.retire_unwanted(&["new".into()], true).await?;
+        store.retire_unwanted(&["new".into()], true, true).await?;
         assert_eq!(store.retiring().await?.len(), 1);
         config.fleet_maximum = 1;
         assert!(store.replenish("new", 1, &config, 8).await?.is_empty());

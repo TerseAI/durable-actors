@@ -222,8 +222,15 @@ async fn a_claimed_spare_is_replaced_in_its_own_tier() -> Result<()> {
 async fn cleanup_keeps_the_ready_spares_of_every_tier() -> Result<()> {
     with_postgres(async |fixture| {
         let tiers = tiers(fixture, (1, 1), |_| {}).await?;
-        refill(&tiers).await?;
         let pool = &tiers.pool;
+        pool.warm_at
+            .set(
+                std::time::Instant::now()
+                    .checked_sub(super::STALE_GRACE)
+                    .unwrap(),
+            )
+            .unwrap();
+        refill(&tiers).await?;
         let (small_spares, large_spares) =
             (ready(pool, &small()).await?, ready(pool, &large()).await?);
         let untiered = pool.key(IMAGE, REGION, &sized(1024));

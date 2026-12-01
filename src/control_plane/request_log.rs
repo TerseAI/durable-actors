@@ -26,7 +26,7 @@ pub(super) fn logged(router: Router) -> Router {
 }
 
 async fn log_request(request: Request, next: Next) -> Response {
-    if request.uri().path() == "/healthz" {
+    if matches!(request.uri().path(), "/healthz" | "/readyz") {
         return next.run(request).await;
     }
     let (mut parts, body) = request.into_parts();

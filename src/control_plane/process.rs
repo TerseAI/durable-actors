@@ -310,6 +310,7 @@ async fn control_plane_routes(
         };
     let mut provisioner = sandbox_provisioner(
         config.sandbox_provider,
+        registry.clone(),
         &issuer,
         runtime_access.clone(),
         database.clone(),
@@ -415,6 +416,7 @@ fn telemetry_stores(
 
 async fn sandbox_provisioner(
     config: SandboxProviderConfig,
+    registry: Arc<dyn super::admin::AdminRegistry>,
     issuer: &super::ActorJwtIssuer,
     access: Arc<crate::bucket::access::RuntimeAccess>,
     database: PostgresDatabase,
@@ -431,7 +433,7 @@ async fn sandbox_provisioner(
         Some(config.runtime_images.clone()),
         claims,
     );
-    pool.start(stop);
+    pool.start(registry, stop);
     Ok(super::service::SandboxHostProvisioner::new(
         provider,
         config.runtime,

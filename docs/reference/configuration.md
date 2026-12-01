@@ -80,6 +80,10 @@ A process with `DURABLE_ACTORS_PROCESS_ROLE=socket_edge` serves `/v1/socket` and
 | `DURABLE_ACTORS_REGION`                 | Unset   | Default region for new actors. Without a decorator region override, explicit assignments must match it; existing actors keep their saved home.                                                                                                                                              |
 | `DURABLE_ACTORS_HOME_REGION`            | Unset   | Region requested by a trusted backend. Omit to use the actor's saved home or the server default.                                                                                                                                                                                            |
 
+### Spare pools across releases
+
+Spare pools are keyed by runtime image, so a release that changes the image starts new, empty pools. The pool manager keeps the previous image's ready spares while the new pools fill and for 5 minutes after they reach 90% of their target, so control planes still on the previous release keep claiming them. A starting control plane reports unready on `/readyz` while previous-image spares remain and its own pools are below 90%, for at most 3 minutes; use `/readyz` as its readiness probe and `/healthz` for liveness.
+
 ## Organization actor limits
 
 Hosted control planes enable per-organization limits by default, shared by every project whose deployment names that `organizationId`; local development requires explicit opt-in. Controllers share Redis for enforcement, or use memory when Redis is absent (single controller only).
