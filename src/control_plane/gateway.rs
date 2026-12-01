@@ -20,9 +20,29 @@ use crate::{
     control_plane::socket_gateway::GatewaySocketDispatcher,
     sockets::{
         MAX_MESSAGE_BYTES, READ_BUFFER_BYTES, WRITE_BUFFER_BYTES,
-        browser::{SocketServerState, run},
+        browser::{SocketDispatcher, SocketServerState, run},
     },
 };
+
+/// Where a gateway sends its sockets' events: to actor hosts, or through the control plane.
+pub(super) trait SocketBackend: Send + Sync {
+    fn dispatcher(&self, sockets: Arc<SocketGateway>, generation: u64)
+    -> Arc<dyn SocketDispatcher>;
+}
+
+impl SocketBackend for ControlPlaneService {
+    fn dispatcher(
+        &self,
+        sockets: Arc<SocketGateway>,
+        generation: u64,
+    ) -> Arc<dyn SocketDispatcher> {
+        Arc::new(GatewaySocketDispatcher {
+            gateway: sockets,
+            service: self.clone(),
+            generation,
+        })
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Gateway {
@@ -44,10 +64,10 @@ impl Gateway {
         })
     }
 
-    pub fn router(self, service: ControlPlaneService) -> Router {
+    pub fn router(self, backend: Arc<dyn SocketBackend>) -> Router {
         Router::new()
             .route("/v1/socket", get(connect))
-            .with_state((self, service))
+            .with_state((self, backend))
     }
 }
 
@@ -72,7 +92,7 @@ struct SocketQuery {
 }
 
 async fn connect(
-    State((gateway, service)): State<(Gateway, ControlPlaneService)>,
+    State((gateway, backend)): State<(Gateway, Arc<dyn SocketBackend>)>,
     Query(query): Query<SocketQuery>,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
@@ -90,11 +110,7 @@ async fn connect(
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let state = SocketServerState {
         registry: connections.registry.clone(),
-        dispatcher: Arc::new(GatewaySocketDispatcher {
-            gateway: connections.clone(),
-            service,
-            generation,
-        }),
+        dispatcher: backend.dispatcher(connections.clone(), generation),
         events: connections.events.clone(),
         stop: connections.stop.clone(),
     };

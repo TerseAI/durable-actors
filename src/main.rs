@@ -2,7 +2,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use durable_actors::{
     control_plane::{
-        ControlPlaneProcessConfig, DevOptions, serve_control_plane, serve_local, serve_pool_manager,
+        ControlPlaneProcessConfig, DevOptions, SocketEdgeConfig, serve_control_plane, serve_local,
+        serve_pool_manager, serve_socket_edge,
     },
     entrypoint::{init_logging, shutdown_signal},
 };
@@ -39,6 +40,7 @@ async fn run(cli: Cli) -> Result<()> {
         "pool_manager" => {
             serve_pool_manager(ControlPlaneProcessConfig::from_env()?, shutdown).await
         }
+        "socket_edge" => serve_socket_edge(SocketEdgeConfig::from_env()?, shutdown).await,
         "node_cache" => durable_actors::node_cache::serve_node_cache(shutdown).await,
         role => durable_actors::host::serve_role(role, shutdown).await,
     }

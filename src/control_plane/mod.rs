@@ -36,6 +36,7 @@ mod request_outcome;
 mod routes;
 mod service;
 pub(crate) mod session;
+mod socket_edge;
 pub(crate) mod socket_ticket;
 #[cfg(test)]
 #[path = "../../tests/support/control_plane.rs"]
@@ -59,6 +60,7 @@ pub use self::process::{
     AnalyticsBackend, ControlPlaneProcessConfig, ControlPlaneStorageConfig, serve_control_plane,
     serve_pool_manager,
 };
+pub use self::socket_edge::{SocketEdgeConfig, serve_socket_edge};
 pub(crate) use self::{
     admin::PostgresAdminRegistry,
     auth::{ActorJwtVerifier, ActorPrincipal, ActorTokenPurpose},
