@@ -208,6 +208,43 @@ async fn only_live_claims_can_become_routable() -> Result<()> {
 }
 
 #[tokio::test]
+async fn deferred_hosts_keep_serving_until_their_retirement_is_due() -> Result<()> {
+    with_postgres(async |fixture| {
+        let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
+        let actor = ActorKey {
+            project_id: "project".into(),
+            actor_name: "Counter".into(),
+            actor_id: "one".into(),
+        };
+        let spare = |session: &str| SpareHandle {
+            node: String::new(),
+            control_route: String::new(),
+            control_token: String::new(),
+            name: format!("do-actor-{session}"),
+            resource_id: format!("sb-{session}"),
+            route: "https://spare.test".into(),
+            canonical_region: "region".into(),
+        };
+        pool.reserve_host("old", "old-host", "v1", Some(&actor))
+            .await?;
+        pool.remember("old-host", "v1", &spare("old")).await?;
+        pool.retire_config_after("v1", Duration::from_secs(60))
+            .await?;
+        pool.reserve_host("late", "late-host", "v1", Some(&actor))
+            .await?;
+        assert!(pool.store.retiring().await?.is_empty());
+        assert!(pool.retirement_deferred("old-host").await?);
+        assert!(!pool.retirement_deferred("late-host").await?);
+
+        pool.retire_config("v2", "project").await?;
+        assert_eq!(pool.store.retiring().await?, vec![spare("old")]);
+        assert!(!pool.retirement_deferred("old-host").await?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn expired_claims_and_outdated_runtime_spares_cannot_be_reused() -> Result<()> {
     with_postgres(async |fixture| {
            let pool = pool(PostgresDatabase::connect(&fixture.url).await?);

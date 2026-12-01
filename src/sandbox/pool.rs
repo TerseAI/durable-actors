@@ -248,9 +248,13 @@ impl SparePool {
         Ok(())
     }
 
-    pub async fn retire_config(&self, config_key: &str) -> Result<Vec<String>> {
+    /// Retires a config's hosts and any of the project's hosts still deferred from earlier deploys.
+    pub async fn retire_config(&self, config_key: &str, project_id: &str) -> Result<Vec<String>> {
         let client = self.store.0.connection().await?;
-        let rows = client.query("UPDATE durable_actors_spares SET status = 'retiring' WHERE host_config_key = $1 RETURNING handle", &[&config_key]).await?;
+        let rows = client.query(
+            "UPDATE durable_actors_spares SET status = 'retiring' WHERE host_config_key = $1 OR (project_id = $2 AND retire_at IS NOT NULL) RETURNING handle",
+            &[&config_key, &project_id],
+        ).await?;
         let mut ids = Vec::new();
         for row in rows {
             if let Some(handle) = row.get::<_, Option<String>>(0) {
@@ -258,6 +262,24 @@ impl SparePool {
             }
         }
         Ok(ids)
+    }
+
+    /// Leaves a config's assigned hosts serving; cleanup retires any still running after `delay`.
+    pub async fn retire_config_after(&self, config_key: &str, delay: Duration) -> Result<()> {
+        self.store.0.execute(
+            "UPDATE durable_actors_spares SET retire_at = clock_timestamp() + make_interval(secs => $2) WHERE host_config_key = $1 AND status != 'retiring'",
+            &[&config_key, &delay.as_secs_f64()],
+        ).await?;
+        Ok(())
+    }
+
+    /// Whether a host on replaced code may still serve; hosts claimed after the deploy may not.
+    pub async fn retirement_deferred(&self, host: &str) -> Result<bool> {
+        let row = self.store.0.query_opt(
+            "SELECT 1 FROM durable_actors_spares WHERE host_id = $1 AND status != 'retiring' AND retire_at > clock_timestamp()",
+            &[&host],
+        ).await?;
+        Ok(row.is_some())
     }
 
     /// Whether the housekeeping loop finished a pass within `stale_after`; a hung loop fails this.
@@ -633,6 +655,10 @@ impl PoolStore {
 
     async fn retiring(&self) -> Result<Vec<SpareHandle>> {
         let client = self.0.connection().await?;
+        client.execute(
+            "UPDATE durable_actors_spares SET status = 'retiring' WHERE kind = $1 AND status != 'retiring' AND retire_at <= clock_timestamp()",
+            &[&self.1.as_str()],
+        ).await?;
         client
             .query(
                 "SELECT name, handle FROM durable_actors_spares WHERE status = 'retiring' AND kind = $1",

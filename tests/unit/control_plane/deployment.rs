@@ -272,7 +272,7 @@ async fn deployments_are_published_when_committed_and_republished_on_startup() -
     let service = service.with_deployment_events(recorded.clone());
     let contract = super::super::contracts::PublicActorContract::new(contract())?;
     service
-        .deploy_source(&admin, &source(), Some(&contract))
+        .deploy_source(&admin, &source(), Some(&contract), Default::default())
         .await?;
     service.republish_deployments().await?;
     assert!(service.delete_deployment(&admin, "default").await?);
@@ -315,7 +315,7 @@ async fn compiled_artifact_selects_the_language_image() -> Result<()> {
         source.actor_entrypoint = Some(entrypoint.into());
         source.code_snapshot = Some(bundle.encode()?);
         service
-            .deploy_source(&admin, &source, Some(&contract))
+            .deploy_source(&admin, &source, Some(&contract), Default::default())
             .await?;
         let active = admin.current_deployment("default").await?.unwrap();
         assert_eq!(active.image_ref, image);
@@ -330,7 +330,7 @@ async fn bundle_registration_validates_immutable_artifacts_before_retiring_hosts
     let source = source();
     let contract = super::super::contracts::PublicActorContract::new(contract())?;
     service
-        .deploy_source(&admin, &source, Some(&contract))
+        .deploy_source(&admin, &source, Some(&contract), Default::default())
         .await?;
     let active = admin.current_deployment("default").await?;
     for mutation in ["bucket", "object", "generation", "sha256", "path"] {
@@ -348,7 +348,7 @@ async fn bundle_registration_validates_immutable_artifacts_before_retiring_hosts
             invalid.code_snapshot = Some(snapshot);
             assert!(
                 service
-                    .deploy_source(&admin, &invalid, Some(&contract))
+                    .deploy_source(&admin, &invalid, Some(&contract), Default::default())
                     .await
                     .is_err()
             );
@@ -396,11 +396,16 @@ async fn bundle_contracts_are_scoped_to_the_project() -> Result<()> {
     second.project_id = "team-b".into();
     let contract = super::super::contracts::PublicActorContract::new(contract())?;
     service
-        .deploy_source(&admin, &first, Some(&contract))
+        .deploy_source(&admin, &first, Some(&contract), Default::default())
         .await?;
-    assert!(service.deploy_source(&admin, &second, None).await.is_err());
+    assert!(
+        service
+            .deploy_source(&admin, &second, None, Default::default())
+            .await
+            .is_err()
+    );
     service
-        .deploy_source(&admin, &second, Some(&contract))
+        .deploy_source(&admin, &second, Some(&contract), Default::default())
         .await?;
     service.delete_deployment(&admin, "default").await?;
     assert!(admin.current_deployment("team-b").await?.is_some());

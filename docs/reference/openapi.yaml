@@ -76,7 +76,7 @@ paths:
             operationId: registerDeployment
             tags: [Deployments]
             summary: Deploy actors
-            description: Registers a compiled GCS bundle and its actor contract. Build and upload with any compatible toolchain before calling this endpoint. Replaces the deployment and restarts actors while preserving saved state. The bundle must use the configured artifact bucket and durable-actors/v3/artifacts/{UUID}/ paths. A new bundle requires contract; resubmitting the current bundle may omit it to retain the current contract. Local development registers localSource with its project directory and entrypoint.
+            description: Registers a compiled GCS bundle and its actor contract. Build and upload with any compatible toolchain before calling this endpoint. Replaces the deployment while preserving saved state; codeUpdate controls when running actors move to the new code. The bundle must use the configured artifact bucket and durable-actors/v3/artifacts/{UUID}/ paths. A new bundle requires contract; resubmitting the current bundle may omit it to retain the current contract. Local development registers localSource with its project directory and entrypoint.
             requestBody:
                 required: true
                 content:
@@ -1252,6 +1252,22 @@ components:
                         - { type: "null" }
                     default: null
                     description: Optional; generated for hosted deployments.
+                codeUpdate: { $ref: "#/components/schemas/CodeUpdate" }
+        CodeUpdate:
+            description: How running actors move to the new code. Applies to this request only; a request without it uses the default. Deferred actors keep serving on their current code until they stop after their idle timeout, then wake on the new code. Actors still running when maxDelaySeconds ends stop as they would with immediate. Immediate, or a delay of 0, stops running actors now. Deleting a deployment always stops actors immediately. While actors are deferred, the previous and new code run side by side, so keep actor methods and stored state compatible across versions.
+            default: { mode: deferred, maxDelaySeconds: 300 }
+            oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [mode]
+                  properties:
+                      mode: { const: immediate }
+                - type: object
+                  additionalProperties: false
+                  required: [mode]
+                  properties:
+                      mode: { const: deferred }
+                      maxDelaySeconds: { type: integer, minimum: 0, maximum: 86400, default: 300 }
         CurrentDeployment:
             type: object
             additionalProperties: false

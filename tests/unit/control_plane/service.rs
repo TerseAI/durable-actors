@@ -285,7 +285,8 @@ async fn deploying_replaces_running_hosts_even_when_configuration_is_unchanged()
                 &admin,
                 admin.lock_deployment("default").await?.as_mut(),
                 &first,
-                None
+                None,
+                Default::default()
             )
             .await?
     );
@@ -296,7 +297,8 @@ async fn deploying_replaces_running_hosts_even_when_configuration_is_unchanged()
                 &admin,
                 admin.lock_deployment("default").await?.as_mut(),
                 &replacement,
-                None
+                None,
+                Default::default()
             )
             .await
             .is_err()
@@ -324,7 +326,8 @@ async fn deploying_replaces_running_hosts_even_when_configuration_is_unchanged()
                 &admin,
                 admin.lock_deployment("default").await?.as_mut(),
                 &replacement,
-                None
+                None,
+                Default::default()
             )
             .await?
     );
@@ -348,7 +351,8 @@ async fn deploying_replaces_running_hosts_even_when_configuration_is_unchanged()
                 &admin,
                 admin.lock_deployment("default").await?.as_mut(),
                 &replacement,
-                None
+                None,
+                Default::default()
             )
             .await?
     );
@@ -361,7 +365,8 @@ async fn deploying_replaces_running_hosts_even_when_configuration_is_unchanged()
                 &admin,
                 admin.lock_deployment("default").await?.as_mut(),
                 &secret_update,
-                None
+                None,
+                Default::default()
             )
             .await?
     );
@@ -657,6 +662,121 @@ async fn a_pending_claim_routes_to_its_host_once_ready() -> Result<()> {
     );
     ready?;
     assert_eq!(target?.placement.lease.route, "https://winner.example.com");
+    Ok(())
+}
+
+#[derive(Default)]
+struct DeferredRetirement(std::sync::atomic::AtomicBool);
+
+#[async_trait]
+impl HostProvisioner for DeferredRetirement {
+    async fn prepare_deployment(
+        &self,
+        source: &HostLaunchSpec,
+        _previous: Option<&HostLaunchSpec>,
+        _region: &str,
+    ) -> Result<(
+        HostLaunchSpec,
+        Option<crate::control_plane::contracts::PublicActorContract>,
+    )> {
+        Ok((source.clone(), None))
+    }
+
+    async fn retirement_deferred(&self, _host: &HostId) -> Result<bool> {
+        Ok(!self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    async fn ensure_actor_host(
+        &self,
+        _spec: &HostLaunchSpec,
+        _region: &str,
+        _actor: &ActorKey,
+        _claim: &crate::ownership::ActorClaim,
+        _node: Option<&str>,
+        _: Option<&crate::sandbox::assignment::InitialOperation>,
+    ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
+        anyhow::bail!("host creation is outside this test")
+    }
+
+    async fn terminate_hosts(
+        &self,
+        _spec: &HostLaunchSpec,
+        _regions: &[String],
+    ) -> Result<HostTermination> {
+        anyhow::bail!("host termination is outside this test")
+    }
+}
+
+#[tokio::test]
+async fn an_actor_on_replaced_code_keeps_its_host_until_that_host_retires() -> Result<()> {
+    let issuer = test_issuer()?;
+    let auth = ActorJwtVerifier::for_scope(
+        issuer.verifier_keys_json()?,
+        "issuer",
+        "invocation",
+        ActorTokenPurpose::Invocation,
+        Duration::from_secs(60),
+    )?;
+    let registry = Arc::new(LocalAdminRegistry::default());
+    let previous = HostLaunchSpec {
+        image_policy: Default::default(),
+        organization_id: "org-test".into(),
+        sandboxes: Default::default(),
+        project_id: "default".into(),
+        source: None,
+        image_ref: "im-runtime".into(),
+        code_snapshot: Some(crate::sandbox::testing::code_artifact(1)),
+        working_directory: "/customer".into(),
+        actor_entrypoint: None,
+        secret_refs: vec![],
+    };
+    let current = HostLaunchSpec {
+        code_snapshot: Some(crate::sandbox::testing::code_artifact(2)),
+        ..previous.clone()
+    };
+    registry.register_test_deployment(&current).await?;
+    let placements = TestOwnership::default();
+    let actor = ActorKey {
+        project_id: "default".into(),
+        actor_name: "Counter".into(),
+        actor_id: "one".into(),
+    };
+    let crate::ownership::Claim::Won(claim) = placements
+        .ownerships
+        .claim(
+            &actor,
+            &HostId::new(format!("host.v3.{}.old", previous.host_config_key())),
+            "old",
+            "north-america-east",
+            None,
+        )
+        .await?
+    else {
+        anyhow::bail!("the first claim must win");
+    };
+    placements.adopt(&claim, "https://old.example.com").await?;
+    let provisioner = Arc::new(DeferredRetirement::default());
+    let service = ControlPlaneService::new(
+        placements.ownerships.clone(),
+        auth,
+        registry,
+        issuer,
+        provisioner.clone(),
+    );
+
+    let routed = service
+        .route_actor(&actor, "north-america-east", None, None, None)
+        .await?;
+    assert_eq!(routed.placement.lease.route, "https://old.example.com");
+    assert_eq!(routed.host_config_key, previous.host_config_key());
+
+    provisioner
+        .0
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let waiting = service
+        .route_actor(&actor, "north-america-east", None, None, None)
+        .await;
+    assert!(waiting.is_err_and(|error| error.is::<OwnershipHeld>()));
     Ok(())
 }
 

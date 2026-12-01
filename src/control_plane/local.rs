@@ -527,7 +527,12 @@ impl LocalReload {
 
     async fn deploy(&self) -> Result<()> {
         self.service
-            .deploy_source(&self.admin, &self.spec, None)
+            .deploy_source(
+                &self.admin,
+                &self.spec,
+                None,
+                super::code_update::CodeUpdate::Immediate {},
+            )
             .await?;
         // Restored alarms would exhaust their retries and be dropped before the code is deployed.
         self.alarms.call_once(|| {

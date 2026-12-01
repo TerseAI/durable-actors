@@ -105,7 +105,7 @@ async fn organization_shutdown_retries_without_affecting_other_tenants() -> Resu
     );
     assert!(
         service
-            .deploy_source(&admin, &source(), None)
+            .deploy_source(&admin, &source(), None, Default::default())
             .await
             .unwrap_err()
             .is::<AccessDisabled>()
