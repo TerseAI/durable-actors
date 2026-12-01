@@ -330,7 +330,7 @@ async fn register_deployment(
     };
     let changed = state
         .invocations
-        .deploy_source(&state.admin, &spec, contract.as_ref())
+        .deploy_source(&state.admin, &spec, contract.as_ref(), request.code_update)
         .await
         .map_err(|error| {
             if error.is::<super::access::AccessDisabled>() {
@@ -572,6 +572,8 @@ struct RegisterDeploymentRequest {
     local_source: Option<super::admin::LocalSource>,
     #[serde(default)]
     secret_refs: Vec<String>,
+    #[serde(default)]
+    code_update: super::code_update::CodeUpdate,
 }
 
 #[derive(Serialize)]

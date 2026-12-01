@@ -208,6 +208,35 @@ async fn only_live_claims_can_become_routable() -> Result<()> {
 }
 
 #[tokio::test]
+async fn deferred_hosts_keep_serving_until_their_retirement_is_due() -> Result<()> {
+    with_postgres(async |fixture| {
+        let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
+        pool.reserve_host("session", "host", "revision", None)
+            .await?;
+        let spare = SpareHandle {
+            node: String::new(),
+            control_route: String::new(),
+            control_token: String::new(),
+            name: "do-actor-session".into(),
+            resource_id: "sb-test".into(),
+            route: "https://spare.test".into(),
+            canonical_region: "region".into(),
+        };
+        pool.remember("host", "revision", &spare).await?;
+        pool.retire_config_after("revision", Duration::from_secs(60))
+            .await?;
+        assert!(pool.store.retiring().await?.is_empty());
+        pool.wait_ready("host").await?;
+
+        pool.retire_config_after("revision", Duration::ZERO).await?;
+        assert_eq!(pool.store.retiring().await?, vec![spare]);
+        assert!(pool.wait_ready("host").await.is_err());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn expired_claims_and_outdated_runtime_spares_cannot_be_reused() -> Result<()> {
     with_postgres(async |fixture| {
            let pool = pool(PostgresDatabase::connect(&fixture.url).await?);

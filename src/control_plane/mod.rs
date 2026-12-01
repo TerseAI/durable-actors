@@ -3,6 +3,7 @@ pub(crate) mod admin;
 mod alarms;
 mod auth;
 mod client;
+pub(crate) mod code_update;
 mod contract_api;
 pub(crate) mod contracts;
 pub(crate) use client::{HostAuthorization, LeaseFence};

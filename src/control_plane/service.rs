@@ -32,6 +32,7 @@ use super::{
     MAX_CONTROL_PLANE_MESSAGE_BYTES,
     admin::{AdminRegistry, AdminService, HostLaunchSpec},
     auth::{ActorJwtVerifier, ActorPrincipal},
+    code_update::CodeUpdate,
     issuer::ActorJwtIssuer,
     protocol::{ControlPlaneCommand, ControlPlaneCommandReply, decode_command, encode_reply},
     routes::{RouteEntry, RouteIdentity},
@@ -173,12 +174,14 @@ impl ControlPlaneService {
         update: &mut dyn super::admin::DeploymentUpdate,
         spec: &HostLaunchSpec,
         contract: Option<&super::contracts::PublicActorContract>,
+        code_update: CodeUpdate,
     ) -> Result<bool> {
         let previous = admin.current_deployment(&spec.project_id).await?;
         spec.validate()?;
         let replacing = previous.is_some();
         if let Some(previous) = previous {
-            self.terminate_deployment_hosts(&previous).await?;
+            self.replace_deployment_hosts(&previous, code_update)
+                .await?;
         }
         let changed = update.register(spec, contract).await?;
         self.deployments.record(DeploymentEvent::Published {
@@ -195,8 +198,10 @@ impl ControlPlaneService {
         admin: &AdminService,
         source: &HostLaunchSpec,
         supplied_contract: Option<&super::contracts::PublicActorContract>,
+        code_update: CodeUpdate,
     ) -> Result<bool> {
         source.validate()?;
+        code_update.validate()?;
         let mut update = admin.lock_deployment(&source.project_id).await?;
         self.ensure_project_access(&source.project_id).await?;
         self.ensure_organization_access(Some(&source.organization_id))
@@ -241,7 +246,7 @@ impl ControlPlaneService {
             .unwrap_or_default();
         self.provisioner.check_sandboxes(&prepared)?;
         let changed = self
-            .register_deployment(admin, update.as_mut(), &prepared, contract)
+            .register_deployment(admin, update.as_mut(), &prepared, contract, code_update)
             .await?;
         if let Some(build) = local_build {
             build.commit().await;
@@ -266,6 +271,28 @@ impl ControlPlaneService {
         });
         self.routes.remove_project(project_id).await;
         Ok(true)
+    }
+
+    async fn replace_deployment_hosts(
+        &self,
+        previous: &HostLaunchSpec,
+        code_update: CodeUpdate,
+    ) -> Result<()> {
+        if let Some(delay) = code_update.max_delay()
+            && self
+                .provisioner
+                .defer_host_retirement(previous, delay)
+                .await?
+        {
+            info!(
+                event = "actor_hosts_retirement_deferred",
+                project_id = %previous.project_id,
+                max_delay_ms = delay.as_millis() as u64,
+                "previous deployment hosts retire when idle"
+            );
+            return Ok(());
+        }
+        self.terminate_deployment_hosts(previous).await
     }
 
     pub(super) async fn terminate_deployment_hosts(&self, spec: &HostLaunchSpec) -> Result<()> {
@@ -575,10 +602,6 @@ impl ControlPlaneService {
                     .launch_spec(&principal.actor.project_id)
                     .await?
                     .context("deployment removed")?;
-                ensure!(
-                    principal.host_config_key.as_deref() == Some(spec.host_config_key().as_str()),
-                    "host deployment changed"
-                );
                 let tokens = self
                     .runtime_access
                     .as_ref()
@@ -977,9 +1000,10 @@ impl ControlPlaneService {
         let Some(placement) = current else {
             return Ok(None);
         };
-        if !host_matches_config(&placement.owner, &spec.host_config_key()) {
+        let Some(config_key) = host_config_key(&placement.owner) else {
             return Ok(None);
-        }
+        };
+        let current_code = config_key == spec.host_config_key();
         let lease = &placement.lease;
         if lease.id != placement.owner
             || lease.expires_at_ms <= crate::clock::Clock::now_ms(&crate::clock::SystemClock)?
@@ -1008,18 +1032,24 @@ impl ControlPlaneService {
                         initial_reply: None,
                         host_state: HostState::Warm,
                         placement: route.placement,
-                        host_config_key: spec.host_config_key(),
+                        host_config_key: config_key.into(),
                     }))
                 }
                 _ => Err(ClaimPending.into()),
             };
         }
-        self.provisioner.wait_ready(&placement.owner).await?;
+        // A host on replaced code stays routable only while its retirement is deferred.
+        match self.provisioner.wait_ready(&placement.owner).await {
+            Err(error) if !current_code && error.is::<crate::sandbox::HostNotReady>() => {
+                return Ok(None);
+            }
+            result => result?,
+        }
         Ok(Some(RoutedActor {
             initial_reply: None,
             host_state: HostState::Warm,
             placement: placement.clone(),
-            host_config_key: spec.host_config_key(),
+            host_config_key: config_key.into(),
         }))
     }
 }
@@ -1152,6 +1182,16 @@ pub(crate) trait HostProvisioner: Send + Sync {
 
     async fn wait_ready(&self, _host: &HostId) -> Result<()> {
         Ok(())
+    }
+
+    /// Leaves `spec`'s hosts serving until idle or `delay`; `false` means the caller must
+    /// terminate them now.
+    async fn defer_host_retirement(
+        &self,
+        _spec: &HostLaunchSpec,
+        _delay: std::time::Duration,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     async fn host_node(&self, _host: &HostId) -> Option<String> {
@@ -1289,6 +1329,19 @@ impl HostProvisioner for SandboxHostProvisioner {
             Some(pool) => pool.wait_ready(host.as_str()).await,
             None => self.provider.wait_ready(host).await,
         }
+    }
+
+    async fn defer_host_retirement(
+        &self,
+        spec: &HostLaunchSpec,
+        delay: std::time::Duration,
+    ) -> Result<bool> {
+        let Some(pool) = &self.pool else {
+            return Ok(false);
+        };
+        pool.retire_config_after(&spec.host_config_key(), delay)
+            .await?;
+        Ok(true)
     }
 
     async fn host_node(&self, host: &HostId) -> Option<String> {
@@ -1707,7 +1760,12 @@ fn elapsed_ms(started_at: Instant) -> f64 {
 }
 
 fn host_matches_config(host: &HostId, config_key: &str) -> bool {
-    host.as_str().starts_with(&format!("host.v3.{config_key}."))
+    host_config_key(host) == Some(config_key)
+}
+
+fn host_config_key(host: &HostId) -> Option<&str> {
+    let (config_key, _) = host.as_str().strip_prefix("host.v3.")?.rsplit_once('.')?;
+    Some(config_key)
 }
 
 fn validate_host_route(route: &str) -> Result<()> {
