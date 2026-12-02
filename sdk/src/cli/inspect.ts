@@ -36,27 +36,16 @@ const inventorySchema = z.object({
         })
     )
 })
-const stateSchema = z.object({
-    snapshot: z
-        .looseObject({
-            stateVersion: z.number(),
-            ownerEpoch: z.number(),
-            requestId: z.string(),
-            state: z.record(z.string(), z.unknown())
-        })
-        .nullable(),
-    schema: z.record(z.string(), z.unknown()).nullable()
-})
+const fieldsSchema = z.object({ rows: z.array(z.tuple([z.string(), z.string()])) })
 
 type Inventory = z.infer<typeof inventorySchema>
 type ActorInstance = z.infer<typeof instanceSchema>
-type StateResponse = z.infer<typeof stateSchema>
 
 function registerInspectCommand(program: Command): void {
     program
         .command("inspect")
         .argument("[selector]", "actor instance as ActorName/actorId")
-        .description("Print actor inventory and the latest persisted state")
+        .description("Print actor inventory and an instance's state")
         .option("--json", "print machine-readable JSON")
         .option("--control-plane-url <url>", "control-plane origin (overrides DURABLE_ACTORS_CONTROL_PLANE_URL)")
         .addHelpText("after", connectionHelp)
@@ -77,7 +66,7 @@ async function inspect(selector: string | undefined, options: InspectOptions): P
 }
 
 async function inspectActors(
-    client: Pick<ControlPlaneClient, "listActors" | "getState">,
+    client: Pick<ControlPlaneClient, "listActors" | "queryData">,
     options: { selector?: string; json?: boolean } = {}
 ): Promise<{ text: string; warning?: string }> {
     const inventory = readInventory(await client.listActors())
@@ -87,7 +76,9 @@ async function inspectActors(
     const instance = findInstance(inventory, selector)
     if (!instance) throw new Error(`No actor instance ${selector.actorName}/${selector.actorId}.`)
     const state = readState(
-        await client.getState(new URLSearchParams({ actorName: selector.actorName, actorId: selector.actorId }))
+        await client.queryData(
+            new URLSearchParams({ ...selector, sql: "SELECT name, value FROM __terse_fields ORDER BY name" })
+        )
     )
     return {
         text: options.json
@@ -125,14 +116,13 @@ function formatInventory(inventory: Inventory): string {
     return [line(header[0]!, header[1]!, header[2]!), ...rows.map(row => line(row[0]!, row[1]!, row[2]!))].join("\n")
 }
 
-function formatInstance(selector: ActorSelector, instance: ActorInstance, state: StateResponse): string {
-    const missing = `No persisted snapshot for ${selector.actorName}/${selector.actorId}.`
+function formatInstance(selector: ActorSelector, instance: ActorInstance, state: Record<string, unknown>): string {
     return [
         `Actor: ${selector.actorName}`,
         `Instance ID: ${selector.actorId}`,
         `Status: ${instance.status}`,
         "State:",
-        state.snapshot ? stringify(state.snapshot.state) : missing
+        stringify(state)
     ].join("\n")
 }
 
@@ -151,10 +141,10 @@ function readInventory(value: unknown): Inventory {
     return result.data
 }
 
-function readState(value: unknown): StateResponse {
-    const result = stateSchema.safeParse(value)
+function readState(value: unknown): Record<string, unknown> {
+    const result = fieldsSchema.safeParse(value)
     if (!result.success) throw new Error("Invalid state response.")
-    return result.data
+    return Object.fromEntries(result.data.rows.map(([name, json]) => [name, JSON.parse(json)]))
 }
 
 function stringify(value: unknown): string {

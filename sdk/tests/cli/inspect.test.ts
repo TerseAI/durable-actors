@@ -36,16 +36,12 @@ const inventory = {
     ]
 }
 
-const snapshot = {
-    snapshot: {
-        stateVersion: 3,
-        ownerEpoch: 1,
-        requestId: "req-3",
-        state: { count: 3 },
-        attribution: { operation: "increment", connectionId: null, committedAtMs: 1234, interleaved: false }
-    },
-    schema: null
-}
+const fields = { columns: ["name", "value"], rows: [["count", "3"]], truncated: false }
+const fieldsQuery = new URLSearchParams({
+    actorName: "Counter",
+    actorId: "one",
+    sql: "SELECT name, value FROM __terse_fields ORDER BY name"
+}).toString()
 
 test("inspect selector is ActorName/actorId", () => {
     assert.deepEqual(parseActorSelector("Counter/one"), { actorName: "Counter", actorId: "one" })
@@ -65,58 +61,48 @@ test("inspect inventory text lists instances and an empty project", () => {
     )
 })
 
-test("inspect instance text is status and the latest state JSON", () => {
+test("inspect instance text is status and the state JSON", () => {
     const selector = { actorName: "Counter", actorId: "one" }
-    const text = formatInstance(selector, inventory.actors[0]!.instances[0]!, {
-        ...snapshot,
-        schema: { type: "object" }
-    })
+    const text = formatInstance(selector, inventory.actors[0]!.instances[0]!, { count: 3 })
     assert.equal(
         text,
         ["Actor: Counter", "Instance ID: one", "Status: live", "State:", "{", '  "count": 3', "}"].join("\n")
     )
-    assert.doesNotMatch(text, /sock-a|stateVersion|requestId|ownerEpoch|schema|increment/u)
-    assert.equal(
-        formatInstance(selector, inventory.actors[0]!.instances[0]!, { snapshot: null, schema: null }),
-        ["Actor: Counter", "Instance ID: one", "Status: live", "State:", "No persisted snapshot for Counter/one."].join(
-            "\n"
-        )
-    )
+    assert.doesNotMatch(text, /sock-a/u)
 })
 
 test("inspectActors prints JSON inventory and warns when connections are incomplete", async () => {
     const incomplete = { ...inventory, connectionsComplete: false }
     const result = await inspectActors(
-        { listActors: async () => incomplete, getState: async () => snapshot },
+        { listActors: async () => incomplete, queryData: async () => fields },
         { json: true }
     )
     assert.equal(result.warning, "Warning: connection inventory is incomplete.")
     assert.deepEqual(JSON.parse(result.text), incomplete)
 })
 
-test("inspectActors loads persisted state for a selector", async () => {
+test("inspectActors reads the instance's state fields", async () => {
     const requests: string[] = []
     const result = await inspectActors(
         {
             listActors: async () => inventory,
-            getState: async query => {
+            queryData: async (query: URLSearchParams) => {
                 requests.push(query.toString())
-                return snapshot
+                return fields
             }
         },
         { selector: "Counter/one" }
     )
-    assert.deepEqual(requests, ["actorName=Counter&actorId=one"])
+    assert.deepEqual(requests, [fieldsQuery])
     assert.match(result.text, /Actor: Counter/u)
     assert.match(result.text, /"count": 3/u)
-    assert.doesNotMatch(result.text, /stateVersion|requestId|ownerEpoch/u)
     assert.equal(result.warning, undefined)
 })
 
 test("inspectActors rejects a selector that is not in inventory", async () => {
     await assert.rejects(
         inspectActors(
-            { listActors: async () => inventory, getState: async () => snapshot },
+            { listActors: async () => inventory, queryData: async () => fields },
             { selector: "Counter/missing" }
         ),
         /No actor instance Counter\/missing/u
@@ -129,8 +115,8 @@ test("inspect CLI lists inventory and reads state from the control plane", async
         requests.push({ url: request.url!, authorization: request.headers.authorization })
         response.setHeader("content-type", "application/json")
         if (request.url === "/v1/projects/local/observe/actors") response.end(JSON.stringify(inventory))
-        else if (request.url === "/v1/projects/local/observe/state?actorName=Counter&actorId=one")
-            response.end(JSON.stringify(snapshot))
+        else if (request.url === `/v1/projects/local/observe/data/query?${fieldsQuery}`)
+            response.end(JSON.stringify(fields))
         else response.writeHead(404).end(JSON.stringify({ error: { message: "not found" } }))
     })
     t.after(() => server.close())
@@ -151,14 +137,14 @@ test("inspect CLI lists inventory and reads state from the control plane", async
     const detail = await run(process.execPath, [cli, "inspect", "Counter/one", "--control-plane-url", origin], { env })
     assert.match(detail.stdout, /Status: live/u)
     assert.match(detail.stdout, /"count": 3/u)
-    assert.doesNotMatch(detail.stdout, /stateVersion|requestId|ownerEpoch|sock-a/u)
+    assert.doesNotMatch(detail.stdout, /sock-a/u)
     assert.deepEqual(
         requests.map(request => request.url),
         [
             "/v1/projects/local/observe/actors",
             "/v1/projects/local/observe/actors",
             "/v1/projects/local/observe/actors",
-            "/v1/projects/local/observe/state?actorName=Counter&actorId=one"
+            `/v1/projects/local/observe/data/query?${fieldsQuery}`
         ]
     )
     assert.ok(requests.every(request => request.authorization === "Bearer inspect-key"))
@@ -171,7 +157,7 @@ test("inspect CLI reports a missing instance and an empty project", async t => {
             JSON.stringify(
                 request.url?.includes("/observe/actors")
                     ? { actors: [], connectionsComplete: true }
-                    : { snapshot: null, schema: null }
+                    : { columns: [], rows: [], truncated: false }
             )
         )
     })

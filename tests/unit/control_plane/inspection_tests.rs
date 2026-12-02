@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::{
     actor::ActorKey,
     actor_lifecycle::{LifecycleEvent, LifecycleKind, LifecycleReport, LifecycleStore},
-    bucket::{RuntimeStorage, testing::RuntimeFixture},
+    bucket::testing::RuntimeFixture,
     clock::{Clock, SystemClock},
     host::HostId,
 };
@@ -272,8 +272,6 @@ async fn observability_requires_admin_credentials() -> Result<()> {
         "/v1/projects/default/observe/queue-waits",
         "/v1/projects/default/observe/resources?actorName=Room&actorId=one&fromMs=0&toMs=1&bucketMs=1",
         "/v1/projects/default/observe/websockets",
-        "/v1/projects/default/observe/state?actorName=Room&actorId=one",
-        "/v1/projects/default/observe/state/history?actorName=Room&actorId=one",
         "/v1/projects/default/observe/residency",
         "/v1/projects/default/observe/events/history",
     ] {
@@ -299,7 +297,6 @@ struct Fixture {
     telemetry: Arc<SqliteTracePersistence>,
     live: InProcessFeed,
     _runtime: RuntimeFixture,
-    store: Arc<RuntimeStorage>,
     host: HostId,
     issuer: ActorJwtIssuer,
     origin: String,
@@ -318,7 +315,6 @@ impl Fixture {
         let traces =
             crate::request_traces::TraceStore::new(telemetry.clone(), Arc::new(live.clone()));
         let runtime = RuntimeFixture::new()?;
-        let store = runtime.runtime.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}", listener.local_addr()?);
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())?;
@@ -343,7 +339,7 @@ impl Fixture {
             Arc::new(lifecycle.clone()),
             traces.clone(),
         );
-        let inspector = ActorInspector::new(Arc::new(inventory), store.clone()).with_traces(traces);
+        let inspector = ActorInspector::new(Arc::new(inventory)).with_traces(traces);
         let routes = super::inspection::router(inspector, admin);
         let server = tokio::spawn(async { axum::serve(listener, routes).await });
         let host = HostId::new("host.v3.test");
@@ -352,7 +348,6 @@ impl Fixture {
             telemetry,
             live,
             _runtime: runtime,
-            store,
             host,
             issuer,
             origin,
@@ -1111,87 +1106,6 @@ async fn typed_observer_metrics_validate_ranges_and_return_uncached_results() ->
             .get("/v1/projects/default/observe/queue-waits?actorName=")
             .await?
             .status(),
-        StatusCode::BAD_REQUEST
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn state_inspection_reads_committed_values_and_retained_attribution() -> Result<()> {
-    use crate::{state_log::StateSnapshot, state_transport::SnapshotWriter};
-    let fixture = Fixture::start().await?;
-    let actor = fixture.actor("state-demo");
-    let loaded = fixture
-        ._runtime
-        .activate(&actor, &fixture.host, "state-session")
-        .await?;
-    for version in 1..=3 {
-        let plan = fixture
-            .store
-            .prepare_actor_write(&actor, &loaded.placement.lease, 1, version)
-            .await?;
-        let snapshot: StateSnapshot = serde_json::from_value(json!({
-            "stateVersion": version, "ownerEpoch": 1, "requestId": format!("req-{version}"),
-            "sqlite": crate::test_sqlite::snapshot(json!({"count": version, "settings": {"enabled": true}}))?, "completion": {"result": null},
-            "attribution": {"operation": "onMessage", "connectionId": "socket-a", "committedAtMs": 1234, "interleaved": false}
-        }))?;
-        fixture
-            .store
-            .write_snapshot(&plan, snapshot.encode()?)
-            .await?;
-    }
-    let path = "/v1/projects/default/observe/state?actorName=Room.with.dots&actorId=state-demo";
-    let response = fixture.get(path).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let current: Value = response.json().await?;
-    assert_eq!(current["snapshot"]["state"]["count"], 3);
-    assert_eq!(current["snapshot"]["requestId"], "req-3");
-    assert!(current["snapshot"].get("result").is_none());
-    let page: Value = fixture
-        .get(&path.replace("/state?", "/state/history?"))
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    assert_eq!(page["records"].as_array().unwrap().len(), 3);
-    assert_eq!(
-        page["records"][0]["attribution"]["connectionId"],
-        "socket-a"
-    );
-    assert!(page["records"][0].get("state").is_none());
-    let page_path = path.replace("/state?", "/state/history?");
-    let first: Value = fixture
-        .get(&format!("{page_path}&limit=2"))
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    assert_eq!(first["records"].as_array().unwrap().len(), 2);
-    assert_eq!(first["nextBefore"], 2);
-    let next: Value = fixture
-        .get(&format!("{page_path}&before=2&limit=2"))
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    assert_eq!(next["records"][0]["stateVersion"], 1);
-    assert!(next["nextBefore"].is_null());
-    let old: Value = fixture
-        .get(&format!("{path}&version=1"))
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    assert_eq!(old["snapshot"]["state"]["count"], 1);
-    let isolated: Value = fixture
-        .get(&path.replace("projects/default", "projects/other"))
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    assert!(isolated["snapshot"].is_null());
-    assert_eq!(
-        fixture.get(&format!("{path}&version=0")).await?.status(),
         StatusCode::BAD_REQUEST
     );
     Ok(())

@@ -14,12 +14,13 @@ use tracing::{info, warn};
 use crate::{
     actor::{ActorArgs, ActorExecutionResult, ActorInvocation, ActorKey, ActorSocketPublisher},
     control_plane::{ActorJwtVerifier, ActorPrincipal, OUTCOME_HEADER},
-    host::{ActorHost, HostId, sockets::HostSockets},
+    host::{ActorHost, HostId, data::ActorData, sockets::HostSockets},
     payload::{JsonBody, JsonPayload, JsonText},
 };
 
 pub(crate) struct ActorHostHttpService {
     host: Arc<ActorHost>,
+    data: Arc<ActorData>,
     session_id: String,
     auth: ActorJwtVerifier,
     sockets: Arc<HostSockets>,
@@ -28,12 +29,14 @@ pub(crate) struct ActorHostHttpService {
 impl ActorHostHttpService {
     pub(crate) fn new(
         host: Arc<ActorHost>,
+        data: Arc<ActorData>,
         session_id: String,
         auth: ActorJwtVerifier,
         sockets: Arc<HostSockets>,
     ) -> Self {
         Self {
             host,
+            data,
             session_id,
             auth,
             sockets,
@@ -49,6 +52,14 @@ impl ActorHostHttpService {
             .route(
                 "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/invoke",
                 post(invoke),
+            )
+            .route(
+                "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/data/query",
+                post(data_query),
+            )
+            .route(
+                "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/data/export",
+                post(data_export),
             )
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
@@ -173,6 +184,28 @@ impl ActorHostHttpService {
         Ok(())
     }
 
+    /// Data reads come from the control plane's observer, never from a delegated grant.
+    fn authorize_data(
+        &self,
+        headers: &HeaderMap,
+        actor: &ActorKey,
+        owner_epoch: u64,
+    ) -> Result<(), HttpError> {
+        let principal = self.authenticate(headers)?;
+        self.authorize(&principal, actor, owner_epoch)?;
+        if principal
+            .invocation
+            .as_ref()
+            .is_some_and(|capability| capability.grant.is_some())
+        {
+            return Err(HttpError(
+                StatusCode::FORBIDDEN,
+                "actor data is outside the actor grant".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn execute(
         &self,
         invocation: ActorInvocation,
@@ -286,6 +319,39 @@ async fn invoke(
         .await)
 }
 
+async fn data_query(
+    State(service): State<Arc<ActorHostHttpService>>,
+    Path(actor): Path<ActorKey>,
+    headers: HeaderMap,
+    body: Result<Json<DataQueryRequest>, JsonRejection>,
+) -> Result<Json<super::data::QueryResult>, HttpError> {
+    let Json(request) = body.map_err(json_error)?;
+    service.authorize_data(&headers, &actor, request.owner_epoch)?;
+    service
+        .data
+        .query(request.sql)
+        .await
+        .map(Json)
+        .map_err(bad_request)
+}
+
+async fn data_export(
+    State(service): State<Arc<ActorHostHttpService>>,
+    Path(actor): Path<ActorKey>,
+    headers: HeaderMap,
+    body: Result<Json<DataExportRequest>, JsonRejection>,
+) -> Result<Json<DataExportReply>, HttpError> {
+    let Json(request) = body.map_err(json_error)?;
+    service.authorize_data(&headers, &actor, request.owner_epoch)?;
+    let bytes = service
+        .data
+        .export(&request.upload_url)
+        .await
+        .map_err(internal)?;
+    info!(event = "actor_data_exported", project_id = %actor.project_id, actor_name = %actor.actor_name, actor_id = %actor.actor_id, bytes);
+    Ok(Json(DataExportReply { bytes }))
+}
+
 fn authorize_grant(
     grant: Option<&crate::control_plane::session::InvocationGrant>,
     method: Option<&str>,
@@ -353,6 +419,25 @@ struct InvokeRequest {
     method: String,
     #[serde(deserialize_with = "ActorArgs::deserialize_text")]
     args: ActorArgs,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DataQueryRequest {
+    owner_epoch: u64,
+    sql: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DataExportRequest {
+    owner_epoch: u64,
+    upload_url: String,
+}
+
+#[derive(Serialize)]
+struct DataExportReply {
+    bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -446,6 +531,9 @@ impl IntoResponse for HttpError {
 }
 fn bad_request(error: anyhow::Error) -> HttpError {
     HttpError(StatusCode::BAD_REQUEST, error.to_string())
+}
+fn internal(error: anyhow::Error) -> HttpError {
+    HttpError(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
 }
 fn json_error(error: JsonRejection) -> HttpError {
     HttpError(error.status(), error.body_text())

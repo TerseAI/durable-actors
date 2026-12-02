@@ -68,8 +68,9 @@ For a control plane serving multiple organizations, an authenticated proxy sends
 | `list_projects` | Deployed projects in your organization |
 | `describe_deployment` | Actor classes, their methods, and TypeScript declarations for every type |
 | `list_actors` | Actor classes, then a page of instances with their status and open connections |
-| `get_actor_state` | An instance's saved state, latest or by version, whole or at a JSON Pointer |
-| `list_state_history` | An instance's saved state versions |
+| `query_actor_data` | Read-only SQL on an instance's live database |
+| `get_actor_fields` | An instance's state fields: every key with its type and size, or one key's value |
+| `export_actor_data` | A download link for an instance's live database |
 | `list_requests` | Request history with outcomes, timing, and errors |
 | `list_logs` | Console output from actors |
 | `get_health` | Request counts, success rate, p95 latency, and the longest queue waits |

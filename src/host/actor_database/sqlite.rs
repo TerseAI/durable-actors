@@ -22,7 +22,7 @@ use written::{Indexes, WriteTarget};
 const FILES: &str = "actor invocations own SQLite database files";
 const RESERVED: &str = "SQLite runtime table names are reserved";
 const PRAGMAS: &str = "this SQLite pragma is managed by the actor runtime";
-const ALLOWED_PRAGMAS: [&str; 10] = [
+pub(crate) const ALLOWED_PRAGMAS: [&str; 10] = [
     "table_info",
     "table_xinfo",
     "index_info",

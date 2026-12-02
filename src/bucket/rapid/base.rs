@@ -152,7 +152,9 @@ pub(crate) fn parse(key: &str) -> Option<BaseName> {
         txid: parts.next()?.parse().ok()?,
         bytes: parts.next()?.parse().ok()?,
     };
-    parts.next().is_none().then_some(name)
+    // Some releases appended the archive time in unix ms; those bases stay readable.
+    let archived_at = parts.next().map(str::parse::<u64>);
+    (archived_at.is_none_or(|time| time.is_ok()) && parts.next().is_none()).then_some(name)
 }
 
 #[cfg(test)]

@@ -151,11 +151,7 @@ impl Moving {
             BucketOwnership::new(files.clone()),
             Arc::new(SystemClock),
         ));
-        let reader = RuntimeStorageReader::new(
-            files.clone(),
-            Arc::new(SystemClock),
-            Arc::new(crate::litestream::EmbeddedRestore),
-        )?;
+        let reader = RuntimeStorageReader::new(files.clone(), Arc::new(SystemClock))?;
         Ok(Self {
             _directory: directory,
             bucket: BucketOwnership::new(files.clone()),

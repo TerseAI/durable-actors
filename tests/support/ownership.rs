@@ -124,12 +124,9 @@ pub(crate) struct TestOwnership {
 
 impl Default for TestOwnership {
     fn default() -> Self {
-        let reader = RuntimeStorageReader::new(
-            Arc::new(MemoryBucket::default()),
-            Arc::new(SystemClock),
-            Arc::new(crate::litestream::EmbeddedRestore),
-        )
-        .expect("test storage reader");
+        let reader =
+            RuntimeStorageReader::new(Arc::new(MemoryBucket::default()), Arc::new(SystemClock))
+                .expect("test storage reader");
         let store = Arc::new(MemoryOwnership::default());
         Self {
             ownerships: Arc::new(Ownerships::new(store.clone(), Arc::new(reader))),

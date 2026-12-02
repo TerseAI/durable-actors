@@ -171,7 +171,6 @@ async fn host_storage(bucket: Arc<MemoryBucket>) -> Result<HostStorage> {
             Arc::new(crate::bucket::RuntimeStorageReader::new(
                 bucket.clone(),
                 Arc::new(SystemClock),
-                Arc::new(crate::litestream::EmbeddedRestore),
             )?),
         ),
         actor: actor.clone(),

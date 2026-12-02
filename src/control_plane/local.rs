@@ -303,7 +303,6 @@ struct LocalState {
         Arc<crate::request_traces::persistence::sqlite::SqliteTracePersistence>,
         crate::request_traces::live::InProcessFeed,
     ),
-    reader: Arc<RuntimeStorageReader>,
     ownerships: Arc<crate::ownership::Ownerships>,
     access: Arc<RuntimeAccess>,
     region: String,
@@ -328,7 +327,6 @@ async fn local_storage(options: &DevOptions, directory: &Path) -> Result<LocalSt
     let reader = Arc::new(RuntimeStorageReader::new(
         bucket.clone(),
         Arc::new(SystemClock),
-        Arc::new(crate::litestream::EmbeddedRestore),
     )?);
     let ownerships = Arc::new(crate::ownership::Ownerships::new(
         Arc::new(crate::ownership::BucketOwnership::new(bucket)),
@@ -344,7 +342,6 @@ async fn local_storage(options: &DevOptions, directory: &Path) -> Result<LocalSt
     Ok(LocalState {
         traces: crate::request_traces::TraceStore::new(telemetry.clone(), Arc::new(live.clone())),
         telemetry: (telemetry, live),
-        reader,
         ownerships,
         access: bootstrap,
         region: "north-america-east".into(),
@@ -459,8 +456,8 @@ async fn local_routes(
         Arc::new(service.lifecycle.clone()),
         storage.traces.clone(),
     ));
-    let inspector = super::inspection::ActorInspector::new(inventory, storage.reader.clone())
-        .with_traces(storage.traces.clone());
+    let inspector =
+        super::inspection::ActorInspector::new(inventory).with_traces(storage.traces.clone());
     let reload = LocalReload {
         service: service.clone(),
         admin: admin.clone(),
@@ -482,6 +479,13 @@ async fn local_routes(
     .await?;
     let public = public_api::router(service.clone(), admin.clone())
         .merge(super::inspection::local_router(inspector))
+        .merge(super::data::local_router(
+            service.clone(),
+            Some(Arc::new(super::data::Exports::Local {
+                directory: directory.canonicalize()?.join("exports"),
+                origin: origin.to_owned(),
+            })),
+        ))
         .nest("/node-cache", node_cache);
     let public = public
         .clone()

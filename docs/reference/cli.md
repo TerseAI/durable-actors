@@ -16,9 +16,10 @@ durable-actors [options] [command]
 | Command    | Description                                                     |
 | ---------- | --------------------------------------------------------------- |
 | `init`     | Create a sample actor project                                   |
+| `data`     | Read and export an instance's SQLite database                   |
 | `dev`      | Run local actors and reload code changes                        |
 | `generate` | Generate actor clients from the running server or a source file |
-| `inspect`  | Print actor inventory and the latest persisted state            |
+| `inspect`  | Print actor inventory and an instance's state                   |
 | `observe`  | Open the local observability UI                                 |
 | `start`    | Start the production control plane server                       |
 
@@ -111,7 +112,7 @@ durable-actors generate src/actors.py --language python
 
 ## durable-actors inspect
 
-Print actor inventory and the latest persisted state. It uses the same connection settings as `generate`. Without a selector, inspect lists every actor instance and its status. With `ActorName/actorId`, it prints that instance's status and latest persisted state as JSON.
+Print actor inventory and an instance's state. It uses the same connection settings as `generate`. Without a selector, inspect lists every actor instance and its status. With `ActorName/actorId`, it wakes that instance and prints its status and state fields as JSON.
 
 ```sh
 durable-actors inspect [ActorName/actorId] [--json] [--control-plane-url <url>]
@@ -132,6 +133,27 @@ When the control plane has not finished gathering socket metadata, inspect print
 durable-actors inspect
 durable-actors inspect Counter/one
 durable-actors inspect Counter/one --json
+```
+
+## durable-actors data
+
+Read and export an instance's SQLite database. It uses the same connection settings as `generate`. Both commands wake the instance and run on its host.
+
+```sh
+durable-actors data query <ActorName/actorId> <sql> [--json]
+durable-actors data export <ActorName/actorId> [-o <file>]
+```
+
+| Command  | Description                                                                     |
+| -------- | ------------------------------------------------------------------------------- |
+| `query`  | Run one read-only SQL statement on the live database and print up to 1,000 rows |
+| `export` | Download the live database as a SQLite file, `ActorName-actorId.sqlite` by default |
+
+State fields are rows of the `__terse_fields` table.
+
+```sh
+durable-actors data query Library/demo "SELECT * FROM books"
+durable-actors data export Library/demo
 ```
 
 ## durable-actors observe

@@ -10,6 +10,7 @@ use crate::{
     storage::{StateStream, snapshot_object_name},
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Past the lease of a claim made at the fixture's start.
 const EXPIRED: u64 = 1000 + crate::host_leases::MAX_HOST_LEASE_DURATION_MS;
@@ -726,11 +727,7 @@ impl Fixture {
         let runtime = RuntimeStorage::new(bucket.clone(), clock.clone())?;
         let ownerships = Ownerships::new(
             Arc::new(BucketOwnership::new(bucket.clone())),
-            Arc::new(RuntimeStorageReader::new(
-                bucket.clone(),
-                clock.clone(),
-                Arc::new(crate::litestream::EmbeddedRestore),
-            )?),
+            Arc::new(RuntimeStorageReader::new(bucket.clone(), clock.clone())?),
         );
         Ok(Self {
             _directory: directory,
@@ -757,12 +754,8 @@ impl Fixture {
         self.ownerships = Ownerships::new(
             Arc::new(BucketOwnership::new(self.bucket.clone())),
             Arc::new(
-                RuntimeStorageReader::new(
-                    self.bucket.clone(),
-                    self.clock.clone(),
-                    Arc::new(crate::litestream::EmbeddedRestore),
-                )?
-                .with_persistence(config, snapshots)?,
+                RuntimeStorageReader::new(self.bucket.clone(), self.clock.clone())?
+                    .with_persistence(config, snapshots)?,
             ),
         );
         Ok(self)

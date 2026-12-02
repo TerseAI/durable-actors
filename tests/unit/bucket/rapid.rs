@@ -506,12 +506,8 @@ impl Owners {
                 },
             ],
         };
-        let reader = RuntimeStorageReader::new(
-            f.archive.clone(),
-            clock.clone(),
-            Arc::new(crate::litestream::EmbeddedRestore),
-        )?
-        .with_persistence(config.clone(), Arc::new(f.store()?))?;
+        let reader = RuntimeStorageReader::new(f.archive.clone(), clock.clone())?
+            .with_persistence(config.clone(), Arc::new(f.store()?))?;
         let ownerships = crate::ownership::Ownerships::new(
             Arc::new(crate::ownership::BucketOwnership::new(f.archive.clone())),
             Arc::new(reader),

@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 
 use super::pages::{self, Cursor, Page};
 
-const MAX_SCHEMA_DEPTH: usize = 16;
 const MAX_LOG_MESSAGE_CHARS: usize = 2_000;
 const MAX_LISTED_CONNECTIONS: usize = 10;
 pub(super) const UNKNOWN_OUTCOME_HINT: &str =
@@ -313,170 +312,99 @@ impl InstanceView {
     }
 }
 
-#[derive(Deserialize)]
-pub(super) struct StateReply {
-    snapshot: Option<Snapshot>,
-    #[serde(default)]
-    schema: Option<Value>,
-}
-
-#[derive(Deserialize)]
-struct Snapshot {
-    #[serde(flatten)]
-    record: SnapshotRecord,
-    state: Value,
-}
-
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct SnapshotRecord {
-    state_version: u64,
-    #[serde(default)]
-    request_id: Option<String>,
-    #[serde(default)]
-    attribution: Attribution,
+pub(super) struct DataRows {
+    columns: Vec<String>,
+    /// Cells in column order; a BLOB is `{"blob": "<base64>"}`.
+    rows: Vec<Vec<Value>>,
+    /// More rows matched than were returned.
+    truncated: bool,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Attribution {
-    committed_at_ms: Option<u64>,
-    connection_id: Option<String>,
-    operation: Option<String>,
+#[derive(Deserialize)]
+pub(super) struct FieldRows {
+    rows: Vec<Vec<Value>>,
 }
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Version {
-    version: u64,
-    #[schemars(with = "Option<String>")]
-    #[serde(
-        serialize_with = "optional_timestamp",
-        skip_serializing_if = "Option::is_none"
-    )]
-    saved_at: Option<u64>,
+pub(super) struct ActorFields {
+    /// Every key, when no name was given.
     #[serde(skip_serializing_if = "Option::is_none")]
-    operation: Option<String>,
+    fields: Option<Vec<FieldSummary>>,
+    /// The named key, when one was given.
     #[serde(skip_serializing_if = "Option::is_none")]
-    request_id: Option<String>,
+    name: Option<String>,
+    /// The named key's value; absent when no field has that key.
     #[serde(skip_serializing_if = "Option::is_none")]
-    connection_id: Option<String>,
-}
-
-// One struct, not an untagged enum: MCP clients reject output schemas whose root is not an object.
-#[derive(Serialize, JsonSchema)]
-pub(super) struct StateView {
-    #[serde(flatten)]
-    version: Option<Version>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<String>,
-    state: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    schema: Option<Value>,
+    value: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
 }
 
-pub(super) struct StateQuery {
-    pub path: Option<String>,
-    pub include_schema: bool,
+#[derive(Serialize, JsonSchema)]
+struct FieldSummary {
+    name: String,
+    /// JSON type: object, array, text, integer, real, true, false or null.
+    #[serde(rename = "type")]
+    kind: String,
+    bytes: u64,
 }
 
-impl StateReply {
-    pub(super) fn view(self, query: StateQuery) -> StateView {
-        let Some(snapshot) = self.snapshot else {
-            return StateView {
-                version: None,
-                path: None,
-                state: Value::Null,
-                schema: None,
-                message: Some("This instance has no saved state yet.".into()),
-            };
-        };
-        let state = match &query.path {
-            Some(path) => snapshot.state.pointer(path).cloned().unwrap_or(Value::Null),
-            None => snapshot.state,
-        };
-        let schema = query
-            .include_schema
-            .then(|| self.schema.as_ref().and_then(state_schema))
-            .flatten();
-        StateView {
-            version: Some(snapshot.record.into()),
-            path: query.path,
-            state,
-            schema,
+impl FieldRows {
+    pub(super) fn keys(self) -> ActorFields {
+        let fields = self
+            .rows
+            .into_iter()
+            .map(|row| FieldSummary {
+                name: row
+                    .first()
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                kind: row
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                bytes: row.get(2).and_then(Value::as_u64).unwrap_or_default(),
+            })
+            .collect();
+        ActorFields {
+            fields: Some(fields),
+            name: None,
+            value: None,
             message: None,
         }
     }
-}
 
-impl From<SnapshotRecord> for Version {
-    fn from(record: SnapshotRecord) -> Self {
-        Self {
-            version: record.state_version,
-            saved_at: record.attribution.committed_at_ms,
-            operation: record.attribution.operation,
-            request_id: record.request_id,
-            connection_id: record.attribution.connection_id,
+    pub(super) fn value(self, name: &str) -> ActorFields {
+        let stored = self
+            .rows
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next());
+        let value = stored.map(|value| match value {
+            Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+            other => other,
+        });
+        ActorFields {
+            fields: None,
+            name: Some(name.into()),
+            message: value.is_none().then(|| format!("No field named {name}.")),
+            value,
         }
     }
 }
 
-fn state_schema(schema: &Value) -> Option<Value> {
-    let definitions = schema.get("definitions")?;
-    Some(resolve_refs(definitions.get("State")?, definitions, 0))
-}
-
-fn resolve_refs(schema: &Value, definitions: &Value, depth: usize) -> Value {
-    match schema {
-        Value::Object(fields) => {
-            let target = fields
-                .get("$ref")
-                .and_then(Value::as_str)
-                .and_then(|reference| reference.strip_prefix("#/definitions/"))
-                .and_then(|name| definitions.get(name));
-            match target {
-                Some(target) if depth < MAX_SCHEMA_DEPTH => {
-                    resolve_refs(target, definitions, depth + 1)
-                }
-                Some(_) => schema.clone(),
-                None => fields
-                    .iter()
-                    .map(|(key, value)| (key.clone(), resolve_refs(value, definitions, depth)))
-                    .collect(),
-            }
-        }
-        Value::Array(items) => items
-            .iter()
-            .map(|item| resolve_refs(item, definitions, depth))
-            .collect(),
-        other => other.clone(),
-    }
-}
-
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct StateHistoryReply {
-    records: Vec<SnapshotRecord>,
-    next_before: Option<u64>,
-}
-
-#[derive(Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct StateHistory {
-    versions: Vec<Version>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    next_before: Option<u64>,
-}
-
-impl From<StateHistoryReply> for StateHistory {
-    fn from(reply: StateHistoryReply) -> Self {
-        Self {
-            versions: reply.records.into_iter().map(Version::from).collect(),
-            next_before: reply.next_before,
-        }
-    }
+pub(super) struct DataExport {
+    /// Download link for the SQLite file.
+    url: String,
+    bytes: u64,
+    expires_in_seconds: u64,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]

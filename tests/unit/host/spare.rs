@@ -30,7 +30,6 @@ async fn generic_bun_host_restores_committed_state_before_becoming_ready() -> Re
         Arc::new(crate::bucket::RuntimeStorageReader::new(
             files,
             Arc::new(crate::clock::SystemClock),
-            Arc::new(crate::litestream::EmbeddedRestore),
         )?),
     ));
     let (control_plane, server) =

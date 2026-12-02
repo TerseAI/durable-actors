@@ -1,5 +1,7 @@
 import { useParams } from "react-router"
 
+import { Activity, Database } from "lucide-react"
+
 import { useData } from "../../client/DatatContext.js"
 import { useTimeWindow } from "../../client/TimeRangeContext.js"
 import { formatAgo, formatClock, formatDuration } from "../../format.js"
@@ -8,6 +10,7 @@ import { useInstancePage } from "../../hooks/useInstancePage.js"
 import { useRequestHistogram } from "../../hooks/useRequests.js"
 import { useResidency } from "../../hooks/useResidency.js"
 import { useResources } from "../../hooks/useResources.js"
+import { useUrlParams } from "../../hooks/useUrlParams.js"
 import { averageQueueWait, averageServerTime } from "../../lib/requestStats.js"
 import { describeWindow } from "../../lib/timeRange.js"
 import type { InstanceRow } from "../../types/Actors.js"
@@ -20,7 +23,9 @@ import { RequestRateTrend } from "../overview/requestRateCard.js"
 import { TimeRangeControl } from "../timeRange/timeRangeControl.js"
 import { PageHeader } from "../ui/pageHeader.js"
 import { Skeleton } from "../ui/skeleton.js"
+import { Tabs } from "../ui/tabs.js"
 
+import { DatabaseTab } from "./databaseTab.js"
 import { CpuCard, MemoryCard, StorageCard } from "./resourceCards.js"
 
 export function InstancePage() {
@@ -30,18 +35,43 @@ export function InstancePage() {
     const { data, error } = useInstancePage({ actorName, actorId, limit: 1 }, timeWindow.live)
     const instance = data?.instances[0] ?? null
     const livePeriods = residency && residency.periods.filter(period => period.actorId === actorId && period.status === "live")
+    const { params, update } = useUrlParams()
+    const tab = params.get("tab") === "database" ? "database" : "observability"
 
     return (
         <section aria-labelledby="instance-heading" className="flex flex-col gap-5">
-            <InstanceHeader actorName={actorName} actorId={actorId} instance={instance} livePeriods={livePeriods} timeWindow={timeWindow} loading={!data && !error} />
+            <InstanceHeader
+                actorName={actorName}
+                actorId={actorId}
+                instance={instance}
+                livePeriods={livePeriods}
+                timeWindow={timeWindow}
+                loading={!data && !error}
+                timeRange={tab === "observability"}
+            />
             {data && !instance ? (
                 <p className="text-[13px] text-muted-foreground">
                     No {actorName} instance named {actorId} is deployed.
                 </p>
             ) : (
                 <>
-                    <InstanceMetrics actorName={actorName} actorId={actorId} />
-                    <LogsCard actorName={actorName} actorId={actorId} methods={data?.methods} timeWindow={timeWindow} />
+                    <Tabs
+                        label="Instance views"
+                        value={tab}
+                        onChange={value => update({ tab: value === "database" ? value : null }, { push: true })}
+                        options={[
+                            { value: "observability", label: "Observability", icon: <Activity /> },
+                            { value: "database", label: "Database", icon: <Database /> }
+                        ]}
+                    />
+                    {tab === "database" ? (
+                        <DatabaseTab key={`${actorName}/${actorId}`} actorName={actorName} actorId={actorId} />
+                    ) : (
+                        <>
+                            <InstanceMetrics actorName={actorName} actorId={actorId} />
+                            <LogsCard actorName={actorName} actorId={actorId} methods={data?.methods} timeWindow={timeWindow} />
+                        </>
+                    )}
                 </>
             )}
         </section>
@@ -90,9 +120,10 @@ type InstanceHeaderProps = {
     livePeriods: ResidencyPeriod[] | null
     timeWindow: TimeWindow
     loading: boolean
+    timeRange: boolean
 }
 
-function InstanceHeader({ actorName, actorId, instance, livePeriods, timeWindow, loading }: InstanceHeaderProps) {
+function InstanceHeader({ actorName, actorId, instance, livePeriods, timeWindow, loading, timeRange }: InstanceHeaderProps) {
     const live = instance?.status === "live"
     return (
         <PageHeader
@@ -115,7 +146,7 @@ function InstanceHeader({ actorName, actorId, instance, livePeriods, timeWindow,
                     </>
                 )
             }
-            aside={<TimeRangeControl />}
+            aside={timeRange && <TimeRangeControl />}
         />
     )
 }
