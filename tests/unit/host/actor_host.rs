@@ -758,6 +758,25 @@ async fn controlled_host() -> (
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_keeps_the_host_from_idling_until_it_drops() -> Result<()> {
+    let (host, _started, _release) = controlled_host().await;
+    let mut status = host.status();
+    let held = host.hold();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        status.wait_for(|status| status.idle_since.is_none()),
+    )
+    .await??;
+    drop(held);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        status.wait_for(|status| status.idle_since.is_some()),
+    )
+    .await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn active_time_stops_when_a_busy_actor_stops() -> Result<()> {
     let (host, _started, _release) = controlled_host().await;
     let mut status = host.status();

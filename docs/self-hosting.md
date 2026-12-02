@@ -34,6 +34,19 @@ gcloud iam service-accounts add-iam-policy-binding "$GSA" --project="$PROJECT" \
 
 The bucket stores immutable code, state snapshots and, unless `storage.ownership` is `postgres`, actor ownership under separate prefixes. Actor pods receive credentials scoped to their own state and deployed code. Do not configure lifecycle deletion for referenced state or code. Take PostgreSQL backups and rehearse recovery alongside the retained bucket data.
 
+Database exports are copies under `exports/`, downloaded through links that last 15 minutes. The controller signs those links as its own service account, and only the copies under `exports/` should expire:
+
+```sh
+gcloud iam service-accounts add-iam-policy-binding "$GSA" --project="$PROJECT" \
+  --role=roles/iam.serviceAccountTokenCreator --member="serviceAccount:${GSA}"
+cat > exports-lifecycle.json <<'EOF'
+{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 1, "matchesPrefix": ["exports/"]}}]}
+EOF
+gcloud storage buckets update "gs://${BUCKET}" --lifecycle-file=exports-lifecycle.json
+```
+
+`--lifecycle-file` replaces the bucket's rules, so merge this rule into any you already have.
+
 ## Create credentials
 
 Create the controller namespace and a stable signing key. Set `POSTGRES_URL` to your reachable PostgreSQL connection string. The Secret remains stable across chart upgrades.

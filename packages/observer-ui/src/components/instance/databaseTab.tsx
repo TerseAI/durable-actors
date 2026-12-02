@@ -317,12 +317,12 @@ function EmptyState({ icon, title, description }: { icon: ReactNode; title: stri
 }
 
 function tableQuery(table: string): string {
-    return `SELECT * FROM "${table}" LIMIT 100`
+    return `SELECT * FROM "${table.replaceAll('"', '""')}" LIMIT 100`
 }
 
 /** The table a `SELECT * FROM "name"` from the table list reads, to highlight it. */
 function tableIn(sql: string): string | undefined {
-    return /^SELECT \* FROM "([^"]+)" LIMIT 100$/u.exec(sql)?.[1]
+    return /^SELECT \* FROM "((?:[^"]|"")+)" LIMIT 100$/u.exec(sql)?.[1]?.replaceAll('""', '"')
 }
 
 function display(cell: unknown): string {
@@ -332,7 +332,8 @@ function display(cell: unknown): string {
 
 /** Splits (name, type, column) rows into the sidebar's tables and the editor's completion schema. */
 function readSchema(listed: DataRows): { tables: string[]; schema: SqlSchema } {
-    const schema: SqlSchema = {}
+    // Table names such as `constructor` must not resolve to inherited properties.
+    const schema: SqlSchema = Object.create(null)
     const tables = new Set<string>()
     for (const [name, type, column] of listed.rows) {
         if (name === fieldsTable) continue

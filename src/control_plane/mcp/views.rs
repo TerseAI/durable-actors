@@ -325,6 +325,8 @@ pub(super) struct DataRows {
 #[derive(Deserialize)]
 pub(super) struct FieldRows {
     rows: Vec<Vec<Value>>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -343,6 +345,19 @@ pub(super) struct ActorFields {
     message: Option<String>,
 }
 
+fn more_keys(rows: &[Vec<Value>]) -> String {
+    let last = rows
+        .last()
+        .and_then(|row| row.first())
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .replace('\'', "''");
+    format!(
+        "Only the first {} keys are listed. List the rest with query_actor_data: SELECT name FROM __terse_fields WHERE name > '{last}' ORDER BY name",
+        rows.len()
+    )
+}
+
 #[derive(Serialize, JsonSchema)]
 struct FieldSummary {
     name: String,
@@ -354,6 +369,7 @@ struct FieldSummary {
 
 impl FieldRows {
     pub(super) fn keys(self) -> ActorFields {
+        let message = self.truncated.then(|| more_keys(&self.rows));
         let fields = self
             .rows
             .into_iter()
@@ -375,7 +391,7 @@ impl FieldRows {
             fields: Some(fields),
             name: None,
             value: None,
-            message: None,
+            message,
         }
     }
 

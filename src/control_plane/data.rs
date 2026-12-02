@@ -115,6 +115,7 @@ async fn store_local_export(
     tokio::fs::create_dir_all(&directory)
         .await
         .map_err(ApiError::internal)?;
+    remove_expired_exports(&directory).await;
     let mut file = tokio::fs::File::create(path)
         .await
         .map_err(ApiError::internal)?;
@@ -145,6 +146,25 @@ async fn read_local_export(
         body,
     )
         .into_response())
+}
+
+/// Local exports outlive their links otherwise; Cloud Storage removes them with a lifecycle rule.
+async fn remove_expired_exports(directory: &std::path::Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let expired = entry
+            .metadata()
+            .await
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > EXPORT_LINK_LIFETIME);
+        if expired {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
 }
 
 fn local_export(directory: &std::path::Path, name: &str) -> Result<std::path::PathBuf, ApiError> {

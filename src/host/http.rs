@@ -327,6 +327,7 @@ async fn data_query(
 ) -> Result<Json<super::data::QueryResult>, HttpError> {
     let Json(request) = body.map_err(json_error)?;
     service.authorize_data(&headers, &actor, request.owner_epoch)?;
+    let _held = service.host.hold();
     service
         .data
         .query(request.sql)
@@ -343,6 +344,7 @@ async fn data_export(
 ) -> Result<Json<DataExportReply>, HttpError> {
     let Json(request) = body.map_err(json_error)?;
     service.authorize_data(&headers, &actor, request.owner_epoch)?;
+    let _held = service.host.hold();
     let bytes = service
         .data
         .export(&request.upload_url)

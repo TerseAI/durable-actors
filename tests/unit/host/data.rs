@@ -30,6 +30,23 @@ fn reads_rows_as_json() {
 }
 
 #[test]
+fn bounds_what_a_query_holds() {
+    let (_directory, path) = database();
+    let huge = query(&path, "SELECT zeroblob(100000000)").unwrap_err();
+    assert!(huge.to_string().contains("too big"), "{huge}");
+    let wide = query(&path, "SELECT randomblob(5000000)").unwrap_err();
+    assert!(wide.to_string().contains("larger than 4 MiB"), "{wide}");
+    let capped = query(
+        &path,
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10) \
+         SELECT randomblob(1000000) FROM n",
+    )
+    .unwrap();
+    assert_eq!(capped.rows.len(), 3);
+    assert!(capped.truncated);
+}
+
+#[test]
 fn refuses_writes_and_attached_files() {
     let (_directory, path) = database();
     for sql in [

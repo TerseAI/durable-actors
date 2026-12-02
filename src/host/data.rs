@@ -3,6 +3,7 @@ use base64::Engine;
 use rusqlite::{
     Connection, OpenFlags,
     hooks::{AuthAction, AuthContext, Authorization},
+    limits::Limit,
     types::ValueRef,
 };
 use serde::Serialize;
@@ -17,6 +18,9 @@ use super::actor_database::HostDatabase;
 
 const MAX_ROWS: usize = 1_000;
 const MAX_BYTES: usize = 4 << 20;
+// SQLite refuses to build or load a larger value, which bounds what one query allocates. Values
+// stored above it can only be read in part, with substr().
+const MAX_VALUE_BYTES: i32 = 64 << 20;
 const MAX_QUERY_TIME: Duration = Duration::from_secs(10);
 
 /// Queries and exports the actor's live database.
@@ -94,6 +98,7 @@ fn open(database: &Path) -> Result<Connection> {
         database,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;
     let started = Instant::now();
     connection.progress_handler(10_000, Some(move || started.elapsed() > MAX_QUERY_TIME))?;
     Ok(connection)
@@ -122,18 +127,23 @@ fn read_rows(mut statement: rusqlite::Statement<'_>) -> Result<QueryResult> {
     let (mut rows, mut bytes) = (Vec::new(), 0);
     let mut query = statement.query([])?;
     while let Some(row) = query.next()? {
-        if rows.len() == MAX_ROWS || bytes > MAX_BYTES {
+        let values = (0..width)
+            .map(|index| row.get_ref(index))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let size = values.iter().map(value_bytes).sum::<usize>();
+        ensure!(
+            size <= MAX_BYTES,
+            "a row is larger than 4 MiB; select fewer columns or part of a value, such as substr(value, 1, 1000)"
+        );
+        if rows.len() == MAX_ROWS || bytes + size > MAX_BYTES {
             return Ok(QueryResult {
                 columns,
                 rows,
                 truncated: true,
             });
         }
-        let cells = (0..width)
-            .map(|index| row.get_ref(index).map(cell))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        bytes += cells.iter().map(cell_bytes).sum::<usize>();
-        rows.push(cells);
+        bytes += size;
+        rows.push(values.into_iter().map(cell).collect());
     }
     Ok(QueryResult {
         columns,
@@ -156,10 +166,11 @@ fn cell(value: ValueRef<'_>) -> Value {
     }
 }
 
-fn cell_bytes(value: &Value) -> usize {
+/// A value's size once encoded as JSON, counting a BLOB as its base64 text.
+fn value_bytes(value: &ValueRef<'_>) -> usize {
     match value {
-        Value::String(text) => text.len(),
-        Value::Object(blob) => blob.get("blob").and_then(Value::as_str).map_or(0, str::len),
+        ValueRef::Text(text) => text.len(),
+        ValueRef::Blob(blob) => blob.len().div_ceil(3) * 4,
         _ => 8,
     }
 }

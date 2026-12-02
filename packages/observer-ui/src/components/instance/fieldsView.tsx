@@ -42,6 +42,7 @@ const treeStyle = {
 /** The actor's fields as a key-value store: keys on the left, the opened key's value on the right. */
 export function FieldsView({ client, actor }: { client: DataClient; actor: Actor }) {
     const [keys, setKeys] = useState<FieldKey[] | null>(null)
+    const [truncated, setTruncated] = useState(false)
     const [error, setError] = useState<string | null>(null)
     const [filter, setFilter] = useState("")
     const [opened, setOpened] = useState<Opened | null>(null)
@@ -57,6 +58,7 @@ export function FieldsView({ client, actor }: { client: DataClient; actor: Actor
                     items: items === null ? null : Number(items)
                 }))
                 setKeys(listed)
+                setTruncated(result.truncated)
                 if (listed[0]) void open(listed[0])
             },
             failure => setError(message(failure))
@@ -92,7 +94,8 @@ export function FieldsView({ client, actor }: { client: DataClient; actor: Actor
     return (
         <div className="flex flex-col gap-2">
             <p className="text-xs text-muted-foreground tabular-nums">
-                {keys.length} {keys.length === 1 ? "key" : "keys"} · {formatBytes(total)}
+                {truncated ? `First ${keys.length.toLocaleString()} keys` : `${keys.length} ${keys.length === 1 ? "key" : "keys"}`} · {formatBytes(total)}
+                {truncated && " · query __terse_fields to see the rest"}
             </p>
             <div className="grid min-h-80 overflow-hidden rounded-lg border md:grid-cols-[260px_minmax(0,1fr)]">
                 <div className="flex min-w-0 flex-col border-b md:border-r md:border-b-0">
