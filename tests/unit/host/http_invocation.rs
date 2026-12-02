@@ -268,20 +268,27 @@ impl HttpHost {
             storage.clone(),
             Arc::new(crate::sockets::SocketRegistry::default()),
         ));
+        let endpoint = HostEndpoint {
+            id: crate::host::HostId::new("host.v3.revision-1.host-1"),
+            route: "http://host.invalid".into(),
+        };
+        let database = HostDatabase::new(
+            endpoint.clone(),
+            storage,
+            Arc::new(FakeStateTransport::default()),
+            replication().await,
+            None,
+        );
         let host = Arc::new(
-            create_host(
-                HostEndpoint {
-                    id: crate::host::HostId::new("host.v3.revision-1.host-1"),
-                    route: "http://host.invalid".into(),
-                },
+            ActorHost::new(
+                endpoint,
+                counter(),
                 Arc::new(ControlledExecutor {
                     started: started_tx,
                     release: release.clone(),
                 }),
-                storage,
-                Arc::new(FakeStateTransport::default()),
+                database.clone(),
                 sockets.clone(),
-                replication().await,
             )
             .with_traces(tracer),
         );
@@ -301,8 +308,10 @@ impl HttpHost {
             ActorTokenPurpose::Invocation,
             Duration::from_secs(60),
         )?;
+        let data = crate::host::data::ActorData::new(database);
         let service = ActorHostHttpService::new(
             host.clone(),
+            Arc::new(data),
             "00000000-0000-4000-8000-000000000001".into(),
             auth,
             sockets,

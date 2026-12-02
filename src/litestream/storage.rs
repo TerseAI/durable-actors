@@ -451,6 +451,7 @@ fn range(name: &str) -> Option<(u64, u64)> {
     (first > 0 && first <= last).then_some((first, last))
 }
 
+#[cfg(test)]
 pub(crate) async fn restored_fields(
     directory: tempfile::TempDir,
     restore: &dyn DatabaseRestore,
@@ -523,6 +524,7 @@ async fn restore_onto_base(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn read_fields(db: &rusqlite::Connection) -> Result<serde_json::Value> {
     let mut statement = db.prepare("SELECT name, value FROM __terse_fields ORDER BY name")?;
     let rows = statement.query_map([], |row| {

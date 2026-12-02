@@ -40,13 +40,7 @@ class Observer {
     constructor(
         private readonly client: Pick<
             ControlPlaneClient,
-            | "checkConnection"
-            | "listActors"
-            | "getMetrics"
-            | "listQueueWaits"
-            | "listWebSockets"
-            | "getState"
-            | "listStateHistory"
+            "checkConnection" | "listActors" | "getMetrics" | "listQueueWaits" | "listWebSockets"
         > &
             Partial<
                 Pick<
@@ -59,6 +53,8 @@ class Observer {
                     | "listLogs"
                     | "getLogHistogram"
                     | "getRequestHistogram"
+                    | "queryData"
+                    | "exportData"
                 >
             >,
         private readonly openBrowser: (url: string) => Promise<unknown>,
@@ -136,6 +132,15 @@ class Observer {
         }
         const url = new URL(request.url!, `http://${host}`)
         const pathname = url.pathname
+        const dataRoutes: Record<string, ((...args: never[]) => Promise<unknown>) | undefined> = {
+            "GET /api/observe/data/query": this.client.queryData?.bind(this.client, url.searchParams),
+            "POST /api/observe/data/export": this.client.exportData?.bind(this.client)
+        }
+        const data = dataRoutes[`${request.method} ${pathname}`]
+        if (data) {
+            await this.forwardData(request, response, data)
+            return
+        }
         if (request.method !== "GET" && request.method !== "HEAD") {
             response.writeHead(405, { allow: "GET, HEAD" }).end()
             return
@@ -153,8 +158,6 @@ class Observer {
         const history = {
             "/api/observe/residency": this.client.listResidency,
             "/api/observe/events/history": this.client.listEventHistory,
-            "/api/observe/state": this.client.getState,
-            "/api/observe/state/history": this.client.listStateHistory,
             "/api/observe/requests": this.client.listRequests,
             "/api/observe/requests/histogram": this.client.getRequestHistogram,
             "/api/observe/metrics": this.client.getMetrics,
@@ -250,6 +253,32 @@ class Observer {
         }
     }
 
+    /** Data Studio replies carry the control plane's message, such as a SQL error, to the page. */
+    private async forwardData(
+        request: IncomingMessage,
+        response: ServerResponse,
+        call: (...args: never[]) => Promise<unknown>
+    ): Promise<void> {
+        const controller = new AbortController()
+        const disconnect = () => controller.abort()
+        response.once("close", disconnect)
+        try {
+            const send = call as (...args: unknown[]) => Promise<unknown>
+            const result =
+                request.method === "POST"
+                    ? await send(await readJsonBody(request), controller.signal)
+                    : await send(controller.signal)
+            response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(result))
+        } catch (error) {
+            if (!response.destroyed)
+                response
+                    .writeHead(502, { "content-type": "application/json" })
+                    .end(JSON.stringify({ error: error instanceof Error ? error.message : "Request failed" }))
+        } finally {
+            response.off("close", disconnect)
+        }
+    }
+
     private async actorInventory(request: IncomingMessage, response: ServerResponse): Promise<void> {
         let status = 200
         let result: unknown
@@ -275,6 +304,15 @@ class Observer {
         response.writeHead(status, { "content-type": "application/json" })
         response.end(request.method === "HEAD" ? undefined : JSON.stringify(result))
     }
+}
+
+async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+    let text = ""
+    for await (const chunk of request) {
+        text += chunk
+        if (text.length > 65_536) throw new Error("Request body is too large")
+    }
+    return JSON.parse(text)
 }
 
 export { Observer, registerObserveCommand }

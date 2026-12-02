@@ -234,18 +234,15 @@ async fn control_plane_routes(
         ));
     }
     let authority = Arc::new(GcsBucket::new(&config.storage.bucket).await?);
+    let exports = Arc::new(super::data::Exports::gcs(config.storage.bucket.clone())?);
     let registry = Arc::new(super::PostgresAdminRegistry::from_database(
         database.clone(),
     ));
     let snapshots =
         snapshot_store(authority.clone(), &config.storage.persistence, stop.clone()).await?;
     let storage = Arc::new(
-        RuntimeStorageReader::new(
-            authority.clone(),
-            Arc::new(crate::clock::SystemClock),
-            Arc::new(crate::litestream::EmbeddedRestore),
-        )?
-        .with_persistence(config.storage.persistence, snapshots)?,
+        RuntimeStorageReader::new(authority.clone(), Arc::new(crate::clock::SystemClock))?
+            .with_persistence(config.storage.persistence, snapshots)?,
     );
     let ownerships = Arc::new(crate::ownership::Ownerships::new(
         ownership_store(
@@ -354,10 +351,14 @@ async fn control_plane_routes(
     let discovery = super::discovery::router(&issuer, &public_origin)?;
     let admin = super::admin::AdminService::new(config.api_key, registry, issuer)?
         .with_invoke_api_key(config.invoke_api_key)?;
-    let inspector =
-        super::inspection::ActorInspector::new(inventory, storage.clone()).with_traces(traces);
+    let inspector = super::inspection::ActorInspector::new(inventory).with_traces(traces);
     let public_api = super::public_api::router(service.clone(), admin.clone())
         .merge(super::inspection::router(inspector, admin.clone()))
+        .merge(super::data::router(
+            service.clone(),
+            admin.clone(),
+            Some(exports),
+        ))
         .merge(discovery);
     let public_api = super::request_log::logged(
         public_api

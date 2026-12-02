@@ -6,6 +6,7 @@ mod client;
 pub(crate) mod code_update;
 mod contract_api;
 pub(crate) mod contracts;
+mod data;
 pub(crate) use client::{HostAuthorization, LeaseFence};
 mod discovery;
 mod event_history;

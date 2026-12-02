@@ -711,10 +711,12 @@ impl Stack {
             Duration::from_secs(60),
         )?;
         let serving_host = host.clone();
+        let serving_data = Arc::new(crate::host::data::ActorData::new(database.clone()));
         let http_sockets = local_sockets.clone();
         tasks.spawn(async move {
             let routes = crate::host::http::ActorHostHttpService::new(
                 serving_host,
+                serving_data,
                 "00000000-0000-4000-8000-000000000001".into(),
                 auth,
                 http_sockets,

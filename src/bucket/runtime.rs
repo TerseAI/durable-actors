@@ -1,12 +1,10 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 
 use crate::{
     actor::ActorKey,
@@ -18,12 +16,10 @@ use crate::{
     storage::{SnapshotReader, SnapshotRef, VerifiedSnapshot, WritePlan, snapshot_position},
 };
 
-use super::{Bucket, replace};
+use super::Bucket;
 
 mod activation;
 pub(crate) use activation::CachedBase;
-mod history;
-pub(crate) use history::ActorStateReader;
 mod session;
 
 #[cfg(test)]
@@ -36,9 +32,7 @@ pub struct RuntimeStorage {
 }
 
 pub struct RuntimeStorageReader {
-    restore: Arc<dyn crate::litestream::DatabaseRestore>,
     pub(crate) clock: Arc<dyn crate::clock::Clock>,
-    authority: Arc<dyn Bucket>,
     snapshots: Arc<dyn super::SnapshotStore>,
     pub(crate) persistence: super::SnapshotStoreConfig,
 }
@@ -60,11 +54,7 @@ struct UploadedSnapshots {
 impl RuntimeStorage {
     pub fn new(authority: Arc<dyn Bucket>, clock: Arc<dyn crate::clock::Clock>) -> Result<Self> {
         Ok(Self {
-            reader: RuntimeStorageReader::new(
-                authority,
-                clock,
-                Arc::new(crate::litestream::EmbeddedRestore),
-            )?,
+            reader: RuntimeStorageReader::new(authority, clock)?,
             owned: Mutex::new(HashMap::new()),
             uploaded: Mutex::new(HashMap::new()),
         })
@@ -112,14 +102,11 @@ impl RuntimeStorageReader {
     pub(crate) fn new(
         authority: Arc<dyn Bucket>,
         clock: Arc<dyn crate::clock::Clock>,
-        restore: Arc<dyn crate::litestream::DatabaseRestore>,
     ) -> Result<Self> {
         Ok(Self {
-            restore,
             clock,
-            snapshots: Arc::new(super::BucketSnapshots(authority.clone())),
+            snapshots: Arc::new(super::BucketSnapshots(authority)),
             persistence: super::SnapshotStoreConfig::Local,
-            authority,
         })
     }
 

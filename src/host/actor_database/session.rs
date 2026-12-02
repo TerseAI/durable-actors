@@ -72,6 +72,10 @@ impl DatabaseSession {
         resident.database.size().await.ok().flatten()
     }
 
+    pub(super) fn database_path(&self) -> Option<PathBuf> {
+        self.cached_state.as_ref().map(|state| state.sqlite.path())
+    }
+
     pub(super) async fn prepare_invocation(
         &mut self,
         invocation: &ActorInvocation,

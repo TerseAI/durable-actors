@@ -26,6 +26,9 @@ fn a_base_name_records_its_epoch_version_transaction_and_size() {
         bytes: 4096,
     };
     assert_eq!(parse(&key), Some(name));
+    let timed = key.replace(".sqlite", "~1796173277807.sqlite");
+    assert_eq!(parse(&timed), Some(name));
+    assert_eq!(parse(&key.replace(".sqlite", "~soon.sqlite")), None);
 }
 
 #[test]

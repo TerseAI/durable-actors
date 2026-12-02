@@ -12,7 +12,7 @@ use super::*;
 async fn lists_developer_tools() {
     let reply = rpc(test_router(Router::new()).await, "tools/list", json!({})).await;
     let tools = reply["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     for tool in tools {
         assert_eq!(tool["outputSchema"]["type"], "object", "{}", tool["name"]);
     }
@@ -385,8 +385,9 @@ async fn every_actor_tool_hides_projects_outside_the_organization() {
     for name in [
         "describe_deployment",
         "list_actors",
-        "get_actor_state",
-        "list_state_history",
+        "query_actor_data",
+        "get_actor_fields",
+        "export_actor_data",
         "list_requests",
         "list_logs",
         "get_health",
@@ -396,7 +397,7 @@ async fn every_actor_tool_hides_projects_outside_the_organization() {
         "send_feedback",
     ] {
         let (_, reply) = rpc_as(router.clone(), "tools/call", json!({"name":name, "arguments":{
-            "projectId":"private", "organizationId":"org-other", "actorName":"Counter", "actorId":"one", "method":"increment", "message":"hi"
+            "projectId":"private", "organizationId":"org-other", "actorName":"Counter", "actorId":"one", "method":"increment", "message":"hi", "sql":"SELECT 1"
         }}), Some("org-test"), "secret").await;
         assert_eq!(reply["result"]["isError"], true, "{name}: {reply}");
         assert_eq!(

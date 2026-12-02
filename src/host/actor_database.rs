@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 mod session;
 mod sqlite;
 use session::DatabaseSession;
+pub(super) use sqlite::ALLOWED_PRAGMAS as READ_PRAGMAS;
 
 #[async_trait]
 pub(crate) trait ActorStorage: Send + Sync {
@@ -254,6 +255,13 @@ impl HostDatabase {
         }
     }
 
+    /// The open database's file, which a separate read-only connection can read.
+    pub(super) async fn path(&self) -> Result<std::path::PathBuf> {
+        let (reply, path) = oneshot::channel();
+        self.send(Command::DatabasePath { reply }).await?;
+        path.await?.context("actor database is not open")
+    }
+
     async fn send(&self, command: Command) -> Result<()> {
         ensure!(!self.stopped.is_cancelled(), "database service stopped");
         self.commands
@@ -434,6 +442,9 @@ enum Command {
     DatabaseSize {
         reply: oneshot::Sender<Option<u64>>,
     },
+    DatabasePath {
+        reply: oneshot::Sender<Option<std::path::PathBuf>>,
+    },
 }
 
 struct PendingCompletion {
@@ -508,6 +519,9 @@ impl DatabaseService {
             }
             Command::DatabaseSize { reply } => {
                 let _ = reply.send(self.session.database_bytes().await);
+            }
+            Command::DatabasePath { reply } => {
+                let _ = reply.send(self.session.database_path());
             }
         }
         true

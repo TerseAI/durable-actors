@@ -34,6 +34,19 @@ gcloud iam service-accounts add-iam-policy-binding "$GSA" --project="$PROJECT" \
 
 The bucket stores immutable code, state snapshots and, unless `storage.ownership` is `postgres`, actor ownership under separate prefixes. Actor pods receive credentials scoped to their own state and deployed code. Do not configure lifecycle deletion for referenced state or code. Take PostgreSQL backups and rehearse recovery alongside the retained bucket data.
 
+Database exports are copies under `exports/`, downloaded through links that last 15 minutes. The controller signs those links as its own service account, and only the copies under `exports/` should expire:
+
+```sh
+gcloud iam service-accounts add-iam-policy-binding "$GSA" --project="$PROJECT" \
+  --role=roles/iam.serviceAccountTokenCreator --member="serviceAccount:${GSA}"
+cat > exports-lifecycle.json <<'EOF'
+{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 1, "matchesPrefix": ["exports/"]}}]}
+EOF
+gcloud storage buckets update "gs://${BUCKET}" --lifecycle-file=exports-lifecycle.json
+```
+
+`--lifecycle-file` replaces the bucket's rules, so merge this rule into any you already have.
+
 ## Create credentials
 
 Create the controller namespace and a stable signing key. Set `POSTGRES_URL` to your reachable PostgreSQL connection string. The Secret remains stable across chart upgrades.
@@ -151,7 +164,7 @@ nodeCache:
 
 When actor hosts can start in either of two regions, put one Rapid bucket in a zone of each and set `placement: nearest`. Each host then opens its log in both zones at assignment, keeps whichever opens first (normally its own region), and writes only there for that session. Each write has one Rapid copy, as with a single zone. Switching between `all` and `nearest` with the same buckets needs no migration.
 
-The Standard bucket remains required. Startup checks Rapid storage class, actual zonal placement, and that no lifecycle rule deletes log objects. The pool manager deletes history that bases cover, and the chart starts that sweep in dry-run mode. Keep it there through the first 30 days and a rollback drill. `historySweeper.minAgeHours` sets how long covered history stays, which is also how far back the observer's state history reaches. If Rapid streams cannot be opened at activation, the runtime can persist immutable Standard snapshots.
+The Standard bucket remains required. Startup checks Rapid storage class, actual zonal placement, and that no lifecycle rule deletes log objects. The pool manager deletes history that bases cover, and the chart starts that sweep in dry-run mode. Keep it there through the first 30 days and a rollback drill. `historySweeper.minAgeHours` sets how long covered history stays. If Rapid streams cannot be opened at activation, the runtime can persist immutable Standard snapshots.
 
 Storage mode and bucket identities are bound to existing actor ownership records. Select the mode before creating actors in an installation. Changing an existing installation's mode needs a planned data migration; a Helm values change alone does not migrate actor state.
 

@@ -5,6 +5,7 @@ import path from "node:path"
 import { styleText } from "node:util"
 import validatePackageName from "validate-npm-package-name"
 
+import { registerDataCommand } from "./cli/data.js"
 import { registerDevCommand } from "./cli/dev.js"
 import { registerGenerateCommand } from "./cli/generate.js"
 import { registerInspectCommand } from "./cli/inspect.js"
@@ -30,6 +31,7 @@ try {
                 .default("actor")
         )
         .action(initializeProject)
+    registerDataCommand(program)
     registerDevCommand(program)
     registerGenerateCommand(program)
     registerInspectCommand(program)

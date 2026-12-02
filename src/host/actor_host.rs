@@ -203,6 +203,14 @@ impl ActorHost {
         .0
     }
 
+    /// Keeps the host from idling or finishing a drain until the returned guard drops, for work
+    /// outside actor calls such as reading the database.
+    pub(crate) fn hold(&self) -> oneshot::Sender<()> {
+        let (guard, released) = oneshot::channel();
+        let _ = self.mailbox.send(ActorMessage::Hold(released));
+        guard
+    }
+
     pub(crate) async fn drain(&self, timeout: Duration) -> Result<()> {
         let _ = self.mailbox.send(ActorMessage::Drain);
         let mut status = self.status.clone();
@@ -341,6 +349,7 @@ impl Actor {
                 }
                 message = self.requests.recv(), if open => match message {
                     Some(ActorMessage::Request(request)) => self.receive(*request),
+                    Some(ActorMessage::Hold(released)) => self.transfers.push(released),
                     Some(ActorMessage::Drain) => self.draining = true,
                     None => open = false,
                 },
@@ -902,6 +911,7 @@ fn failed(code: &str, message: impl Into<String>) -> ActorExecutionResult {
 
 enum ActorMessage {
     Request(Box<ActorRequest>),
+    Hold(oneshot::Receiver<()>),
     Drain,
 }
 

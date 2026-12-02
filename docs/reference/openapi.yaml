@@ -566,14 +566,14 @@ paths:
                 "400": { $ref: "#/components/responses/InvalidRequest" }
                 "401": { $ref: "#/components/responses/Unauthenticated" }
                 "500": { $ref: "#/components/responses/Internal" }
-    /v1/projects/{project_id}/observe/state:
+    /v1/projects/{project_id}/observe/data/query:
         parameters:
             - { $ref: "#/components/parameters/ProjectId" }
         get:
-            operationId: getActorState
+            operationId: queryActorData
             tags: [Observability]
-            summary: Read an actor snapshot from storage
-            description: Reads existing persisted snapshots without activating the actor. Uploads may lag completed requests. History is limited by the bucket lifecycle.
+            summary: Run read-only SQL on an actor's database
+            description: Runs one read-only statement on the actor's live database, on its host, waking the actor if it sleeps. Returns up to 1,000 rows.
             parameters:
                 - name: actorName
                   in: query
@@ -583,51 +583,54 @@ paths:
                   in: query
                   required: true
                   schema: { type: string, pattern: "^[A-Za-z0-9._-]{1,128}$" }
-                - name: version
+                - name: sql
                   in: query
-                  schema: { type: integer, minimum: 1 }
+                  required: true
+                  schema: { type: string }
             responses:
                 "200":
-                    description: Persisted state inspection result.
+                    description: Query rows.
                     headers:
                         Cache-Control: { $ref: "#/components/headers/NoStore" }
                     content:
                         application/json:
-                            schema: { $ref: "#/components/schemas/ActorStateResponse" }
+                            schema: { $ref: "#/components/schemas/ActorDataRows" }
                 "400": { $ref: "#/components/responses/InvalidRequest" }
                 "401": { $ref: "#/components/responses/Unauthenticated" }
                 "500": { $ref: "#/components/responses/Internal" }
-    /v1/projects/{project_id}/observe/state/history:
+    /v1/projects/{project_id}/observe/data/export:
         parameters:
             - { $ref: "#/components/parameters/ProjectId" }
-        get:
-            operationId: listActorStateHistory
+        post:
+            operationId: exportActorData
             tags: [Observability]
-            summary: List actor snapshot metadata from storage
-            description: Reads existing persisted snapshots without activating the actor. Uploads may lag completed requests. History is limited by the bucket lifecycle.
-            parameters:
-                - name: actorName
-                  in: query
-                  required: true
-                  schema: { type: string, pattern: "^[A-Za-z0-9._-]{1,48}$" }
-                - name: actorId
-                  in: query
-                  required: true
-                  schema: { type: string, pattern: "^[A-Za-z0-9._-]{1,128}$" }
-                - name: before
-                  in: query
-                  schema: { type: integer, minimum: 1 }
-                - name: limit
-                  in: query
-                  schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+            summary: Export an actor's database
+            description: The actor's host uploads a copy of its live SQLite database, waking the actor if it sleeps. Links last 15 minutes.
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            type: object
+                            additionalProperties: false
+                            required: [actorName, actorId]
+                            properties:
+                                actorName: { type: string }
+                                actorId: { type: string }
             responses:
                 "200":
-                    description: Persisted state inspection result.
+                    description: Download link.
                     headers:
                         Cache-Control: { $ref: "#/components/headers/NoStore" }
                     content:
                         application/json:
-                            schema: { $ref: "#/components/schemas/ActorStateHistory" }
+                            schema:
+                                type: object
+                                required: [url, bytes, expiresInSeconds]
+                                properties:
+                                    url: { type: string, format: uri }
+                                    bytes: { type: integer, minimum: 0 }
+                                    expiresInSeconds: { type: integer, minimum: 1 }
                 "400": { $ref: "#/components/responses/InvalidRequest" }
                 "401": { $ref: "#/components/responses/Unauthenticated" }
                 "500": { $ref: "#/components/responses/Internal" }
@@ -1741,42 +1744,16 @@ components:
                 queueWaits: { type: integer, minimum: 0, description: How many requests waited in the queue. }
                 runMs: { type: number, minimum: 0, description: Summed time excluding the queue wait. }
                 routingMs: { type: number, minimum: 0, description: Summed time spent routing requests to the host. }
-        StateAttribution:
-            type: [object, "null"]
-            required: [operation, connectionId, committedAtMs, interleaved]
-            properties:
-                operation: { type: string }
-                connectionId: { type: [string, "null"] }
-                committedAtMs: { type: integer, minimum: 0 }
-                interleaved: { type: boolean, description: Other requests may have contributed to this snapshot during reentrant execution. }
-        StateRecord:
+        ActorDataRows:
             type: object
-            required: [stateVersion, ownerEpoch, requestId, attribution]
+            required: [columns, rows, truncated]
             properties:
-                stateVersion: { type: integer, minimum: 1 }
-                ownerEpoch: { type: integer, minimum: 1 }
-                requestId: { type: string }
-                attribution: { $ref: "#/components/schemas/StateAttribution" }
-        ActorStateResponse:
-            type: object
-            required: [snapshot, schema]
-            properties:
-                snapshot:
-                    anyOf:
-                        - type: "null"
-                        - allOf:
-                              - { $ref: "#/components/schemas/StateRecord" }
-                              - type: object
-                                required: [state]
-                                properties:
-                                    state: { type: object, additionalProperties: true }
-                schema: { type: [object, "null"], description: Persisted field schema from the current deployment contract. }
-        ActorStateHistory:
-            type: object
-            required: [records, nextBefore]
-            properties:
-                records: { type: array, items: { $ref: "#/components/schemas/StateRecord" } }
-                nextBefore: { type: [integer, "null"], minimum: 1 }
+                columns: { type: array, items: { type: string } }
+                rows:
+                    type: array
+                    description: Cells in column order. A BLOB is an object with its base64 bytes in `blob`.
+                    items: { type: array, items: {} }
+                truncated: { type: boolean, description: More rows matched than were returned. }
         TraceRecord:
             type: object
             required:

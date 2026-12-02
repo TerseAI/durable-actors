@@ -94,8 +94,10 @@ pub(super) async fn serve_assigned_host(
     let mut lease_lost = renewal.lease_lost();
     let mut status = host.status();
 
+    let data = super::data::ActorData::new(database.clone());
     let service = ActorHostHttpService::new(
         host.clone(),
+        Arc::new(data),
         config.identity.session_id.clone(),
         invocation_auth,
         sockets.clone(),
