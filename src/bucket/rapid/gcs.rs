@@ -44,6 +44,7 @@ impl RapidSnapshots {
     pub(crate) fn gcs(
         config: &SnapshotStoreConfig,
         clients: GcsClients,
+        manifests: Arc<dyn ManifestStore>,
         stop: CancellationToken,
         actor: Option<&crate::actor::ActorKey>,
     ) -> Result<Self> {
@@ -71,7 +72,15 @@ impl RapidSnapshots {
                 }) as Arc<dyn LogZone>
             })
             .collect();
-        let store = Self::new(archive, snapshots, zones, *placement, *archive_batch, stop)?;
+        let store = Self::new(
+            archive,
+            snapshots,
+            manifests,
+            zones,
+            *placement,
+            *archive_batch,
+            stop,
+        )?;
         if let Some(actor) = actor {
             store.prepare(actor)?;
         }

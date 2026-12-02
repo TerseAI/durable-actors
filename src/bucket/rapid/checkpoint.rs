@@ -159,8 +159,8 @@ struct LogHistory<'a> {
 
 struct EpochHistory {
     records: Option<BTreeMap<String, Payload>>,
-    /// Every key the archive holds under the epoch, which names its log segments.
-    listed: Arc<std::collections::BTreeSet<String>>,
+    /// The epoch's log segments.
+    listed: Arc<manifests::EpochListing>,
     indexes: Vec<String>,
     indexed: BTreeMap<String, Payload>,
     checkpoints: std::collections::BTreeSet<String>,
@@ -203,16 +203,11 @@ impl LogHistory<'_> {
                 .saturating_sub(EPOCHS_PER_WAVE - 1)
                 .max(base_epoch)
                 .max(1);
-            let storage = self.storage;
-            let mut wave: Vec<(String, EpochHistory)> = stream::iter((lowest..=next).rev())
-                .map(|epoch| async move {
-                    let prefix = format!("{root}/{epoch:032x}");
-                    let history = list_epoch(storage, &prefix).await?;
-                    anyhow::Ok((prefix, history))
-                })
-                .buffered(EPOCHS_PER_WAVE as usize)
-                .try_collect()
-                .await?;
+            let prefixes: Vec<String> = (lowest..=next)
+                .rev()
+                .map(|epoch| format!("{root}/{epoch:032x}"))
+                .collect();
+            let mut wave = list_wave(self.storage, prefixes).await?;
             let checkpoint = wave
                 .iter()
                 .find_map(|(_, epoch)| epoch.checkpoint_at_or_below(version));
@@ -269,15 +264,39 @@ const EPOCHS_PER_WAVE: u64 = 64;
 /// Bounds the listing for a history that has gone without checkpoints for a long time.
 const MAX_PLANNED_EPOCHS: usize = 1024;
 
-async fn list_epoch(storage: &LogStorage, prefix: &str) -> Result<EpochHistory> {
-    let prefix_key = format!("{prefix}/");
-    let (keys, listed) = tokio::join!(
-        storage.snapshots.list(&prefix_key),
-        storage.epoch_keys(&prefix_key)
+/// Lists a wave of epochs: their checkpoints and heads one epoch at a time, and their log
+/// segments in one request.
+async fn list_wave(
+    storage: &LogStorage,
+    prefixes: Vec<String>,
+) -> Result<Vec<(String, EpochHistory)>> {
+    let keys: Vec<String> = prefixes.iter().map(|prefix| format!("{prefix}/")).collect();
+    let (snapshots, listings) = tokio::join!(
+        stream::iter(keys)
+            .map(|prefix: String| async move { storage.snapshots.list(&prefix).await })
+            .buffered(EPOCHS_PER_WAVE as usize)
+            .try_collect::<Vec<_>>(),
+        storage.epoch_listings(&prefixes)
     );
-    let keys = keys?;
-    let index = format!("{}index~", object_name(&prefix_key)?);
+    prefixes
+        .into_iter()
+        .zip(snapshots?)
+        .zip(listings)
+        .map(|((prefix, keys), listed)| {
+            let history = epoch_history(&prefix, keys, listed)?;
+            Ok((prefix, history))
+        })
+        .collect()
+}
+
+fn epoch_history(
+    prefix: &str,
+    keys: Vec<String>,
+    listed: Arc<manifests::EpochListing>,
+) -> Result<EpochHistory> {
+    let index = format!("{}index~", object_name(&format!("{prefix}/"))?);
     let indexes = listed
+        .keys
         .iter()
         .filter(|key| key.starts_with(&index))
         .cloned()

@@ -5,6 +5,7 @@ storage:
   bucket: ""
   mode: standard
   ownership: bucket
+  manifests: bucket
   rapid:
     buckets: []
     placement: all

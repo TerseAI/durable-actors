@@ -17,12 +17,11 @@ impl LogStorage {
 
     pub async fn records(&self, prefix: &str, fence: bool) -> Result<BTreeMap<String, Payload>> {
         let started = std::time::Instant::now();
-        let physical = super::super::rapid::object_name(prefix)?;
-        let listed: BTreeSet<String> = self.archive.list(&physical).await?.into_iter().collect();
+        let listing = self.epoch_listing(prefix).await?;
         let mut records = BTreeMap::new();
         let manifests = self
             .read_segments(
-                &[(prefix.to_owned(), &listed)],
+                &[(prefix.to_owned(), &listing)],
                 fence,
                 &|_, _| false,
                 &mut |object, state| insert(&mut records, object, state),
@@ -38,27 +37,49 @@ impl LogStorage {
         Ok(records)
     }
 
-    /// Every key the archive holds under an epoch's `prefix`: its manifests, markers, batches and
-    /// indexes. A failed listing leaves the epoch to be read on demand.
-    pub async fn epoch_keys(&self, prefix: &str) -> Arc<BTreeSet<String>> {
-        let listed = match object_name(prefix) {
-            Ok(physical) => self.archive.list(&physical).await,
-            Err(error) => Err(error),
+    /// The log segments under the epoch `prefix`.
+    pub async fn epoch_listing(&self, prefix: &str) -> Result<EpochListing> {
+        let (actor, epoch) = manifests::parse_epoch_prefix(prefix)?;
+        self.manifests
+            .list(&actor, &[epoch])
+            .await?
+            .pop()
+            .context("missing epoch listing")
+    }
+
+    /// The listings of one actor's epoch `prefixes`, in one request. A failed listing leaves those
+    /// epochs to be read on demand.
+    pub async fn epoch_listings(&self, prefixes: &[String]) -> Vec<Arc<EpochListing>> {
+        let listed = async {
+            let mut actor = None;
+            let mut epochs = Vec::new();
+            for prefix in prefixes {
+                let (owner, epoch) = manifests::parse_epoch_prefix(prefix)?;
+                ensure!(
+                    actor.get_or_insert_with(|| owner.clone()) == &owner,
+                    "epochs of different actors"
+                );
+                epochs.push(epoch);
+            }
+            match actor {
+                Some(actor) => self.manifests.list(&actor, &epochs).await,
+                None => Ok(Vec::new()),
+            }
         };
-        Arc::new(listed.map_or_else(
-            |error| {
-                tracing::warn!(event = "rapid_epoch_listing_failed", prefix, %error);
-                BTreeSet::new()
-            },
-            |keys| keys.into_iter().collect(),
-        ))
+        match listed.await {
+            Ok(listings) => listings.into_iter().map(Arc::new).collect(),
+            Err(error) => {
+                tracing::warn!(event = "rapid_epoch_listing_failed", %error);
+                prefixes.iter().map(|_| Arc::default()).collect()
+            }
+        }
     }
 
     /// Reads, at once, the log segments of the given epochs, and keeps their records above
     /// `first` through `head`, so a restore walks that history in memory.
     pub async fn prefetch_segments(
         &self,
-        epochs: &[(String, Arc<BTreeSet<String>>)],
+        epochs: &[(String, Arc<EpochListing>)],
         first: u64,
         head: u64,
     ) -> index::Prefetched {
@@ -71,7 +92,7 @@ impl LogStorage {
         // Live segments read as bounded ranges, and archived ones through their indexes.
         let live = self.live_manifests();
         let skip =
-            |listed: &BTreeSet<String>, key: &str| live.contains(key) || archived(listed, key);
+            |listing: &EpochListing, key: &str| live.contains(key) || archived(&listing.keys, key);
         let read = self
             .read_segments(&epochs, false, &skip, &mut |object, state| {
                 if super::super::snapshots::version(&object)
@@ -102,32 +123,32 @@ impl LogStorage {
         }
     }
 
-    /// Reads every segment whose manifest `listed` holds and `skip` passes over,
-    /// `PREFETCH_BATCHES` at a time, and passes each checked record to `keep`. Returns how many
-    /// segments it read.
+    /// Reads every segment `epochs` list that `skip` passes over, `PREFETCH_BATCHES` at a time,
+    /// and passes each checked record to `keep`. Returns how many segments it read.
     async fn read_segments(
         &self,
-        epochs: &[(String, &BTreeSet<String>)],
+        epochs: &[(String, &EpochListing)],
         fence: bool,
-        skip: &(dyn Fn(&BTreeSet<String>, &str) -> bool + Sync),
+        skip: &(dyn Fn(&EpochListing, &str) -> bool + Sync),
         keep: &mut (dyn FnMut(String, Payload) -> Result<()> + Send),
     ) -> Result<usize> {
-        let manifests: Vec<(usize, String)> = epochs
-            .iter()
-            .enumerate()
-            .flat_map(|(epoch, (_, listed))| {
-                listed
-                    .iter()
-                    .filter(|key| key.ends_with(".manifest"))
-                    .filter(|key| !skip(listed, key))
-                    .map(move |key| (epoch, key.clone()))
-            })
-            .collect();
+        let mut manifests = Vec::new();
+        for (epoch, (_, listing)) in epochs.iter().enumerate() {
+            for (key, manifest) in listing.segments()? {
+                if !skip(listing, &key) {
+                    manifests.push((epoch, key, manifest));
+                }
+            }
+        }
         let count = manifests.len();
         let mut segments = stream::iter(manifests)
-            .map(|(epoch, key): (usize, String)| async move {
-                let (prefix, listed) = &epochs[epoch];
-                self.read_manifest(&key, prefix, fence, Some(listed)).await
+            .map(|(epoch, key, manifest)| async move {
+                let (prefix, listing) = &epochs[epoch];
+                let manifest = self.manifest(&key, manifest, prefix).await?;
+                let records = self
+                    .read_segment(&manifest, fence, Some(&listing.keys))
+                    .await?;
+                anyhow::Ok((manifest, records))
             })
             .buffer_unordered(PREFETCH_BATCHES);
         while let Some((manifest, segment)) = segments.try_next().await? {
@@ -144,22 +165,27 @@ impl LogStorage {
         Ok(count)
     }
 
-    async fn read_manifest(
+    /// The manifest at `key`, read from the archive unless a listing returned it, checked to
+    /// belong to the epoch `prefix`.
+    pub async fn manifest(
         &self,
         key: &str,
+        listed: Option<Manifest>,
         prefix: &str,
-        fence: bool,
-        listed: Option<&BTreeSet<String>>,
-    ) -> Result<(Manifest, Vec<Record>)> {
-        let stored = self
-            .archive
-            .get(key)
-            .await?
-            .context("log manifest disappeared")?;
-        let manifest: Manifest = serde_json::from_reader(stored.bytes.reader())?;
+    ) -> Result<Manifest> {
+        let manifest = match listed {
+            Some(manifest) => manifest,
+            None => {
+                let stored = self
+                    .archive
+                    .get(key)
+                    .await?
+                    .context("log manifest disappeared")?;
+                serde_json::from_reader(stored.bytes.reader())?
+            }
+        };
         manifest.validate(key, prefix, &self.zones)?;
-        let records = self.read_segment(&manifest, fence, listed).await?;
-        Ok((manifest, records))
+        Ok(manifest)
     }
 
     /// A segment's records from its Rapid replicas, merged with any archived copy. `listed`, the

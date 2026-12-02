@@ -73,6 +73,7 @@ impl HostStorage {
                     &bucket,
                     config.persistence,
                     credentials,
+                    Arc::new(crate::bucket::ControlPlaneManifests::new(client.clone())),
                     warm,
                     &stop,
                     &actor,
@@ -113,6 +114,7 @@ impl HostStorage {
         bucket: &str,
         persistence: crate::bucket::SnapshotStoreConfig,
         credentials: HostCredentials,
+        manifests: Arc<dyn crate::bucket::ManifestStore>,
         warm: Option<WarmStorage>,
         stop: &CancellationToken,
         actor: &ActorKey,
@@ -136,6 +138,7 @@ impl HostStorage {
             Some(_) => Arc::new(RapidSnapshots::gcs(
                 &persistence,
                 state.clients(),
+                manifests,
                 stop.clone(),
                 Some(actor),
             )?),
@@ -275,6 +278,7 @@ impl ActorStorage for HostStorage {
             bucket: forwarding.bucket.clone(),
             persistence: forwarding.persistence.clone(),
             access_token: tokens.as_ref()?.state.access_token.clone(),
+            control_plane_token: self.observer.token().ok(),
         })
     }
 

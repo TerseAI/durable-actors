@@ -54,16 +54,9 @@ impl Segment {
             writers.push(writer);
         }
         let zones = storage.replica_zones(&manifest)?;
-        let key = manifest.key()?;
         let open_ms = started.elapsed().as_secs_f64() * 1000.0;
         ensure!(
-            bounded(replace(
-                storage.archive.as_ref(),
-                &key,
-                None,
-                crate::payload::encode(&manifest)?
-            ))
-            .await?,
+            bounded(storage.manifests.publish(&manifest)).await?,
             "conflicting log manifest"
         );
         tracing::info!(

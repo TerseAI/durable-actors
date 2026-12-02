@@ -341,7 +341,7 @@ async fn refuses_a_symlinked_database_directory() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn drops_an_unclaimed_prepared_base_without_another_prepare() -> Result<()> {
     let staging = tempfile::tempdir()?;
-    let restores = Restores::new(None, staging.path().to_owned());
+    let restores = Restores::new(None, staging.path().to_owned(), None);
     let store = Arc::new(FromBase(base("base", 5, Arc::new(Empty))));
     let prepared = prepared("base", b"pages", store)?;
     restores

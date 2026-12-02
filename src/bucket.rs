@@ -2,7 +2,11 @@ pub(crate) mod access;
 mod file;
 mod gcs;
 mod rapid;
-pub(crate) use rapid::{RAPID_OPERATION_TIMEOUT, RapidSnapshots};
+pub(crate) use rapid::manifests::{
+    ArchiveManifests, ControlPlaneManifests, EpochListing, ManifestStore, MovingManifests,
+    PostgresManifests,
+};
+pub(crate) use rapid::{Manifest as LogManifest, RAPID_OPERATION_TIMEOUT, RapidSnapshots};
 pub(crate) mod recovery;
 mod snapshots;
 #[cfg(test)]
@@ -43,6 +47,19 @@ pub trait Bucket: Send + Sync {
         bytes: Payload,
     ) -> Result<bool>;
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
+    /// One page of the keys under `prefix` that end with `suffix`, after `page`, and the next
+    /// page's token, empty after the last.
+    async fn page_ending(
+        &self,
+        prefix: &str,
+        suffix: &str,
+        page: &str,
+    ) -> Result<(Vec<String>, String)> {
+        anyhow::ensure!(page.is_empty(), "this bucket lists in one page");
+        let mut keys = self.list(prefix).await?;
+        keys.retain(|key| key.ends_with(suffix));
+        Ok((keys, String::new()))
+    }
     /// Writes the object to a new file at `path` and returns its size, or `None` when missing.
     async fn download_to(&self, key: &str, path: &std::path::Path) -> Result<Option<u64>> {
         let Some(object) = self.get(key).await? else {
