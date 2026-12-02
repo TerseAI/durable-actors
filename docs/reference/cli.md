@@ -112,15 +112,16 @@ durable-actors generate src/actors.py --language python
 
 ## durable-actors inspect
 
-Print actor inventory and an instance's state. It uses the same connection settings as `generate`. Without a selector, inspect lists every actor instance and its status. With `ActorName/actorId`, it wakes that instance and prints its status and state fields as JSON.
+Print actor inventory and an instance's state. It uses the same connection settings as `generate`. Without arguments, inspect lists every actor instance and its status. With an actor class and instance ID, it wakes that instance and prints its status and state fields as JSON.
 
 ```sh
-durable-actors inspect [ActorName/actorId] [--json] [--control-plane-url <url>]
+durable-actors inspect [<class> <id>] [--json] [--control-plane-url <url>]
 ```
 
-| Argument            | Required | Description                                              |
-| ------------------- | -------- | -------------------------------------------------------- |
-| `ActorName/actorId` | No       | Actor class and instance identity, separated by a slash |
+| Argument  | Required       | Description                    |
+| --------- | -------------- | ------------------------------ |
+| `<class>` | With `<id>`    | Actor class, such as `Counter` |
+| `<id>`    | With `<class>` | Instance ID, such as `lobby`   |
 
 | Flag                        | Description                                                         |
 | --------------------------- | ------------------------------------------------------------------- |
@@ -131,8 +132,8 @@ When the control plane has not finished gathering socket metadata, inspect print
 
 ```sh
 durable-actors inspect
-durable-actors inspect Counter/one
-durable-actors inspect Counter/one --json
+durable-actors inspect Counter one
+durable-actors inspect Counter one --json
 ```
 
 ## durable-actors data
@@ -140,20 +141,20 @@ durable-actors inspect Counter/one --json
 Read and export an instance's SQLite database. It uses the same connection settings as `generate`. Both commands wake the instance and run on its host.
 
 ```sh
-durable-actors data query <ActorName/actorId> <sql> [--json]
-durable-actors data export <ActorName/actorId> [-o <file>]
+durable-actors data query <class> <id> <sql> [--json]
+durable-actors data export <class> <id> [-o <file>]
 ```
 
-| Command  | Description                                                                     |
-| -------- | ------------------------------------------------------------------------------- |
-| `query`  | Run one read-only SQL statement on the live database and print up to 1,000 rows |
+| Command  | Description                                                                        |
+| -------- | ---------------------------------------------------------------------------------- |
+| `query`  | Run one read-only SQL statement on the live database and print up to 1,000 rows    |
 | `export` | Download the live database as a SQLite file, `ActorName-actorId.sqlite` by default |
 
 State fields are rows of the `__terse_fields` table.
 
 ```sh
-durable-actors data query Library/demo "SELECT * FROM books"
-durable-actors data export Library/demo
+durable-actors data query Library demo "SELECT * FROM books"
+durable-actors data export Library demo
 ```
 
 ## durable-actors observe

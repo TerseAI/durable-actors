@@ -6,7 +6,7 @@ import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 
-import { formatInstance, formatInventory, inspectActors, parseActorSelector } from "../../src/cli/inspect.js"
+import { actorInstance, formatInstance, formatInventory, inspectActors } from "../../src/cli/inspect.js"
 
 const run = promisify(execFile)
 const cli = fileURLToPath(new URL("../../../dist/cli.js", import.meta.url))
@@ -43,14 +43,17 @@ const fieldsQuery = new URLSearchParams({
     sql: "SELECT name, value FROM __terse_fields ORDER BY name"
 }).toString()
 
-test("inspect selector is ActorName/actorId", () => {
-    assert.deepEqual(parseActorSelector("Counter/one"), { actorName: "Counter", actorId: "one" })
-    assert.deepEqual(parseActorSelector("Room.with.dots/state-demo"), {
+test("an actor instance is its class and instance ID", () => {
+    assert.deepEqual(actorInstance("Room.with.dots", "state-demo"), {
         actorName: "Room.with.dots",
         actorId: "state-demo"
     })
-    for (const selector of ["Counter", "Counter/", "/one", "Counter/one/two", "Counter/one/extra"])
-        assert.throws(() => parseActorSelector(selector), /Expected ActorName\/actorId/u)
+    for (const [actorClass, actorId] of [
+        ["", "one"],
+        ["Counter", ""],
+        ["Counter/one", "two"]
+    ])
+        assert.throws(() => actorInstance(actorClass!, actorId!))
 })
 
 test("inspect inventory text lists instances and an empty project", () => {
@@ -91,7 +94,7 @@ test("inspectActors reads the instance's state fields", async () => {
                 return fields
             }
         },
-        { selector: "Counter/one" }
+        { actor: { actorName: "Counter", actorId: "one" } }
     )
     assert.deepEqual(requests, [fieldsQuery])
     assert.match(result.text, /Actor: Counter/u)
@@ -99,11 +102,41 @@ test("inspectActors reads the instance's state fields", async () => {
     assert.equal(result.warning, undefined)
 })
 
+test("inspectActors pages through every state field", async () => {
+    const pages = [
+        {
+            columns: ["name", "value"],
+            rows: [
+                ["a", "1"],
+                ["it's", "2"]
+            ],
+            truncated: true
+        },
+        { columns: ["name", "value"], rows: [["z", "3"]], truncated: false }
+    ]
+    const queries: string[] = []
+    const result = await inspectActors(
+        {
+            listActors: async () => inventory,
+            queryData: async (query: URLSearchParams) => {
+                queries.push(query.get("sql")!)
+                return pages.shift()
+            }
+        },
+        { actor: { actorName: "Counter", actorId: "one" }, json: true }
+    )
+    assert.deepEqual(queries, [
+        "SELECT name, value FROM __terse_fields ORDER BY name",
+        "SELECT name, value FROM __terse_fields WHERE name > 'it''s' ORDER BY name"
+    ])
+    assert.deepEqual(JSON.parse(result.text).state, { a: 1, "it's": 2, z: 3 })
+})
+
 test("inspectActors rejects a selector that is not in inventory", async () => {
     await assert.rejects(
         inspectActors(
             { listActors: async () => inventory, queryData: async () => fields },
-            { selector: "Counter/missing" }
+            { actor: { actorName: "Counter", actorId: "missing" } }
         ),
         /No actor instance Counter\/missing/u
     )
@@ -134,7 +167,9 @@ test("inspect CLI lists inventory and reads state from the control plane", async
     assert.doesNotMatch(listed.stdout, /connections|waiting/u)
     const json = await run(process.execPath, [cli, "inspect", "--json", "--control-plane-url", origin], { env })
     assert.deepEqual(JSON.parse(json.stdout), inventory)
-    const detail = await run(process.execPath, [cli, "inspect", "Counter/one", "--control-plane-url", origin], { env })
+    const detail = await run(process.execPath, [cli, "inspect", "Counter", "one", "--control-plane-url", origin], {
+        env
+    })
     assert.match(detail.stdout, /Status: live/u)
     assert.match(detail.stdout, /"count": 3/u)
     assert.doesNotMatch(detail.stdout, /sock-a/u)
@@ -171,7 +206,7 @@ test("inspect CLI reports a missing instance and an empty project", async t => {
     }
     const empty = await run(process.execPath, [cli, "inspect"], { env })
     assert.equal(empty.stdout.trim(), "No actor instances.")
-    await assert.rejects(run(process.execPath, [cli, "inspect", "Counter/one"], { env }), (error: unknown) => {
+    await assert.rejects(run(process.execPath, [cli, "inspect", "Counter", "one"], { env }), (error: unknown) => {
         const result = error as Error & { code: number; stderr: string; stdout: string }
         assert.equal(result.code, 1)
         assert.equal(result.stdout, "")
@@ -180,7 +215,7 @@ test("inspect CLI reports a missing instance and an empty project", async t => {
     })
     await assert.rejects(run(process.execPath, [cli, "inspect", "Counter"], { env }), (error: unknown) => {
         const result = error as Error & { stderr: string }
-        assert.match(result.stderr, /Expected ActorName\/actorId/u)
+        assert.match(result.stderr, /Pass the instance ID too/u)
         return true
     })
 })

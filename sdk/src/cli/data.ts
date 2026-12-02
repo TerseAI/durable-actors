@@ -7,7 +7,7 @@ import { z } from "zod"
 
 import { connectionHelp } from "./connection.js"
 import { ControlPlaneClient, createControlPlaneClient } from "./control-plane.js"
-import { parseActorSelector } from "./inspect.js"
+import { type ActorSelector, actorInstance } from "./inspect.js"
 
 type DataClient = Pick<ControlPlaneClient, "queryData" | "exportData">
 
@@ -27,23 +27,25 @@ function registerDataCommand(program: Command): void {
         .option("--control-plane-url <url>", "control-plane origin (overrides DURABLE_ACTORS_CONTROL_PLANE_URL)")
         .addHelpText("after", connectionHelp)
     data.command("query")
-        .argument("<selector>", "actor instance as ActorName/actorId")
+        .argument("<class>", "actor class, e.g. Counter")
+        .argument("<id>", "instance ID, e.g. lobby")
         .argument("<sql>", "one read-only SQL statement")
         .option("--json", "print machine-readable JSON")
         .description("Run read-only SQL on the live database")
         .action(
-            reported(async (selector: string, sql: string, options: { json?: boolean }) => {
-                const rows = await queryData(client(data), selector, sql)
+            reported(async (actorClass: string, actorId: string, sql: string, options: { json?: boolean }) => {
+                const rows = await queryData(client(data), actorInstance(actorClass, actorId), sql)
                 console.log(options.json ? JSON.stringify(rows, null, 2) : formatRows(rows))
             })
         )
     data.command("export")
-        .argument("<selector>", "actor instance as ActorName/actorId")
+        .argument("<class>", "actor class, e.g. Counter")
+        .argument("<id>", "instance ID, e.g. lobby")
         .option("-o, --output <file>", "file to write")
         .description("Download the live database as a SQLite file")
         .action(
-            reported(async (selector: string, options: { output?: string }) => {
-                const file = await exportData(client(data), selector, options)
+            reported(async (actorClass: string, actorId: string, options: { output?: string }) => {
+                const file = await exportData(client(data), actorInstance(actorClass, actorId), options)
                 console.log(`Exported ${file}`)
             })
         )
@@ -73,12 +75,11 @@ function client(command: Command): ControlPlaneClient {
     )
 }
 
-async function queryData(client: DataClient, selector: string, sql: string): Promise<Rows> {
-    return rowsSchema.parse(await client.queryData(new URLSearchParams({ ...parseActorSelector(selector), sql })))
+async function queryData(client: DataClient, actor: ActorSelector, sql: string): Promise<Rows> {
+    return rowsSchema.parse(await client.queryData(new URLSearchParams({ ...actor, sql })))
 }
 
-async function exportData(client: DataClient, selector: string, options: { output?: string }): Promise<string> {
-    const actor = parseActorSelector(selector)
+async function exportData(client: DataClient, actor: ActorSelector, options: { output?: string }): Promise<string> {
     const { url, bytes } = exportSchema.parse(await client.exportData(actor))
     const response = await fetch(url)
     if (!response.ok || !response.body) throw new Error(`Export download failed (HTTP ${response.status}).`)
