@@ -13,7 +13,7 @@ use super::pages::{self, Cursor, Page};
 const MAX_LOG_MESSAGE_CHARS: usize = 2_000;
 const MAX_LISTED_CONNECTIONS: usize = 10;
 pub(super) const UNKNOWN_OUTCOME_HINT: &str =
-    "The call may have run. Check list_requests or get_actor_state before retrying.";
+    "The call may have run. Check list_requests or get_actor_fields before retrying.";
 const UNAVAILABLE: &str = "The actor is temporarily unavailable. Try again shortly.";
 const NOT_RUN: &str =
     "The actor could not be reached, so the call did not run. It is safe to retry.";
