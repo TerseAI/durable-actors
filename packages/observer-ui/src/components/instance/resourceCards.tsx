@@ -13,7 +13,7 @@ import type { Reference } from "../ui/sparkline.js"
 import { TrendCard } from "../ui/trendCard.js"
 
 const mebibyte = 1_048_576
-const noSamples = "No samples in this window. Local development doesn't measure CPU or memory."
+const noSamples = "No samples in this window."
 
 export type ResourceCardProps = {
     resources: ResourceUsage | null
