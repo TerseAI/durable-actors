@@ -1,13 +1,4 @@
-use std::{collections::BTreeMap, sync::Mutex};
-
-use axum::{
-    Router,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    routing::put,
-};
-
+use super::super::tests::FakeS3;
 use super::*;
 
 fn actor() -> crate::actor::ActorKey {
@@ -68,7 +59,7 @@ fn hosts_reach_only_their_own_segments() -> Result<()> {
 }
 
 #[test]
-fn express_buckets_name_their_zone() {
+fn express_buckets_name_their_zone_and_take_every_write() {
     let zone = |bucket: &str, zone: &str| RapidBucket {
         bucket: bucket.into(),
         zone: zone.into(),
@@ -76,16 +67,18 @@ fn express_buckets_name_their_zone() {
     assert!(validate_zone(&zone("logs--usw2-az1--x-s3", "usw2-az1")).is_ok());
     assert!(validate_zone(&zone("logs--usw2-az1--x-s3", "usw2-az2")).is_err());
     assert!(validate_zone(&zone("standard-bucket", "usw2-az1")).is_err());
+    let mut nearest = config();
+    if let SnapshotStoreConfig::Rapid { placement, .. } = &mut nearest {
+        *placement = RapidPlacement::Nearest;
+    }
+    assert!(validate_zones(&config()).is_ok());
+    assert!(validate_zones(&nearest).is_err());
 }
 
 #[tokio::test]
 async fn appended_chunks_read_back_whole_and_in_ranges() -> Result<()> {
-    let logs = FakeExpress::start().await?;
-    let zone = ExpressZone {
-        bucket: "logs--usw2-az1--x-s3".into(),
-        logs: logs.clone(),
-        http: reqwest::Client::new(),
-    };
+    let s3 = FakeS3::start().await?;
+    let zone = zone(&s3);
     let (replica, mut writer) = zone.open("segment").await?;
     assert_eq!(replica.generation, 0);
     writer
@@ -101,90 +94,54 @@ async fn appended_chunks_read_back_whole_and_in_ranges() -> Result<()> {
     Ok(())
 }
 
-/// Signs URLs to an in-process server that keeps chunks in memory.
-struct FakeExpress {
-    origin: String,
-    chunks: Arc<Mutex<BTreeMap<u64, Bytes>>>,
-    _server: AbortOnDropHandle<std::io::Result<()>>,
+#[tokio::test]
+async fn a_fence_ends_the_log_for_its_writer_and_new_uploads() -> Result<()> {
+    let s3 = FakeS3::start().await?;
+    let zone = zone(&s3);
+    let (replica, mut writer) = zone.open("segment").await?;
+    writer
+        .append_and_flush(Bytes::from_static(b"ab"), Payload::default())
+        .await?;
+
+    assert_eq!(zone.read(&replica, true).await?.to_bytes()?, "ab");
+    assert!(
+        writer
+            .append_and_flush(Bytes::from_static(b"cd"), Payload::default())
+            .await
+            .is_err()
+    );
+    assert_eq!(zone.read(&replica, true).await?.to_bytes()?, "ab");
+    assert!(issue(zone.clone(), "segment".into(), 3).await.is_err());
+    Ok(())
 }
 
-impl FakeExpress {
-    async fn start() -> Result<Arc<Self>> {
-        let chunks = Arc::new(Mutex::new(BTreeMap::new()));
-        let routes = Router::new()
-            .route("/{seq}", put(store).get(load))
-            .with_state(chunks.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let origin = format!("http://{}", listener.local_addr()?);
-        let server =
-            AbortOnDropHandle::new(tokio::spawn(
-                async move { axum::serve(listener, routes).await },
-            ));
-        Ok(Arc::new(Self {
-            origin,
-            chunks,
-            _server: server,
-        }))
+#[tokio::test]
+async fn a_fence_counts_an_upload_that_lands_after_its_listing() -> Result<()> {
+    let s3 = FakeS3::start().await?;
+    let logs = S3ExpressLogs(s3.client());
+    for seq in [1, 2] {
+        logs.0
+            .put_object()
+            .bucket("bucket")
+            .key(chunk("segment", seq))
+            .body(b"ab".to_vec().into())
+            .if_none_match("*")
+            .send()
+            .await?;
     }
+    let mut listed = BTreeMap::from([(1, 2)]);
 
-    fn signed(&self, seq: u64) -> Signed {
-        Signed {
-            url: format!("{}/{seq}", self.origin),
-            headers: Vec::new(),
-        }
-    }
+    logs.end("bucket", "segment", &mut listed).await?;
+
+    assert_eq!(listed, BTreeMap::from([(1, 2), (2, 2)]));
+    assert_eq!(logs.size("bucket", &chunk("segment", 3)).await?, 0);
+    Ok(())
 }
 
-#[async_trait]
-impl ExpressLogs for FakeExpress {
-    async fn handle(&self, request: ExpressLogRequest) -> Result<ExpressLogReply> {
-        Ok(match request {
-            ExpressLogRequest::Issue { first, count, .. } => ExpressLogReply::Issued {
-                uploads: (first..first + count).map(|seq| self.signed(seq)).collect(),
-            },
-            ExpressLogRequest::Chunks { .. } => ExpressLogReply::Chunks {
-                chunks: self
-                    .chunks
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(seq, bytes)| Chunk {
-                        size: bytes.len() as u64,
-                        download: self.signed(*seq),
-                    })
-                    .collect(),
-            },
-            ExpressLogRequest::Delete { .. } => ExpressLogReply::Deleted,
-        })
+fn zone(s3: &FakeS3) -> ExpressZone {
+    ExpressZone {
+        bucket: "bucket".into(),
+        logs: Arc::new(S3ExpressLogs(s3.client())),
+        http: reqwest::Client::new(),
     }
-}
-
-async fn store(
-    State(chunks): State<Arc<Mutex<BTreeMap<u64, Bytes>>>>,
-    Path(seq): Path<u64>,
-    body: Bytes,
-) -> StatusCode {
-    match chunks.lock().unwrap().entry(seq) {
-        std::collections::btree_map::Entry::Occupied(_) => StatusCode::PRECONDITION_FAILED,
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(body);
-            StatusCode::OK
-        }
-    }
-}
-
-async fn load(
-    State(chunks): State<Arc<Mutex<BTreeMap<u64, Bytes>>>>,
-    Path(seq): Path<u64>,
-    headers: HeaderMap,
-) -> Response {
-    let bytes = chunks.lock().unwrap()[&seq].clone();
-    let Some(range) = headers.get("range") else {
-        return bytes.into_response();
-    };
-    let (first, last) = range.to_str().unwrap()["bytes=".len()..]
-        .split_once('-')
-        .unwrap();
-    let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
-    (StatusCode::PARTIAL_CONTENT, bytes.slice(first..=last)).into_response()
 }

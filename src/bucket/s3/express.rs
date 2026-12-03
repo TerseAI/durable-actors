@@ -17,7 +17,7 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::{
     bucket::{
-        Bucket, ManifestStore, RapidBucket, RapidSnapshots, SnapshotStoreConfig,
+        Bucket, ManifestStore, RapidBucket, RapidPlacement, RapidSnapshots, SnapshotStoreConfig,
         rapid::{LogWriter, LogZone, Replica, log_prefix},
     },
     payload::{Download, Payload},
@@ -26,6 +26,8 @@ use crate::{
 const UPLOADS_PER_REQUEST: u64 = 128;
 const PREFETCH_BELOW: usize = 32;
 const URL_LIFETIME: Duration = Duration::from_secs(300);
+/// A writer holds at most its current batch and one prefetched batch.
+const OUTSTANDING_UPLOADS: u64 = 2 * UPLOADS_PER_REQUEST;
 
 pub(crate) fn snapshots(
     config: &SnapshotStoreConfig,
@@ -53,12 +55,19 @@ pub(crate) fn snapshots(
     )
 }
 
+/// The control plane opens Express segments for its hosts, so it cannot tell which is nearest.
 pub(crate) fn validate_zones(config: &SnapshotStoreConfig) -> Result<()> {
-    config
-        .rapid_settings()
-        .map_or(&[][..], |(buckets, _)| buckets)
-        .iter()
-        .try_for_each(validate_zone)
+    let SnapshotStoreConfig::Rapid {
+        buckets, placement, ..
+    } = config
+    else {
+        return Ok(());
+    };
+    ensure!(
+        *placement == RapidPlacement::All,
+        "Rapid persistence on S3 requires placement all"
+    );
+    buckets.iter().try_for_each(validate_zone)
 }
 
 /// Directory bucket names end with their zone ID, as in `logs--usw2-az1--x-s3`.
@@ -372,7 +381,9 @@ async fn issue(zone: ExpressZone, segment: String, first: u64) -> Result<Vec<Sig
     }
 }
 
-/// The control plane's side: signs chunk uploads and fences abandoned segments.
+/// The control plane's side: signs chunk uploads and fences abandoned segments. A writer appends one
+/// chunk at a time and readers stop at the first missing or empty chunk, so a fence ends the log
+/// with one empty chunk at its first gap.
 pub(crate) struct S3ExpressLogs(pub aws_sdk_s3::Client);
 
 #[async_trait]
@@ -414,21 +425,19 @@ impl S3ExpressLogs {
         first: u64,
         count: u64,
     ) -> Result<Vec<Signed>> {
+        let end = first
+            .checked_add(count)
+            .context("invalid Express upload request")?;
         ensure!(
             first > 0 && (1..=UPLOADS_PER_REQUEST).contains(&count),
             "invalid Express upload request"
         );
-        let last = first + count - 1;
-        // A fence seals the segment and then tombstones every chunk up to the highest marker, so
-        // a marker written before this sealed check is always seen by a concurrent fence.
-        self.create(bucket, &format!("{segment}/issued-{last:010}"))
-            .await?;
         ensure!(
-            !self.exists(bucket, &format!("{segment}/sealed")).await?,
+            !self.exists(bucket, &sealed(segment)).await?,
             "Express log segment is sealed"
         );
         let mut uploads = Vec::new();
-        for seq in first..=last {
+        for seq in first..end {
             let request = self
                 .0
                 .put_object()
@@ -444,31 +453,19 @@ impl S3ExpressLogs {
 
     async fn chunks(&self, bucket: &str, segment: &str, fence: bool) -> Result<Vec<Chunk>> {
         if fence {
-            self.create(bucket, &format!("{segment}/sealed")).await?;
+            self.create(bucket, &sealed(segment)).await?;
         }
         let mut sizes = BTreeMap::new();
-        let mut issued = 0;
         for (key, size) in self.listing(bucket, segment).await? {
             let name = key.strip_prefix(&format!("{segment}/")).unwrap_or_default();
-            if let Some(last) = name.strip_prefix("issued-") {
-                issued = issued.max(last.parse()?);
-            } else if let Ok(seq) = name.parse::<u64>() {
+            if let Ok(seq) = name.parse::<u64>() {
                 sizes.insert(seq, size);
             }
         }
         if fence {
-            let missing = (1..=issued).filter(|seq| !sizes.contains_key(seq));
-            let landed = futures_util::future::try_join_all(missing.map(|seq| async move {
-                anyhow::Ok(match self.create(bucket, &chunk(segment, seq)).await? {
-                    true => None,
-                    false => Some((seq, self.size(bucket, &chunk(segment, seq)).await?)),
-                })
-            }))
-            .await?;
-            sizes.extend(landed.into_iter().flatten());
+            self.end(bucket, segment, &mut sizes).await?;
         }
         let mut chunks = Vec::new();
-        // Empty chunks are tombstones: the log ends at the first one.
         for seq in 1.. {
             let Some(&size) = sizes.get(&seq).filter(|size| **size > 0) else {
                 break;
@@ -486,6 +483,28 @@ impl S3ExpressLogs {
             });
         }
         Ok(chunks)
+    }
+
+    /// Writes the empty chunk at the log's first gap, counting uploads that land there first.
+    /// Sealing stops new URLs, so only those a writer already holds can land.
+    async fn end(&self, bucket: &str, segment: &str, sizes: &mut BTreeMap<u64, u64>) -> Result<()> {
+        let gap = (1..)
+            .find(|seq| sizes.get(seq).is_none_or(|size| *size == 0))
+            .unwrap_or(1);
+        if sizes.contains_key(&gap) {
+            return Ok(());
+        }
+        for seq in gap..=gap + OUTSTANDING_UPLOADS {
+            if self.create(bucket, &chunk(segment, seq)).await? {
+                return Ok(());
+            }
+            let size = self.size(bucket, &chunk(segment, seq)).await?;
+            sizes.insert(seq, size);
+            if size == 0 {
+                return Ok(());
+            }
+        }
+        bail!("Express log segment kept growing after it was sealed")
     }
 
     async fn listing(&self, bucket: &str, segment: &str) -> Result<BTreeMap<String, u64>> {
@@ -536,6 +555,10 @@ impl S3ExpressLogs {
         let object = self.0.head_object().bucket(bucket).key(key).send().await?;
         Ok(u64::try_from(object.content_length().unwrap_or_default())?)
     }
+}
+
+fn sealed(segment: &str) -> String {
+    format!("{segment}/sealed")
 }
 
 fn chunk(segment: &str, seq: u64) -> String {

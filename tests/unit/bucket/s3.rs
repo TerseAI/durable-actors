@@ -86,13 +86,14 @@ struct Objects {
     parts: Arc<Mutex<BTreeMap<(String, i32), Bytes>>>,
 }
 
-struct FakeS3 {
+/// An S3 bucket named `bucket`, kept in memory.
+pub(super) struct FakeS3 {
     endpoint: String,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
 impl FakeS3 {
-    async fn start() -> Result<Self> {
+    pub(super) async fn start() -> Result<Self> {
         let routes = Router::new()
             .route("/bucket", get(list))
             .route("/bucket/", get(list))
@@ -109,6 +110,10 @@ impl FakeS3 {
     }
 
     fn bucket(&self) -> Result<S3Bucket> {
+        S3Bucket::new("bucket", &self.client())
+    }
+
+    pub(super) fn client(&self) -> aws_sdk_s3::Client {
         let config = aws_sdk_s3::Config::builder()
             .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
             .credentials_provider(aws_sdk_s3::config::Credentials::for_tests())
@@ -116,7 +121,7 @@ impl FakeS3 {
             .endpoint_url(&self.endpoint)
             .force_path_style(true)
             .build();
-        S3Bucket::new("bucket", &aws_sdk_s3::Client::from_conf(config))
+        aws_sdk_s3::Client::from_conf(config)
     }
 }
 
@@ -210,9 +215,14 @@ async fn list(
         .stored
         .lock()
         .unwrap()
-        .keys()
-        .filter(|key| key.starts_with(&prefix))
-        .map(|key| format!("<Contents><Key>{key}</Key></Contents>"))
+        .iter()
+        .filter(|(key, _)| key.starts_with(&prefix))
+        .map(|(key, bytes)| {
+            format!(
+                "<Contents><Key>{key}</Key><Size>{}</Size></Contents>",
+                bytes.len()
+            )
+        })
         .collect();
     xml(format!(
         "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
