@@ -293,7 +293,7 @@ async fn prepare_actor_host(
             Some(warm) => (
                 Some(warm.listener),
                 Some((warm.executor, warm.javascript)),
-                Some(warm.storage),
+                warm.storage,
                 warm.control_plane,
                 warm.node_cache,
             ),
@@ -703,10 +703,16 @@ fn executor_command(generic: bool, socket: &str, runtime: ActorRuntime) -> Comma
         .env_remove("DURABLE_ACTORS_HOST_TOKEN")
         .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
         .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+        .envs(crate::bucket::s3::EXECUTOR_ENVIRONMENT.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
+    for (name, _) in std::env::vars_os() {
+        if crate::bucket::s3::is_credential_variable(&name.to_string_lossy()) {
+            command.env_remove(name);
+        }
+    }
     command
 }
 

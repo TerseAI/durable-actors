@@ -15,9 +15,12 @@ use super::{
 use crate::{
     actor::ActorKey,
     bucket::{
-        BucketSnapshots, GcsBucket, RapidSnapshots, RuntimeStorage, SnapshotStore, WarmStorage,
-        access::{HostStorageConfig, StorageToken, StorageTokens},
+        Bucket, BucketSnapshots, GcsBucket, RapidSnapshots, RuntimeStorage, S3Bucket,
+        SnapshotStore, WarmStorage,
+        access::{BucketLocation, HostStorageConfig, StorageAccess, StorageToken, StorageTokens},
+        s3,
     },
+    bundle::{ArtifactSource, GcsArtifacts},
     clock::{Clock, SystemClock},
     control_plane::{ControlPlaneClient, LeaseFence},
     host_leases::{HostLease, HostLeaseRegistry, HostLeaseRequest},
@@ -28,7 +31,7 @@ use crate::{
 
 pub(crate) struct HostStorage {
     pub runtime: Arc<RuntimeStorage>,
-    objects: Option<google_cloud_storage::client::Storage>,
+    artifacts: Option<Box<dyn ArtifactSource>>,
     pub(super) stop: CancellationToken,
     observer: Arc<ControlPlaneClient>,
     leases: Arc<dyn HostLeases>,
@@ -58,19 +61,20 @@ impl HostStorage {
         warm: Option<WarmStorage>,
         actor: ActorKey,
     ) -> Result<Self> {
-        let credentials = HostCredentials::new(config.tokens, client.clone(), stop.clone());
-        let mut forwarding = None;
-        let (runtime, objects) = match config.bucket {
-            crate::bucket::access::BucketLocation::Gcs { bucket, .. } => {
-                if config.persistence.rapid_settings().is_some() {
-                    forwarding = Some(SlotForwarding {
-                        bucket: bucket.clone(),
-                        persistence: config.persistence.clone(),
-                        credentials: credentials.clone(),
-                    });
-                }
+        let access = refreshed_access(config.access, client.clone(), stop.clone());
+        let forwarding = SlotForwarding::new(&config.bucket, &config.persistence, &access);
+        let (runtime, artifacts) = match config.bucket {
+            BucketLocation::Gcs {
+                bucket,
+                artifact_bucket,
+            } => {
+                let credentials = HostCredentials {
+                    access,
+                    scope: |tokens| &tokens.ownership,
+                };
                 Self::open_gcs(
                     &bucket,
+                    artifact_bucket,
                     config.persistence,
                     credentials,
                     Arc::new(crate::bucket::ControlPlaneManifests::new(client.clone())),
@@ -80,17 +84,34 @@ impl HostStorage {
                 )
                 .await?
             }
-            crate::bucket::access::BucketLocation::File { directory } => {
+            BucketLocation::S3 {
+                bucket,
+                region,
+                artifact_bucket,
+            } => {
+                let s3 = s3::host::client(&region, s3::host::SharedCredentials(access));
+                let logs = client.clone();
+                Self::open_s3(
+                    &bucket,
+                    &artifact_bucket,
+                    config.persistence,
+                    &s3,
+                    logs,
+                    &stop,
+                    &actor,
+                )?
+            }
+            BucketLocation::File { directory } => {
                 ensure!(
                     config.persistence.rapid_settings().is_none(),
-                    "Rapid persistence requires GCS"
+                    "Rapid persistence requires cloud storage"
                 );
                 let authority = Arc::new(crate::bucket::FileBucket::new(directory)?);
                 (RuntimeStorage::new(authority, Arc::new(SystemClock))?, None)
             }
         };
         Ok(Self {
-            objects,
+            artifacts,
             leases: client.clone(),
             observer: client,
             stop,
@@ -112,16 +133,14 @@ impl HostStorage {
 
     async fn open_gcs(
         bucket: &str,
+        artifact_bucket: String,
         persistence: crate::bucket::SnapshotStoreConfig,
         credentials: HostCredentials,
         manifests: Arc<dyn crate::bucket::ManifestStore>,
         warm: Option<WarmStorage>,
         stop: &CancellationToken,
         actor: &ActorKey,
-    ) -> Result<(
-        RuntimeStorage,
-        Option<google_cloud_storage::client::Storage>,
-    )> {
+    ) -> Result<(RuntimeStorage, Option<Box<dyn ArtifactSource>>)> {
         let ownership = credentials.scoped(|tokens| &tokens.ownership);
         let state = credentials.scoped(|tokens| &tokens.state);
         let (authority, state) = match warm {
@@ -144,10 +163,48 @@ impl HostStorage {
             )?),
             None => Arc::new(BucketSnapshots(Arc::new(state))),
         };
-        let objects = authority.clients().storage;
+        let artifacts = GcsArtifacts {
+            storage: authority.clients().storage,
+            bucket: artifact_bucket,
+        };
         let runtime = RuntimeStorage::new(Arc::new(authority), Arc::new(SystemClock))?
             .with_persistence(persistence, snapshots)?;
-        Ok((runtime, Some(objects)))
+        Ok((runtime, Some(Box::new(artifacts))))
+    }
+
+    /// State lives in the archive bucket under Rapid, whose logs go through the control plane.
+    fn open_s3(
+        bucket: &str,
+        artifact_bucket: &str,
+        persistence: crate::bucket::SnapshotStoreConfig,
+        client: &aws_sdk_s3::Client,
+        logs: Arc<ControlPlaneClient>,
+        stop: &CancellationToken,
+        actor: &ActorKey,
+    ) -> Result<(RuntimeStorage, Option<Box<dyn ArtifactSource>>)> {
+        let (state, snapshots): (Arc<dyn Bucket>, Arc<dyn SnapshotStore>) =
+            match persistence.rapid_settings() {
+                Some((_, archive)) => {
+                    let state: Arc<dyn Bucket> = Arc::new(S3Bucket::new(archive, client)?);
+                    let snapshots = s3::express::snapshots(
+                        &persistence,
+                        state.clone(),
+                        Arc::new(crate::bucket::ControlPlaneManifests::new(logs.clone())),
+                        logs,
+                        stop.clone(),
+                        Some(actor),
+                    )?;
+                    (state, Arc::new(snapshots))
+                }
+                None => {
+                    let state: Arc<dyn Bucket> = Arc::new(S3Bucket::new(bucket, client)?);
+                    (state.clone(), Arc::new(BucketSnapshots(state)))
+                }
+            };
+        let runtime = RuntimeStorage::new(state, Arc::new(SystemClock))?
+            .with_persistence(persistence, snapshots)?;
+        let artifacts = S3Bucket::new(artifact_bucket, client)?;
+        Ok((runtime, Some(Box::new(artifacts))))
     }
 
     pub(crate) async fn install_code(
@@ -159,9 +216,9 @@ impl HostStorage {
         let cache_hits = artifact
             .install(
                 std::path::Path::new("/customer"),
-                self.objects
-                    .as_ref()
-                    .context("GCS artifact client missing")?,
+                self.artifacts
+                    .as_deref()
+                    .context("artifact storage missing")?,
                 cache,
             )
             .await?;
@@ -272,14 +329,7 @@ impl ActorStorage for HostStorage {
     }
 
     fn slot_storage(&self) -> Option<crate::node_cache::SlotStorage> {
-        let forwarding = self.forwarding.as_ref()?;
-        let tokens = forwarding.credentials.tokens.read().unwrap();
-        Some(crate::node_cache::SlotStorage {
-            bucket: forwarding.bucket.clone(),
-            persistence: forwarding.persistence.clone(),
-            access_token: tokens.as_ref()?.state.access_token.clone(),
-            control_plane_token: self.observer.token().ok(),
-        })
+        self.forwarding.as_ref()?.storage(&self.observer)
     }
 
     async fn update_alarm(&self, timestamp_ms: Option<i64>) -> Result<()> {
@@ -498,15 +548,95 @@ impl HostLeases for ControlPlaneClient {
     }
 }
 
+/// What the node needs to restore a Rapid actor's database with its host's own scope.
 struct SlotForwarding {
     bucket: String,
     persistence: crate::bucket::SnapshotStoreConfig,
-    credentials: HostCredentials,
+    access: SharedAccess,
+    region: Option<String>,
+}
+
+impl SlotForwarding {
+    fn new(
+        location: &BucketLocation,
+        persistence: &crate::bucket::SnapshotStoreConfig,
+        access: &SharedAccess,
+    ) -> Option<Self> {
+        persistence.rapid_settings()?;
+        let (bucket, region) = match location {
+            BucketLocation::Gcs { bucket, .. } => (bucket, None),
+            BucketLocation::S3 { bucket, region, .. } => (bucket, Some(region.clone())),
+            BucketLocation::File { .. } => return None,
+        };
+        Some(Self {
+            bucket: bucket.clone(),
+            persistence: persistence.clone(),
+            access: access.clone(),
+            region,
+        })
+    }
+
+    fn storage(&self, client: &ControlPlaneClient) -> Option<crate::node_cache::SlotStorage> {
+        let access = self.access.read().unwrap();
+        let aws = match &self.region {
+            Some(region) => Some(crate::node_cache::AwsSlotAccess {
+                region: region.clone(),
+                credentials: access.aws.clone()?,
+            }),
+            None => None,
+        };
+        let access_token = match &aws {
+            Some(_) => String::new(),
+            None => access.tokens.as_ref()?.state.access_token.clone(),
+        };
+        Some(crate::node_cache::SlotStorage {
+            bucket: self.bucket.clone(),
+            persistence: self.persistence.clone(),
+            access_token,
+            control_plane_token: client.token().ok(),
+            aws,
+        })
+    }
+}
+
+type SharedAccess = Arc<std::sync::RwLock<StorageAccess>>;
+
+/// The host's storage credentials, refreshed through its control plane before they or the
+/// host's own token expire.
+fn refreshed_access(
+    access: StorageAccess,
+    client: Arc<ControlPlaneClient>,
+    stop: CancellationToken,
+) -> SharedAccess {
+    let shared = Arc::new(std::sync::RwLock::new(access));
+    let refreshed = shared.clone();
+    tokio::spawn(async move {
+        loop {
+            let now = SystemClock.now_ms().unwrap_or(u64::MAX);
+            let host_expiry = client.token_expires_at_ms().unwrap_or(now);
+            let expires = refreshed
+                .read()
+                .unwrap()
+                .expires_at_ms()
+                .map_or(host_expiry, |expires| expires.min(host_expiry));
+            let delay = Duration::from_millis(
+                expires
+                    .saturating_sub(now.saturating_add(30_000))
+                    .clamp(1_000, 600_000),
+            );
+            tokio::select! { _ = stop.cancelled() => return, _ = tokio::time::sleep(delay) => {} }
+            match client.refresh_storage_access().await {
+                Ok(access) => *refreshed.write().unwrap() = access,
+                Err(error) => tracing::warn!(%error, "could not refresh host storage credentials"),
+            }
+        }
+    });
+    shared
 }
 
 #[derive(Clone)]
 struct HostCredentials {
-    tokens: Arc<std::sync::RwLock<Option<StorageTokens>>>,
+    access: SharedAccess,
     scope: fn(&StorageTokens) -> &StorageToken,
 }
 impl std::fmt::Debug for HostCredentials {
@@ -515,53 +645,9 @@ impl std::fmt::Debug for HostCredentials {
     }
 }
 impl HostCredentials {
-    fn new(
-        tokens: Option<StorageTokens>,
-        client: Arc<ControlPlaneClient>,
-        stop: CancellationToken,
-    ) -> Self {
-        let credentials = Self {
-            tokens: Arc::new(std::sync::RwLock::new(tokens)),
-            scope: |tokens| &tokens.ownership,
-        };
-        let refreshed = credentials.tokens.clone();
-        tokio::spawn(async move {
-            loop {
-                let now = SystemClock.now_ms().unwrap_or(u64::MAX);
-                let host_expiry = client.token_expires_at_ms().unwrap_or(now);
-                let expires = refreshed
-                    .read()
-                    .unwrap()
-                    .as_ref()
-                    .map_or(host_expiry, |tokens| {
-                        tokens
-                            .ownership
-                            .expires_at_ms
-                            .min(tokens.state.expires_at_ms)
-                            .min(host_expiry)
-                    });
-                let delay = Duration::from_millis(
-                    expires
-                        .saturating_sub(now.saturating_add(30_000))
-                        .clamp(1_000, 600_000),
-                );
-                tokio::select! { _ = stop.cancelled() => return, _ = tokio::time::sleep(delay) => {} }
-                match client.refresh_storage_access().await {
-                    Ok(tokens) => {
-                        *refreshed.write().unwrap() = tokens;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "could not refresh host storage credentials")
-                    }
-                }
-            }
-        });
-        credentials
-    }
-
     fn scoped(&self, scope: fn(&StorageTokens) -> &StorageToken) -> Credentials {
         Self {
-            tokens: self.tokens.clone(),
+            access: self.access.clone(),
             scope,
         }
         .into()
@@ -575,8 +661,8 @@ impl CredentialsProvider for HostCredentials {
         CacheableResource<axum::http::HeaderMap>,
         google_cloud_auth::errors::CredentialsError,
     > {
-        let stored = self.tokens.read().unwrap();
-        let token = stored.as_ref().map(self.scope).ok_or_else(|| {
+        let stored = self.access.read().unwrap();
+        let token = stored.tokens.as_ref().map(self.scope).ok_or_else(|| {
             google_cloud_auth::errors::CredentialsError::from_msg(false, "GCS credentials missing")
         })?;
         crate::bucket::bearer_headers(&token.access_token)

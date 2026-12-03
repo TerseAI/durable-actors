@@ -40,21 +40,24 @@ pub(crate) const RAPID_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// The slowest transfer rate a bounded operation is allowed before it counts as stuck.
 const MIN_TRANSFER_BYTES_PER_SECOND: f64 = 32.0 * 1024.0 * 1024.0;
 
+/// A log segment in one zone. GCS names its appendable object's generation; S3 Express writes 0.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Replica {
-    bucket: String,
-    object: String,
-    generation: i64,
+pub(crate) struct Replica {
+    pub bucket: String,
+    pub object: String,
+    pub generation: i64,
 }
 
 #[async_trait]
-trait LogWriter: Send {
+pub(crate) trait LogWriter: Send {
     async fn append_and_flush(&mut self, header: Bytes, state: Payload) -> Result<u64>;
 }
 
+/// One zone's log storage: a GCS Rapid bucket or an S3 Express directory bucket.
 #[async_trait]
-trait LogZone: Send + Sync {
+pub(crate) trait LogZone: Send + Sync {
     fn bucket(&self) -> &str;
+    fn generation_valid(&self, generation: i64) -> bool;
     async fn open(&self, object: &str) -> Result<(Replica, Box<dyn LogWriter>)>;
     async fn read(&self, replica: &Replica, fence: bool) -> Result<Payload>;
     async fn read_range(&self, replica: &Replica, start: u64, length: u64) -> Result<Payload>;
@@ -88,14 +91,43 @@ pub(crate) struct Manifest {
 }
 
 impl RapidSnapshots {
+    /// Logs in `zone` for each configured bucket, checkpoints in `archive`.
+    pub(crate) fn with_zones(
+        config: &super::SnapshotStoreConfig,
+        archive: Arc<dyn Bucket>,
+        manifests: Arc<dyn ManifestStore>,
+        zone: impl Fn(&super::RapidBucket) -> Arc<dyn LogZone>,
+        stop: CancellationToken,
+        actor: Option<&crate::actor::ActorKey>,
+    ) -> Result<Self> {
+        config.validate()?;
+        let super::SnapshotStoreConfig::Rapid {
+            buckets,
+            archive_batch,
+            placement,
+            ..
+        } = config
+        else {
+            anyhow::bail!("append-log persistence configuration required");
+        };
+        let store = Self::new(
+            archive.clone(),
+            Arc::new(standard::StandardSnapshots(archive)),
+            manifests,
+            buckets.iter().map(zone).collect(),
+            *placement,
+            *archive_batch,
+            stop,
+        )?;
+        if let Some(actor) = actor {
+            store.prepare(actor)?;
+        }
+        Ok(store)
+    }
+
     fn prepare(&self, actor: &crate::actor::ActorKey) -> Result<()> {
-        let prefix = object_name(&crate::storage_paths::snapshots(actor)?)?.replacen(
-            "snapshots-",
-            "logs-",
-            1,
-        );
         *self.storage.prepared.lock().unwrap() = Some(Prepared::new(
-            prefix,
+            log_prefix(actor)?,
             self.storage.zones.clone(),
             self.storage.placement,
         ));
@@ -269,7 +301,7 @@ impl Manifest {
     fn key(&self) -> Result<String> {
         Ok(format!(
             "{}log~{}.manifest",
-            super::rapid::object_name(&self.stream.prefix)?,
+            object_name(&self.stream.prefix)?,
             self.id
         ))
     }
@@ -277,14 +309,9 @@ impl Manifest {
         Ok(self.key()?.replace(".manifest", &format!(".{kind}")))
     }
     fn object(&self) -> Result<String> {
-        let actor = self.actor()?;
         Ok(format!(
             "{}{}.segment",
-            object_name(&crate::storage_paths::snapshots(&actor)?)?.replacen(
-                "snapshots-",
-                "logs-",
-                1
-            ),
+            log_prefix(&self.actor()?)?,
             self.id
         ))
     }
@@ -310,9 +337,10 @@ impl Manifest {
         for replica in &self.replicas {
             ensure!(
                 buckets.insert(&replica.bucket)
-                    && zones.iter().any(|zone| zone.bucket() == replica.bucket)
-                    && replica.object == self.object()?
-                    && replica.generation > 0,
+                    && zones.iter().any(|zone| {
+                        zone.bucket() == replica.bucket && zone.generation_valid(replica.generation)
+                    })
+                    && replica.object == self.object()?,
                 "invalid log replica descriptor"
             );
         }
@@ -358,7 +386,12 @@ pub(crate) fn transfer_timeout(base: Duration, bytes: u64) -> Duration {
 #[path = "../../tests/unit/bucket/rapid.rs"]
 mod tests;
 
-pub(super) fn object_name(logical: &str) -> Result<String> {
+/// Where an actor's log segments live in each zone.
+pub(crate) fn log_prefix(actor: &crate::actor::ActorKey) -> Result<String> {
+    Ok(object_name(&crate::storage_paths::snapshots(actor)?)?.replacen("snapshots-", "logs-", 1))
+}
+
+pub(crate) fn object_name(logical: &str) -> Result<String> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let root = format!("{}snapshots/", crate::storage_paths::ROOT);
     let relative = logical

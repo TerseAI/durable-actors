@@ -42,6 +42,8 @@ pub(crate) struct GkeConfig {
     pub runtime_class: String,
     /// Added to every spare pod, for cluster tooling such as log agents.
     pub pod_annotations: BTreeMap<String, String>,
+    /// Told to spares when not GCS, so they warm no GCS connections.
+    pub storage_provider: Option<String>,
 }
 
 /// Reads pod state from one shared watch so provisioning costs a single API call per pod.
@@ -137,7 +139,7 @@ impl SandboxCluster for Kubernetes {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        let pod = spare_pod(
+        let mut pod = spare_pod(
             request,
             self.zones(&request.canonical_region)?,
             &token,
@@ -146,6 +148,14 @@ impl SandboxCluster for Kubernetes {
             &self.config.runtime_class,
             &self.config.pod_annotations,
         )?;
+        if let Some(provider) = &self.config.storage_provider
+            && let Some(spec) = pod.spec.as_mut()
+        {
+            spec.containers[0]
+                .env
+                .get_or_insert_with(Vec::new)
+                .push(env_var("DURABLE_ACTORS_STORAGE_PROVIDER", provider));
+        }
         let ready = self.start(pod).await?;
         let ip: std::net::IpAddr = ready
             .status

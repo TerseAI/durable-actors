@@ -7,11 +7,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use async_trait::async_trait;
 use aws_lc_rs::digest::{Context as Digest, SHA256};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use futures_util::{Stream, TryStreamExt};
-use google_cloud_storage::client::Storage;
+use futures_util::{Stream, TryStreamExt, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
@@ -41,6 +41,9 @@ impl ActorRuntime {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ActorBundle {
     pub bucket: String,
+    /// Set for S3 code, which the bucket's region names; GCS code pins each file's generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     pub files: Vec<BundleFile>,
 }
 
@@ -49,27 +52,36 @@ pub(crate) struct ActorBundle {
 pub(crate) struct BundleFile {
     pub path: String,
     pub object: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub generation: i64,
     pub sha256: String,
+}
+
+/// Where a host reads its code's files.
+#[async_trait]
+pub(crate) trait ArtifactSource: Send + Sync {
+    async fn read(&self, file: &BundleFile) -> Result<BoxStream<'static, Result<Bytes>>>;
 }
 
 impl ActorBundle {
     pub fn encode(&self) -> Result<String> {
         self.validate()?;
+        let provider = if self.region.is_some() { "s3" } else { "gcs" };
         Ok(format!(
-            "gcs:{}",
+            "{provider}:{}",
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?)
         ))
     }
 
     pub fn decode(encoded: &str) -> Result<Self> {
-        let value: Self = serde_json::from_slice(
-            &URL_SAFE_NO_PAD.decode(
-                encoded
-                    .strip_prefix("gcs:")
-                    .context("GCS artifact reference required")?,
-            )?,
-        )?;
+        let (provider, encoded) = encoded
+            .split_once(':')
+            .context("code artifact reference required")?;
+        let value: Self = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?;
+        ensure!(
+            provider == if value.region.is_some() { "s3" } else { "gcs" },
+            "code artifact reference names another provider"
+        );
         value.validate()?;
         Ok(value)
     }
@@ -77,11 +89,10 @@ impl ActorBundle {
     pub async fn install(
         &self,
         root: &Path,
-        storage: &Storage,
+        source: &dyn ArtifactSource,
         cache: Option<&NodeCacheClient>,
     ) -> Result<usize> {
         self.validate()?;
-        let bucket = format!("projects/_/buckets/{}", self.bucket);
         let hits = AtomicUsize::new(0);
         futures_util::stream::iter(self.files.iter().map(Ok))
             .try_for_each_concurrent(MAX_CONCURRENT_DOWNLOADS, |file| async {
@@ -93,7 +104,7 @@ impl ActorBundle {
                     hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
-                download(root, file, storage, &bucket).await?;
+                install_file(root, file, source.read(file).await?).await?;
                 if let (Some(cache), Cached::Missing) = (cache, cached) {
                     fill_cache(cache.clone(), file.sha256.clone(), root.join(&file.path));
                 }
@@ -123,7 +134,7 @@ impl ActorBundle {
             validate_path(&file.path)?;
             ensure!(paths.insert(&file.path), "duplicate artifact path");
             ensure!(
-                file.generation > 0
+                (file.generation > 0) == self.region.is_none()
                     && !file.object.is_empty()
                     && URL_SAFE_NO_PAD.decode(&file.sha256)?.len() == 32,
                 "invalid artifact identity"
@@ -162,19 +173,35 @@ async fn install_cached(root: &Path, file: &BundleFile, cache: &NodeCacheClient)
     })
 }
 
-async fn download(root: &Path, file: &BundleFile, storage: &Storage, bucket: &str) -> Result<()> {
-    let response = storage
-        .read_object(bucket, &file.object)
-        .set_generation(file.generation)
-        .send()
-        .await?;
-    let chunks = futures_util::stream::try_unfold(response, |mut response| async {
-        match response.next().await {
-            Some(chunk) => Ok(Some((chunk?, response))),
-            None => anyhow::Ok(None),
-        }
-    });
-    install_file(root, file, chunks).await
+/// GCS code, read at each file's pinned generation.
+pub(crate) struct GcsArtifacts {
+    pub storage: google_cloud_storage::client::Storage,
+    pub bucket: String,
+}
+
+#[async_trait]
+impl ArtifactSource for GcsArtifacts {
+    async fn read(&self, file: &BundleFile) -> Result<BoxStream<'static, Result<Bytes>>> {
+        let response = self
+            .storage
+            .read_object(format!("projects/_/buckets/{}", self.bucket), &file.object)
+            .set_generation(file.generation)
+            .send()
+            .await?;
+        Ok(Box::pin(futures_util::stream::try_unfold(
+            response,
+            |mut response| async {
+                match response.next().await {
+                    Some(chunk) => Ok(Some((chunk?, response))),
+                    None => anyhow::Ok(None),
+                }
+            },
+        )))
+    }
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 fn fill_cache(cache: NodeCacheClient, digest: String, path: std::path::PathBuf) {

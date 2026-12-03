@@ -12,7 +12,7 @@ mod slots;
 mod store;
 
 pub(crate) use client::{NodeCacheClient, NodeCacheConnection};
-pub(crate) use restores::{SlotRestored, SlotStorage};
+pub(crate) use restores::{AwsSlotAccess, SlotRestored, SlotStorage};
 pub(crate) use slots::SlotFile;
 
 const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
@@ -35,13 +35,7 @@ pub async fn serve_node_cache(shutdown: impl Future<Output = ()> + Send + 'stati
     );
     // One client for the node's own base uploads and prepared downloads, with a transfer for each.
     let bucket = match &config.base_bucket {
-        Some(name) => Some(Arc::new(
-            crate::bucket::GcsBucket::for_restore(
-                name,
-                google_cloud_auth::credentials::Builder::default().build()?,
-            )
-            .await?,
-        ) as Arc<dyn crate::bucket::Bucket>),
+        Some(name) => Some(base_bucket(name, config.aws_region.as_deref()).await?),
         None => None,
     };
     let slots = Arc::new(
@@ -61,6 +55,32 @@ pub async fn serve_node_cache(shutdown: impl Future<Output = ()> + Send + 'stati
         .with_graceful_shutdown(shutdown)
         .await
         .context("serve node cache")
+}
+
+/// The node's own bucket, signed with the node's credentials.
+async fn base_bucket(
+    name: &str,
+    aws_region: Option<&str>,
+) -> Result<Arc<dyn crate::bucket::Bucket>> {
+    Ok(match aws_region {
+        Some(region) => {
+            let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .region(aws_config::Region::new(region.to_owned()))
+                .load()
+                .await;
+            Arc::new(crate::bucket::S3Bucket::new(
+                name,
+                &aws_sdk_s3::Client::new(&sdk),
+            )?)
+        }
+        None => Arc::new(
+            crate::bucket::GcsBucket::for_restore(
+                name,
+                google_cloud_auth::credentials::Builder::default().build()?,
+            )
+            .await?,
+        ),
+    })
 }
 
 /// The node cache inside the local runtime, which plays kubelet: each host gets a directory in
@@ -99,6 +119,8 @@ struct NodeCacheConfig {
     base_bucket: Option<String>,
     /// Where restores list Rapid log manifests, with the host's token.
     control_plane_url: String,
+    /// Set when that bucket is in S3.
+    aws_region: Option<String>,
 }
 
 impl NodeCacheConfig {
@@ -133,6 +155,7 @@ impl NodeCacheConfig {
             pods_directory: get("DURABLE_ACTORS_NODE_CACHE_PODS_DIR").map(PathBuf::from),
             base_bucket: get("DURABLE_ACTORS_NODE_CACHE_BASE_BUCKET")
                 .filter(|name| !name.is_empty()),
+            aws_region: get("DURABLE_ACTORS_AWS_REGION").filter(|region| !region.is_empty()),
             capacity_bytes,
             max_entries,
             control_plane_url: control_plane_url.clone(),
