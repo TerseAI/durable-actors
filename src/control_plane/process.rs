@@ -538,7 +538,7 @@ pub async fn serve_pool_manager(
     .await?;
     // Serving replicas claim sandboxes; the pool manager only fills and trims the pool.
     let pool = crate::sandbox::pool::SparePool::with_runtime_images(
-        database,
+        database.clone(),
         provider,
         config.sandbox_provider.pool,
         Some(config.sandbox_provider.runtime_images),
@@ -564,7 +564,7 @@ pub async fn serve_pool_manager(
         .context("bind durable-actors pool manager")?;
     let stop = tokio_util::sync::CancellationToken::new();
     let housekeeping = tokio::spawn(pool.run(registry, stop.clone()));
-    let sweep = history_sweep(&config.storage.persistence, stop.clone())?;
+    let sweep = history_sweep(&config.storage, &database, stop.clone())?;
     info!(bind = %config.bind, "durable-actors pool manager is ready");
     axum::serve(listener, routes)
         .with_graceful_shutdown(shutdown)
@@ -581,23 +581,26 @@ pub async fn serve_pool_manager(
 /// The history sweep of a Rapid installation, which runs beside the pool's housekeeping because
 /// both need exactly one instance.
 fn history_sweep(
-    persistence: &crate::bucket::SnapshotStoreConfig,
+    storage: &ControlPlaneStorageConfig,
+    database: &PostgresDatabase,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<Option<tokio::task::JoinHandle<Result<()>>>> {
     let crate::bucket::SnapshotStoreConfig::Rapid {
         archive_bucket,
         buckets,
         ..
-    } = persistence
+    } = &storage.persistence
     else {
         return Ok(None);
     };
+    let manifests = (storage.manifests != StoreKind::Bucket).then(|| database.clone());
     let config =
         crate::bucket::SweepConfig::new(archive_bucket.clone(), buckets.clone(), |name| {
             env::var(name).ok()
         })?;
     Ok(Some(tokio::spawn(crate::bucket::serve_history_sweeper(
         config,
+        manifests,
         stop.cancelled_owned(),
     ))))
 }

@@ -53,6 +53,38 @@ async fn postgres_manifests_keep_the_first_manifest_of_a_segment() -> Result<()>
 }
 
 #[tokio::test]
+async fn postgres_manifests_list_segments_for_the_history_sweep() -> Result<()> {
+    with_postgres(async |database| {
+        let f = Fixture::new()?;
+        let store = f.store()?;
+        store.start(&f.stream, None).await?;
+        store.put(&f.stream.object(1), state(1, 1)?).await?;
+        let manifest = super::manifests(&f).await.pop().unwrap();
+        let postgres = PostgresManifests::new(
+            PostgresDatabase::connect(&database.url).await?,
+            f.archive.clone(),
+        );
+        assert!(postgres.publish(&manifest).await?);
+        let key = manifest.key()?;
+        let actor = key.split_once('~').unwrap().0;
+        let swept = postgres.swept(actor).await?;
+        assert_eq!(swept.len(), 1);
+        assert_eq!(swept[0].0, key);
+        assert_eq!(
+            postgres
+                .get(&manifest.id)
+                .await?
+                .map(|kept| kept.first_version),
+            Some(manifest.first_version)
+        );
+        postgres.forget(&manifest.id).await?;
+        assert!(postgres.swept(actor).await?.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn backfill_copies_archive_manifests_and_lists_legacy_epochs_from_the_archive() -> Result<()>
 {
     with_postgres(async |database| {
@@ -89,7 +121,7 @@ async fn backfill_copies_archive_manifests_and_lists_legacy_epochs_from_the_arch
 }
 
 #[tokio::test]
-async fn moving_manifests_read_segments_published_to_either_store() -> Result<()> {
+async fn moving_manifests_publish_to_both_stores_and_read_either() -> Result<()> {
     with_postgres(async |database| {
         let f = Fixture::new()?;
         let old = f.store()?;
@@ -106,7 +138,7 @@ async fn moving_manifests_read_segments_published_to_either_store() -> Result<()
         let new = store_with(&f, moving.clone())?;
         new.start(&second, None).await?;
         new.put(&second.object(2), state(2, 2)?).await?;
-        assert_eq!(super::manifests(&f).await.len(), 1);
+        assert_eq!(super::manifests(&f).await.len(), 2);
         let reader = store_with(&f, moving)?;
         assert_eq!(
             reader.latest(&f.stream.prefix).await?,

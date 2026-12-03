@@ -10,6 +10,7 @@ mod moving;
 mod postgres;
 
 pub(crate) use moving::MovingManifests;
+pub(super) use moving::segment_id;
 pub(crate) use postgres::PostgresManifests;
 
 /// Owner epochs a store lists at once.

@@ -7,8 +7,9 @@ const BACKFILL_LOCK: &str = "log-manifest-backfill";
 const CONCURRENT_MOVES: usize = 16;
 const ARCHIVE_PREFIX: &str = "durable-actors-v3-snapshots-";
 
-/// Manifests while a cluster moves them from the archive to PostgreSQL. New manifests go to
-/// PostgreSQL; reads merge both, since hosts that predate the move still publish to the archive.
+/// Manifests while a cluster moves them from the archive to PostgreSQL. New manifests go to both,
+/// so control planes still in bucket mode find them during the rollout; reads merge both, since
+/// hosts that predate the move still publish to the archive.
 pub(crate) struct MovingManifests {
     postgres: PostgresManifests,
     archive: Arc<dyn Bucket>,
@@ -157,7 +158,10 @@ impl MovingManifests {
 #[async_trait]
 impl ManifestStore for MovingManifests {
     async fn publish(&self, manifest: &Manifest) -> Result<bool> {
-        self.postgres.publish(manifest).await
+        let archive = ArchiveManifests::new(self.archive.clone());
+        let (postgres, archived) =
+            tokio::try_join!(self.postgres.publish(manifest), archive.publish(manifest))?;
+        Ok(postgres && archived)
     }
 
     async fn list(&self, actor: &ActorKey, epochs: &[u64]) -> Result<Vec<EpochListing>> {
@@ -178,7 +182,7 @@ impl ManifestStore for MovingManifests {
 }
 
 /// The segment a manifest key names.
-fn segment_id(key: &str) -> Option<&str> {
+pub(crate) fn segment_id(key: &str) -> Option<&str> {
     key.rsplit_once("~log~")?.1.strip_suffix(".manifest")
 }
 

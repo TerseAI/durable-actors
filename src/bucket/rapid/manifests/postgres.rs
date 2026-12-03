@@ -32,12 +32,15 @@ impl PostgresManifests {
         let actor = manifest.actor()?;
         let epoch = i64::try_from(manifest.stream.owner_epoch)?;
         let json = serde_json::to_value(manifest)?;
+        let key = manifest.key()?;
+        let archive_actor = key.split_once('~').context("invalid manifest key")?.0;
         let inserted = self
             .database
             .execute(
                 "INSERT INTO log_manifests \
-                 (segment_id, project_id, actor_name, actor_id, owner_epoch, manifest, legacy_archive) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
+                 (segment_id, project_id, actor_name, actor_id, owner_epoch, manifest, legacy_archive, \
+                 archive_actor) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
                 &[
                     &manifest.id,
                     &actor.project_id,
@@ -46,6 +49,7 @@ impl PostgresManifests {
                     &epoch,
                     &json,
                     &legacy,
+                    &archive_actor,
                 ],
             )
             .await?;
@@ -95,6 +99,49 @@ impl PostgresManifests {
             .iter()
             .map(|epoch| rows.remove(epoch).unwrap_or_default())
             .collect())
+    }
+
+    /// The manifests of the actor whose archive names start with `archive_actor`, as the history
+    /// sweep lists them: archive key, creation time and size.
+    pub(crate) async fn swept(
+        &self,
+        archive_actor: &str,
+    ) -> Result<Vec<(String, std::time::SystemTime, u64)>> {
+        self.database
+            .query(
+                "SELECT manifest, created_at, octet_length(manifest::text) FROM log_manifests \
+                 WHERE archive_actor = $1",
+                &[&archive_actor],
+            )
+            .await?
+            .into_iter()
+            .map(|row| {
+                let Json(manifest): Json<Manifest> = row.try_get(0)?;
+                let bytes: i32 = row.try_get(2)?;
+                Ok((manifest.key()?, row.try_get(1)?, u64::try_from(bytes)?))
+            })
+            .collect()
+    }
+
+    pub(crate) async fn get(&self, segment_id: &str) -> Result<Option<Manifest>> {
+        self.database
+            .query_opt(
+                "SELECT manifest FROM log_manifests WHERE segment_id = $1",
+                &[&segment_id],
+            )
+            .await?
+            .map(|row| Ok(row.try_get::<_, Json<Manifest>>(0)?.0))
+            .transpose()
+    }
+
+    pub(crate) async fn forget(&self, segment_id: &str) -> Result<()> {
+        self.database
+            .execute(
+                "DELETE FROM log_manifests WHERE segment_id = $1",
+                &[&segment_id],
+            )
+            .await?;
+        Ok(())
     }
 }
 
