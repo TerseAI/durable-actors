@@ -25,6 +25,8 @@ use crate::{
 };
 
 const UPLOADS_PER_REQUEST: u64 = 128;
+/// Most segments see few writes, so a writer starts with a small batch and doubles it.
+const FIRST_UPLOADS: u64 = 8;
 const PREFETCH_BELOW: usize = 32;
 const URL_LIFETIME: Duration = Duration::from_secs(300);
 /// A writer holds at most its current batch and one prefetched batch.
@@ -201,7 +203,10 @@ impl LogZone for ExpressZone {
 
     async fn open(&self, object: &str) -> Result<(Replica, Box<dyn LogWriter>)> {
         let writer = ExpressWriter {
-            uploads: issue(self.clone(), object.into(), 1).await?.into(),
+            uploads: issue(self.clone(), object.into(), 1, FIRST_UPLOADS)
+                .await?
+                .into(),
+            batch: FIRST_UPLOADS,
             zone: self.clone(),
             segment: object.into(),
             pending: None,
@@ -291,6 +296,7 @@ struct ExpressWriter {
     segment: String,
     uploads: VecDeque<Signed>,
     pending: Option<AbortOnDropHandle<Result<Vec<Signed>>>>,
+    batch: u64,
     next: u64,
     size: u64,
 }
@@ -345,7 +351,15 @@ impl ExpressWriter {
         if self.uploads.is_empty() {
             let batch = match self.pending.take() {
                 Some(pending) => pending.await??,
-                None => issue(self.zone.clone(), self.segment.clone(), self.next).await?,
+                None => {
+                    issue(
+                        self.zone.clone(),
+                        self.segment.clone(),
+                        self.next,
+                        self.batch,
+                    )
+                    .await?
+                }
             };
             self.uploads = batch.into();
         }
@@ -355,7 +369,8 @@ impl ExpressWriter {
     fn prefetch(&mut self) {
         if self.pending.is_none() && self.uploads.len() <= PREFETCH_BELOW {
             let first = self.next + self.uploads.len() as u64;
-            let batch = issue(self.zone.clone(), self.segment.clone(), first);
+            self.batch = (self.batch * 2).min(UPLOADS_PER_REQUEST);
+            let batch = issue(self.zone.clone(), self.segment.clone(), first, self.batch);
             self.pending = Some(AbortOnDropHandle::new(tokio::spawn(batch)));
         }
     }
@@ -366,12 +381,12 @@ impl ExpressWriter {
     }
 }
 
-async fn issue(zone: ExpressZone, segment: String, first: u64) -> Result<Vec<Signed>> {
+async fn issue(zone: ExpressZone, segment: String, first: u64, count: u64) -> Result<Vec<Signed>> {
     let request = ExpressLogRequest::Issue {
         bucket: zone.bucket,
         segment,
         first,
-        count: UPLOADS_PER_REQUEST,
+        count,
     };
     match zone.logs.handle(request).await? {
         ExpressLogReply::Issued { uploads } => Ok(uploads),

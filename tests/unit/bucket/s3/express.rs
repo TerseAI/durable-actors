@@ -112,7 +112,7 @@ async fn a_fence_ends_the_log_for_its_writer_and_new_uploads() -> Result<()> {
             .is_err()
     );
     assert_eq!(zone.read(&replica, true).await?.to_bytes()?, "ab");
-    assert!(issue(zone.clone(), "segment".into(), 3).await.is_err());
+    assert!(issue(zone.clone(), "segment".into(), 3, 1).await.is_err());
     Ok(())
 }
 

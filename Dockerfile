@@ -52,7 +52,7 @@ COPY LICENSE.md /usr/share/licenses/durable-actors/
 COPY third_party/terse-ltx/LICENSE /usr/share/licenses/terse-ltx/
 COPY third_party/terse-litestream/LICENSE third_party/terse-litestream/NOTICE /usr/share/licenses/terse-litestream/
 USER 10000:10000
-ENV RUST_LOG=warn,durable_actors=info
+ENV RUST_LOG=warn,durable_actors=info,aws_runtime::auth::sigv4=error
 ENTRYPOINT ["/usr/local/bin/durable-actors"]
 
 FROM runtime-base AS typescript
@@ -72,7 +72,7 @@ COPY --from=python-sdk /usr/local /usr/local
 COPY --from=builder /out/durable-actors-host /usr/local/bin/durable-actors
 COPY --from=runtime-base /usr/share/licenses /usr/share/licenses
 USER 10000:10000
-ENV RUST_LOG=warn,durable_actors=info
+ENV RUST_LOG=warn,durable_actors=info,aws_runtime::auth::sigv4=error
 ENV DURABLE_ACTORS_EXECUTOR_RUNTIME=python
 ENTRYPOINT ["/usr/local/bin/durable-actors"]
 
