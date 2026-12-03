@@ -174,8 +174,3 @@ impl CloudStorage {
         }
     }
 }
-
-/// The history sweep reads GCS Rapid buckets; Express logs are kept.
-pub(super) fn sweeps(provider: &StorageProviderConfig) -> bool {
-    matches!(provider, StorageProviderConfig::Gcs)
-}

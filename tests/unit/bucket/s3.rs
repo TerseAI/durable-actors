@@ -99,7 +99,7 @@ impl FakeS3 {
             .route("/bucket/", get(list))
             .route(
                 "/bucket/{*key}",
-                get(read).put(write).post(multipart).delete(abort),
+                get(read).put(write).post(multipart).delete(remove),
             )
             .layer(DefaultBodyLimit::disable())
             .with_state(Objects::default());
@@ -202,7 +202,15 @@ async fn multipart(
     ))
 }
 
-async fn abort() -> StatusCode {
+/// Deletes an object, or aborts a multipart upload when the request names one.
+async fn remove(
+    State(objects): State<Objects>,
+    Path(key): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> StatusCode {
+    if !query.contains_key("uploadId") {
+        objects.stored.lock().unwrap().remove(&key);
+    }
     StatusCode::NO_CONTENT
 }
 

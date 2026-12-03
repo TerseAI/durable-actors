@@ -101,11 +101,11 @@ scheduling:
   tolerations: [{key: terse.ai/sandbox-runtime, operator: Equal, value: gvisor, effect: NoSchedule}]
 ```
 
-- Give the controller's service account (`<release>-durable-actors`) an EKS Pod Identity association to a role that reads and writes the bucket and may assume `storage.aws.actorRoleArn`. That role's permissions are the most any actor gets: each host's session is narrowed to its actor's state and its deployment's code. Associate no role with the sandbox namespace's `sandbox` service account.
+- Give the controller's service account (`<release>-durable-actors`) an EKS Pod Identity association to a role that reads, writes, lists and deletes in the bucket and may assume `storage.aws.actorRoleArn`. That role's permissions are the most any actor gets: each host's session is narrowed to its actor's state and its deployment's code. Associate no role with the sandbox namespace's `sandbox` service account.
 - Require IMDSv2 with a hop limit of 1 on actor nodes, and enforce NetworkPolicy, for example with the VPC CNI's `enableNetworkPolicy`. On an IPv6 cluster, set `networkPolicy.ipFamilies: [IPv6]`.
 - Add a lifecycle rule that aborts incomplete multipart uploads.
 
-For Rapid writes, list one or two S3 Express One Zone directory buckets, named for their zone IDs, in `storage.rapid.buckets`, for example `{bucket: my-actor-logs--usw2-az1--x-s3, zone: usw2-az1}`. The controller role also needs `s3express:CreateSession` on them; hosts never get Express credentials and write through URLs the controller signs for each log object. The node cache's service account (`<release>-durable-actors-node-cache`) needs a Pod Identity association that reads and writes the bucket, for bases. Add no lifecycle rule that deletes log objects: a log can hold changes no base covers yet. The history sweep runs only on GCS, so Express logs are kept.
+For Rapid writes, list one or two S3 Express One Zone directory buckets, named for their zone IDs, in `storage.rapid.buckets`, for example `{bucket: my-actor-logs--usw2-az1--x-s3, zone: usw2-az1}`. The controller role also needs `s3express:CreateSession` on them; hosts never get Express credentials and write through URLs the controller signs for each log object. The node cache's service account (`<release>-durable-actors-node-cache`) needs a Pod Identity association that reads and writes the bucket, for bases. Add no lifecycle rule that deletes log objects: a log can hold changes no base covers yet. The pool manager's history sweep deletes the logs and bases that newer bases cover, as on GCS.
 
 ## Actor ownership
 

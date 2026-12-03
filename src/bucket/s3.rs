@@ -1,6 +1,7 @@
 pub(crate) mod access;
 pub(crate) mod express;
 pub(crate) mod host;
+pub(crate) mod sweep;
 
 pub(crate) use access::{AwsAccess, SdkAssumeRole, TemporaryCredentials};
 pub(crate) use express::{ExpressLogReply, ExpressLogRequest, ExpressLogs, S3ExpressLogs};

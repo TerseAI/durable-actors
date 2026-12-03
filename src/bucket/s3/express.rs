@@ -475,6 +475,16 @@ impl S3ExpressLogs {
         Ok(chunks)
     }
 
+    /// Deletes every object of a segment: its chunks and seal.
+    pub(crate) async fn delete_segment(&self, bucket: &str, segment: &str) -> Result<()> {
+        let keys = self.listing(bucket, segment).await?.into_keys();
+        futures_util::future::try_join_all(
+            keys.map(|key| self.0.delete_object().bucket(bucket).key(key).send()),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Writes the empty chunk at the log's first gap, counting uploads that land there first.
     /// Sealing stops new URLs, so only those a writer already holds can land.
     async fn end(&self, bucket: &str, segment: &str, sizes: &mut BTreeMap<u64, u64>) -> Result<()> {

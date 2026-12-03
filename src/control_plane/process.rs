@@ -535,10 +535,7 @@ pub async fn serve_pool_manager(
         .context("bind durable-actors pool manager")?;
     let stop = tokio_util::sync::CancellationToken::new();
     let housekeeping = tokio::spawn(pool.run(registry, stop.clone()));
-    let sweep = match super::cloud_storage::sweeps(&config.storage.provider) {
-        true => history_sweep(&config.storage, &database, stop.clone())?,
-        false => None,
-    };
+    let sweep = history_sweep(&config.storage, &database, stop.clone())?;
     info!(bind = %config.bind, "durable-actors pool manager is ready");
     axum::serve(listener, routes)
         .with_graceful_shutdown(shutdown)
@@ -568,10 +565,16 @@ fn history_sweep(
         return Ok(None);
     };
     let manifests = (storage.manifests != StoreKind::Bucket).then(|| database.clone());
-    let config =
-        crate::bucket::SweepConfig::new(archive_bucket.clone(), buckets.clone(), |name| {
-            env::var(name).ok()
-        })?;
+    let aws_region = match &storage.provider {
+        StorageProviderConfig::S3 { region, .. } => Some(region.clone()),
+        StorageProviderConfig::Gcs => None,
+    };
+    let config = crate::bucket::SweepConfig::new(
+        archive_bucket.clone(),
+        buckets.clone(),
+        aws_region,
+        |name| env::var(name).ok(),
+    )?;
     Ok(Some(tokio::spawn(crate::bucket::serve_history_sweeper(
         config,
         manifests,
