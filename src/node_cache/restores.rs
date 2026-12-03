@@ -41,6 +41,9 @@ pub(crate) struct SlotStorage {
     pub bucket: String,
     pub persistence: SnapshotStoreConfig,
     pub access_token: String,
+    /// The host's control-plane token, which lists its actor's log manifests.
+    #[serde(default)]
+    pub control_plane_token: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,6 +86,7 @@ pub(super) struct Restores {
     bases: Option<Arc<dyn Bucket>>,
     /// On the slots' filesystem, so a finished database moves into its slot by renaming.
     staging: PathBuf,
+    control_plane_url: Option<String>,
     prepared: Arc<tokio::sync::Mutex<HashMap<String, Prepared>>>,
     downloads: Arc<tokio::sync::Semaphore>,
     restores: tokio::sync::Semaphore,
@@ -106,11 +110,16 @@ struct Prepared {
 }
 
 impl Restores {
-    pub fn new(bases: Option<Arc<dyn Bucket>>, staging: PathBuf) -> Self {
+    pub fn new(
+        bases: Option<Arc<dyn Bucket>>,
+        staging: PathBuf,
+        control_plane_url: Option<String>,
+    ) -> Self {
         let prepared = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         Self {
             bases,
             staging,
+            control_plane_url,
             _expiry: AbortOnDropHandle::new(tokio::spawn(expire(prepared.clone()))),
             prepared,
             downloads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DOWNLOADS)),
@@ -125,7 +134,9 @@ impl Restores {
             return Ok(());
         }
         let directory = self.staged().await?;
-        let store = open(storage).boxed().shared();
+        let store = open(storage, self.control_plane_url.clone())
+            .boxed()
+            .shared();
         let listed = Arc::new(OnceLock::new());
         let task = AbortOnDropHandle::new(tokio::spawn(download_newest(
             self.bases.clone(),
@@ -163,7 +174,7 @@ impl Restores {
         let _permit = self.restores.acquire().await?;
         let store = match &prepared {
             Some(prepared) => prepared.store.clone().await,
-            None => open(request.storage.clone()).await,
+            None => open(request.storage.clone(), self.control_plane_url.clone()).await,
         }
         .map_err(|error| anyhow::anyhow!("{error:#}"))?;
         let open_ms = elapsed_ms(started);
@@ -414,10 +425,11 @@ async fn download(
     Ok(())
 }
 
-/// The actor's Rapid store, read with the token its host forwarded. It names no actor, so it
+/// The actor's Rapid store, read with the tokens its host forwarded. It names no actor, so it
 /// opens no write segment: only the host writes.
 async fn open(
     storage: SlotStorage,
+    control_plane_url: Option<String>,
 ) -> Result<Arc<dyn crate::bucket::SnapshotStore>, Arc<anyhow::Error>> {
     let opened = async {
         let state = crate::bucket::GcsBucket::for_restore(
@@ -425,16 +437,40 @@ async fn open(
             crate::bucket::forwarded_token(storage.access_token.clone()),
         )
         .await?;
+        let manifests = manifest_store(&storage, control_plane_url, &state).await?;
         let store: Arc<dyn crate::bucket::SnapshotStore> =
             Arc::new(crate::bucket::RapidSnapshots::gcs(
                 &storage.persistence,
                 state.clients(),
+                manifests,
                 CancellationToken::new(),
                 None,
             )?);
         anyhow::Ok(store)
     };
     opened.await.map_err(Arc::new)
+}
+
+/// The host's control plane, when it forwarded a token, or else the archive it can read.
+async fn manifest_store(
+    storage: &SlotStorage,
+    control_plane_url: Option<String>,
+    state: &crate::bucket::GcsBucket,
+) -> Result<Arc<dyn crate::bucket::ManifestStore>> {
+    if let (Some(url), Some(token)) = (control_plane_url, &storage.control_plane_token) {
+        let client = crate::control_plane::ControlPlaneClient::connect(url, token).await?;
+        return Ok(Arc::new(crate::bucket::ControlPlaneManifests::new(
+            Arc::new(client),
+        )));
+    }
+    let (_, archive) = storage
+        .persistence
+        .rapid_settings()
+        .context("Rapid persistence required")?;
+    let archive = crate::bucket::GcsBucket::with_clients(archive, state.clients())?;
+    Ok(Arc::new(crate::bucket::ArchiveManifests::new(Arc::new(
+        archive,
+    ))))
 }
 
 /// Moves the database built in `staged` into the database directory the host made in its slot,

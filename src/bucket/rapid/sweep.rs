@@ -2,11 +2,13 @@
 //! epochs, so everything in an epoch older than a base's epoch lies below that base. The sweep
 //! keeps the newest base older than the observer's lookback, so every version inside it still has
 //! a base below it, and deletes the history and bases below that one once they are older too.
+//! Manifests the control plane keeps in PostgreSQL join their actor's archive listing.
 
 use super::{
     base::{self, BaseName},
     *,
 };
+use crate::{bucket::PostgresManifests, postgres::PostgresDatabase};
 use std::time::{Instant, SystemTime};
 
 const SNAPSHOTS: &str = "durable-actors-v3-snapshots-";
@@ -68,10 +70,15 @@ pub(super) trait SweepStore: Send + Sync {
     /// One page of the archive's objects under `prefix`, after `page`, and the next page's token,
     /// empty after the last.
     async fn page(&self, prefix: &str, page: &str) -> Result<(Vec<Listed>, String)>;
+    /// The manifests kept outside the archive for the actor whose objects start with `actor`,
+    /// listed by their archive keys.
+    async fn kept(&self, actor: &str) -> Result<Vec<Listed>>;
+    /// An archive object, or a kept manifest by its archive key.
     async fn get(&self, name: &str) -> Result<Option<Payload>>;
     async fn remember(&self, name: &str, bytes: Payload) -> Result<()>;
     fn allows_replica(&self, bucket: &str) -> bool;
-    /// Deletes an object of `bucket`, the archive when `None`; a missing object is deleted.
+    /// Deletes an object of `bucket`, the archive when `None` (with a kept manifest of that key); a
+    /// missing object is deleted.
     async fn delete(&self, bucket: Option<&str>, name: &str, generation: Option<i64>)
     -> Result<()>;
 }
@@ -86,14 +93,25 @@ pub(super) struct Summary {
 
 /// Sweeps every interval until `shutdown`, which also cuts a pass short: deletions are journaled,
 /// so the next pass finishes what a cut one started. A store that fails to open is retried then.
-pub async fn serve(config: SweepConfig, shutdown: impl Future<Output = ()>) -> Result<()> {
+/// `manifests` is the database when the control plane keeps log manifests in PostgreSQL.
+pub(crate) async fn serve(
+    config: SweepConfig,
+    manifests: Option<PostgresDatabase>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
     tokio::pin!(shutdown);
     let store = tokio::sync::OnceCell::new();
     loop {
         let started = Instant::now();
         let pass = async {
             let store = store
-                .get_or_try_init(|| GcsSweep::new(&config.archive_bucket, &config.rapid_buckets))
+                .get_or_try_init(|| {
+                    GcsSweep::new(
+                        &config.archive_bucket,
+                        &config.rapid_buckets,
+                        manifests.clone(),
+                    )
+                })
                 .await?;
             sweep(store, SystemTime::now() - config.min_age, config.dry_run).await
         };
@@ -139,7 +157,7 @@ pub(super) async fn sweep(
                 .is_some_and(|first| actor_of(&first.name) != actor_of(&object.name))
             {
                 let done = std::mem::take(&mut actor);
-                sweep_or_skip(store, &done, cutoff, dry_run, &mut summary).await;
+                sweep_or_skip(store, done, cutoff, dry_run, &mut summary).await;
             }
             actor.push(object);
         }
@@ -148,23 +166,29 @@ pub(super) async fn sweep(
         }
         page = next;
     }
-    sweep_or_skip(store, &actor, cutoff, dry_run, &mut summary).await;
+    sweep_or_skip(store, actor, cutoff, dry_run, &mut summary).await;
     Ok(summary)
 }
 
 /// An actor whose history fails to sweep is logged and retried next pass, never stopping this one.
 async fn sweep_or_skip(
     store: &dyn SweepStore,
-    objects: &[Listed],
+    objects: Vec<Listed>,
     cutoff: SystemTime,
     dry_run: bool,
     summary: &mut Summary,
 ) {
+    let Some(actor) = objects
+        .first()
+        .map(|object| actor_of(&object.name).to_owned())
+    else {
+        return;
+    };
     if let Err(error) = sweep_actor(store, objects, cutoff, dry_run, summary).await {
         summary.failed += 1;
         tracing::warn!(
             event = "history_sweep_actor_failed",
-            actor = objects.first().map_or("", |object| actor_of(&object.name)),
+            actor,
             error = %format!("{error:#}")
         );
     }
@@ -172,16 +196,26 @@ async fn sweep_or_skip(
 
 async fn sweep_actor(
     store: &dyn SweepStore,
-    objects: &[Listed],
+    mut objects: Vec<Listed>,
     cutoff: SystemTime,
     dry_run: bool,
     summary: &mut Summary,
 ) -> Result<()> {
-    if objects.is_empty() {
+    let Some(actor) = objects
+        .first()
+        .map(|object| actor_of(&object.name).to_owned())
+    else {
         return Ok(());
-    }
+    };
     summary.actors += 1;
-    for object in plan(objects, cutoff) {
+    let listed: std::collections::HashSet<String> =
+        objects.iter().map(|object| object.name.clone()).collect();
+    for kept in store.kept(&actor).await? {
+        if !listed.contains(&kept.name) {
+            objects.push(kept);
+        }
+    }
+    for object in plan(&objects, cutoff) {
         summary.objects += 1;
         summary.bytes += object.bytes;
         tracing::info!(
@@ -319,16 +353,26 @@ fn epoch_of(name: &str) -> Option<u64> {
 
 struct GcsSweep {
     archive: String,
+    manifests: Option<PostgresManifests>,
     replicas: std::collections::HashSet<String>,
     objects: super::super::GcsBucket,
     clients: super::super::gcs::GcsClients,
 }
 
 impl GcsSweep {
-    async fn new(bucket: &str, placements: &[crate::bucket::RapidBucket]) -> Result<Self> {
+    async fn new(
+        bucket: &str,
+        placements: &[crate::bucket::RapidBucket],
+        manifests: Option<PostgresDatabase>,
+    ) -> Result<Self> {
         let objects = super::super::GcsBucket::new(bucket).await?;
+        let archive: Arc<dyn Bucket> = Arc::new(super::super::GcsBucket::with_clients(
+            bucket,
+            objects.clients(),
+        )?);
         Ok(Self {
             archive: format!("projects/_/buckets/{bucket}"),
+            manifests: manifests.map(|database| PostgresManifests::new(database, archive)),
             replicas: placements
                 .iter()
                 .map(|p| format!("projects/_/buckets/{}", p.bucket))
@@ -366,8 +410,34 @@ impl SweepStore for GcsSweep {
         Ok((objects, response.next_page_token))
     }
 
+    async fn kept(&self, actor: &str) -> Result<Vec<Listed>> {
+        let Some(manifests) = &self.manifests else {
+            return Ok(Vec::new());
+        };
+        Ok(manifests
+            .swept(actor)
+            .await?
+            .into_iter()
+            .map(|(name, created, bytes)| Listed {
+                name,
+                created,
+                bytes,
+            })
+            .collect())
+    }
+
     async fn get(&self, name: &str) -> Result<Option<Payload>> {
-        Ok(self.objects.get(name).await?.map(|object| object.bytes))
+        if let Some(object) = self.objects.get(name).await? {
+            return Ok(Some(object.bytes));
+        }
+        let (Some(manifests), Some(id)) = (&self.manifests, manifests::segment_id(name)) else {
+            return Ok(None);
+        };
+        manifests
+            .get(id)
+            .await?
+            .map(|manifest| crate::payload::encode(&manifest))
+            .transpose()
     }
 
     async fn remember(&self, name: &str, bytes: Payload) -> Result<()> {
@@ -398,15 +468,18 @@ impl SweepStore for GcsSweep {
             request = request.set_if_generation_match(generation);
         }
         match request.send().await {
-            Ok(_) => Ok(()),
+            Ok(_) => {}
             Err(error)
                 if error.http_status_code() == Some(404)
-                    || error.status().is_some_and(|s| s.code.name() == "NOT_FOUND") =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
+                    || error.status().is_some_and(|s| s.code.name() == "NOT_FOUND") => {}
+            Err(error) => return Err(error.into()),
         }
+        if let (None, Some(manifests), Some(id)) =
+            (bucket, &self.manifests, manifests::segment_id(name))
+        {
+            manifests.forget(id).await?;
+        }
+        Ok(())
     }
 }
 

@@ -38,8 +38,13 @@ pub(super) fn router(
     slots: Arc<SqliteSlots>,
     tokens: Arc<HostTokens>,
     bases: Option<Arc<dyn crate::bucket::Bucket>>,
+    control_plane_url: Option<String>,
 ) -> Router {
-    let restores = Arc::new(Restores::new(bases, store.staging().join("restores")));
+    let restores = Arc::new(Restores::new(
+        bases,
+        store.staging().join("restores"),
+        control_plane_url,
+    ));
     Router::new()
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .route("/code/{digest}", get(read_code).put(write_code))

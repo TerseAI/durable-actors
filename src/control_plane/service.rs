@@ -39,6 +39,8 @@ use super::{
 };
 
 const FALLBACK_REGION: &str = "north-america-central";
+/// The most owner epochs one manifest listing may ask for: a restore lists 64 at a time.
+const MAX_LISTED_EPOCHS: usize = 64;
 
 #[derive(Clone)]
 pub struct ControlPlaneService {
@@ -48,6 +50,7 @@ pub struct ControlPlaneService {
     pub(super) routes: Arc<dyn super::routes::RouteStore>,
     pub(super) gateway: Option<super::gateway::Gateway>,
     ownerships: Arc<Ownerships>,
+    log_manifests: Option<Arc<dyn crate::bucket::ManifestStore>>,
     pub(super) auth: ActorJwtVerifier,
     host_token_issuer: ActorJwtIssuer,
     pub(super) registry: Arc<dyn AdminRegistry>,
@@ -64,6 +67,14 @@ impl ControlPlaneService {
         builds: Arc<super::local_build::LocalBuilds>,
     ) -> Self {
         self.local_builds = Some(builds);
+        self
+    }
+
+    pub(crate) fn with_log_manifests(
+        mut self,
+        manifests: Option<Arc<dyn crate::bucket::ManifestStore>>,
+    ) -> Self {
+        self.log_manifests = manifests;
         self
     }
 
@@ -89,6 +100,7 @@ impl ControlPlaneService {
             routes: Arc::new(super::routes::MemoryRoutes::default()),
             region: None,
             ownerships,
+            log_manifests: None,
             auth,
             host_token_issuer: issuer,
             registry,
@@ -595,6 +607,20 @@ impl ControlPlaneService {
                     .await?;
                 Ok(ControlPlaneCommandReply::Unit)
             }
+            ControlPlaneCommand::PublishLogManifest { manifest } => {
+                ensure!(
+                    manifest.written_by(&principal.actor, &principal.session_id),
+                    "log manifest scope mismatch"
+                );
+                let stored = self.log_manifests()?.publish(&manifest).await?;
+                Ok(ControlPlaneCommandReply::LogManifestPublished { stored })
+            }
+            ControlPlaneCommand::ListLogManifests { actor, epochs } => {
+                ensure!(actor == principal.actor, "log manifest scope mismatch");
+                ensure!(epochs.len() <= MAX_LISTED_EPOCHS, "too many epochs listed");
+                let epochs = self.log_manifests()?.list(&actor, &epochs).await?;
+                Ok(ControlPlaneCommandReply::LogManifests { epochs })
+            }
             ControlPlaneCommand::RefreshStorageAccess => {
                 self.require_active_host(principal).await?;
                 let spec = self
@@ -962,6 +988,12 @@ impl ControlPlaneService {
         {
             warn!(error = %format!("{error:#}"), "unassigned ownership claim left to expire");
         }
+    }
+
+    fn log_manifests(&self) -> Result<&Arc<dyn crate::bucket::ManifestStore>> {
+        self.log_manifests
+            .as_ref()
+            .context("Rapid log manifests are not configured")
     }
 
     async fn require_active_host(&self, principal: &ActorPrincipal) -> Result<HostLease> {

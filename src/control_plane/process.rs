@@ -57,7 +57,9 @@ pub struct ControlPlaneProcessConfig {
 }
 
 pub struct ControlPlaneStorageConfig {
-    pub ownership: OwnershipStore,
+    pub ownership: StoreKind,
+    /// Where Rapid log manifests live.
+    pub manifests: StoreKind,
     pub postgres_url: String,
     pub postgres_max_connections: usize,
     pub trace_retention: Duration,
@@ -67,14 +69,14 @@ pub struct ControlPlaneStorageConfig {
     pub artifact_bucket: String,
 }
 
-/// Where actor ownership records live.
+/// Where a kind of record lives: actor ownership, or Rapid log manifests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OwnershipStore {
+pub enum StoreKind {
     #[default]
     Bucket,
     Postgres,
-    /// PostgreSQL, moving each record over from the bucket. Every control plane must run this
-    /// before any runs `Postgres`.
+    /// PostgreSQL, moving records over from the bucket. Every control plane must run this before
+    /// any runs `Postgres`.
     BucketToPostgres,
 }
 
@@ -238,8 +240,20 @@ async fn control_plane_routes(
     let registry = Arc::new(super::PostgresAdminRegistry::from_database(
         database.clone(),
     ));
-    let snapshots =
-        snapshot_store(authority.clone(), &config.storage.persistence, stop.clone()).await?;
+    let manifests = manifest_store(
+        config.storage.manifests,
+        &config.storage.persistence,
+        &database,
+        &authority,
+        &stop,
+    )?;
+    let snapshots = snapshot_store(
+        authority.clone(),
+        &config.storage.persistence,
+        manifests.clone(),
+        stop.clone(),
+    )
+    .await?;
     let storage = Arc::new(
         RuntimeStorageReader::new(authority.clone(), Arc::new(crate::clock::SystemClock))?
             .with_persistence(config.storage.persistence, snapshots)?,
@@ -327,6 +341,7 @@ async fn control_plane_routes(
         Arc::new(provisioner),
     )
     .with_runtime_access(runtime_access)
+    .with_log_manifests(manifests)
     .with_alarm_store(Arc::new(super::alarms::PostgresAlarmStore::new(database)));
     if let Some(redis) = redis {
         service.routes = Arc::new(super::routes::RedisRoutes::new(
@@ -372,18 +387,48 @@ async fn control_plane_routes(
 async fn snapshot_store(
     authority: Arc<GcsBucket>,
     persistence: &crate::bucket::SnapshotStoreConfig,
+    manifests: Option<Arc<dyn crate::bucket::ManifestStore>>,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<Arc<dyn crate::bucket::SnapshotStore>> {
-    if persistence.rapid_settings().is_none() {
+    let Some(manifests) = manifests else {
         return Ok(Arc::new(crate::bucket::BucketSnapshots(authority)));
-    }
+    };
     crate::bucket::RapidSnapshots::validate_gcs(persistence, authority.clients()).await?;
     Ok(Arc::new(crate::bucket::RapidSnapshots::gcs(
         persistence,
         authority.clients(),
+        manifests,
         stop,
         None,
     )?))
+}
+
+/// The store of a Rapid installation's log manifests, which hosts reach through this control plane.
+fn manifest_store(
+    kind: StoreKind,
+    persistence: &crate::bucket::SnapshotStoreConfig,
+    database: &PostgresDatabase,
+    authority: &GcsBucket,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Option<Arc<dyn crate::bucket::ManifestStore>>> {
+    use crate::bucket::{ArchiveManifests, MovingManifests, PostgresManifests};
+    let Some((_, archive)) = persistence.rapid_settings() else {
+        return Ok(None);
+    };
+    let archive: Arc<dyn crate::bucket::Bucket> =
+        Arc::new(GcsBucket::with_clients(archive, authority.clients())?);
+    Ok(Some(match kind {
+        StoreKind::Bucket => Arc::new(ArchiveManifests::new(archive)),
+        StoreKind::Postgres => Arc::new(PostgresManifests::new(database.clone(), archive)),
+        StoreKind::BucketToPostgres => {
+            let moving = Arc::new(MovingManifests::new(
+                PostgresManifests::new(database.clone(), archive.clone()),
+                archive,
+            ));
+            moving.clone().start_backfill(stop.child_token());
+            moving
+        }
+    }))
 }
 
 fn telemetry_stores(
@@ -493,7 +538,7 @@ pub async fn serve_pool_manager(
     .await?;
     // Serving replicas claim sandboxes; the pool manager only fills and trims the pool.
     let pool = crate::sandbox::pool::SparePool::with_runtime_images(
-        database,
+        database.clone(),
         provider,
         config.sandbox_provider.pool,
         Some(config.sandbox_provider.runtime_images),
@@ -519,7 +564,7 @@ pub async fn serve_pool_manager(
         .context("bind durable-actors pool manager")?;
     let stop = tokio_util::sync::CancellationToken::new();
     let housekeeping = tokio::spawn(pool.run(registry, stop.clone()));
-    let sweep = history_sweep(&config.storage.persistence, stop.clone())?;
+    let sweep = history_sweep(&config.storage, &database, stop.clone())?;
     info!(bind = %config.bind, "durable-actors pool manager is ready");
     axum::serve(listener, routes)
         .with_graceful_shutdown(shutdown)
@@ -536,23 +581,26 @@ pub async fn serve_pool_manager(
 /// The history sweep of a Rapid installation, which runs beside the pool's housekeeping because
 /// both need exactly one instance.
 fn history_sweep(
-    persistence: &crate::bucket::SnapshotStoreConfig,
+    storage: &ControlPlaneStorageConfig,
+    database: &PostgresDatabase,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<Option<tokio::task::JoinHandle<Result<()>>>> {
     let crate::bucket::SnapshotStoreConfig::Rapid {
         archive_bucket,
         buckets,
         ..
-    } = persistence
+    } = &storage.persistence
     else {
         return Ok(None);
     };
+    let manifests = (storage.manifests != StoreKind::Bucket).then(|| database.clone());
     let config =
         crate::bucket::SweepConfig::new(archive_bucket.clone(), buckets.clone(), |name| {
             env::var(name).ok()
         })?;
     Ok(Some(tokio::spawn(crate::bucket::serve_history_sweeper(
         config,
+        manifests,
         stop.cancelled_owned(),
     ))))
 }
@@ -647,7 +695,8 @@ impl ControlPlaneProcessConfig {
             crate::placement::validate_region(region)?;
         }
         let storage = ControlPlaneStorageConfig {
-            ownership: ownership_store_config(&mut get)?,
+            ownership: store_kind(&mut get, "DURABLE_ACTORS_OWNERSHIP_STORE")?,
+            manifests: store_kind(&mut get, "DURABLE_ACTORS_MANIFEST_STORE")?,
             persistence,
             artifact_bucket,
             postgres_url: required(&mut get, "DURABLE_ACTORS_POSTGRES_URL")?,
@@ -695,28 +744,28 @@ impl ControlPlaneProcessConfig {
     }
 }
 
-fn ownership_store_config(get: &mut impl FnMut(&str) -> Option<String>) -> Result<OwnershipStore> {
-    Ok(match get("DURABLE_ACTORS_OWNERSHIP_STORE").as_deref() {
-        None | Some("bucket") => OwnershipStore::Bucket,
-        Some("postgres") => OwnershipStore::Postgres,
-        Some("bucket-to-postgres") => OwnershipStore::BucketToPostgres,
-        Some(other) => anyhow::bail!(
-            "DURABLE_ACTORS_OWNERSHIP_STORE must be bucket, postgres, or bucket-to-postgres, not {other}"
-        ),
+fn store_kind(get: &mut impl FnMut(&str) -> Option<String>, name: &str) -> Result<StoreKind> {
+    Ok(match get(name).as_deref() {
+        None | Some("bucket") => StoreKind::Bucket,
+        Some("postgres") => StoreKind::Postgres,
+        Some("bucket-to-postgres") => StoreKind::BucketToPostgres,
+        Some(other) => {
+            anyhow::bail!("{name} must be bucket, postgres, or bucket-to-postgres, not {other}")
+        }
     })
 }
 
 fn ownership_store(
-    kind: OwnershipStore,
+    kind: StoreKind,
     database: &PostgresDatabase,
     authority: Arc<GcsBucket>,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Arc<dyn crate::ownership::OwnershipStore> {
     use crate::ownership::{BucketOwnership, MovingOwnership, PostgresOwnership};
     match kind {
-        OwnershipStore::Bucket => Arc::new(BucketOwnership::new(authority)),
-        OwnershipStore::Postgres => Arc::new(PostgresOwnership::new(database.clone())),
-        OwnershipStore::BucketToPostgres => {
+        StoreKind::Bucket => Arc::new(BucketOwnership::new(authority)),
+        StoreKind::Postgres => Arc::new(PostgresOwnership::new(database.clone())),
+        StoreKind::BucketToPostgres => {
             let moving = Arc::new(MovingOwnership::new(
                 PostgresOwnership::new(database.clone()),
                 BucketOwnership::new(authority),

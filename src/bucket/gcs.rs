@@ -265,21 +265,46 @@ impl Bucket for GcsBucket {
         let mut keys = Vec::new();
         let mut token = String::new();
         loop {
-            let response = self
-                .clients
-                .control
-                .list_objects()
-                .set_parent(&self.bucket)
-                .set_prefix(prefix)
-                .set_page_token(&token)
-                .send()
-                .await?;
-            keys.extend(response.objects.into_iter().map(|object| object.name));
-            token = response.next_page_token;
+            let (page, next) = self.page(prefix, "", &token).await?;
+            keys.extend(page);
+            token = next;
             if token.is_empty() {
                 return Ok(keys);
             }
         }
+    }
+
+    async fn page_ending(
+        &self,
+        prefix: &str,
+        suffix: &str,
+        page: &str,
+    ) -> Result<(Vec<String>, String)> {
+        self.page(prefix, &format!("{prefix}**{suffix}"), page)
+            .await
+    }
+}
+
+impl GcsBucket {
+    async fn page(&self, prefix: &str, glob: &str, token: &str) -> Result<(Vec<String>, String)> {
+        let response = self
+            .clients
+            .control
+            .list_objects()
+            .set_parent(&self.bucket)
+            .set_prefix(prefix)
+            .set_match_glob(glob)
+            .set_page_token(token)
+            .send()
+            .await?;
+        Ok((
+            response
+                .objects
+                .into_iter()
+                .map(|object| object.name)
+                .collect(),
+            response.next_page_token,
+        ))
     }
 }
 

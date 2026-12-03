@@ -16,6 +16,8 @@ use std::{
 
 #[path = "rapid/batch.rs"]
 mod batch;
+#[path = "rapid/manifests.rs"]
+mod manifest_stores;
 
 #[tokio::test]
 async fn hot_writes_reuse_streams_and_a_fresh_reader_discovers_acknowledged_state() -> Result<()> {
@@ -334,6 +336,9 @@ async fn failed_manifest_publication_never_acknowledges_an_undiscoverable_log() 
     let store = RapidSnapshots::new(
         Arc::new(UnavailableArchive),
         Arc::new(BucketSnapshots(f.archive.clone())),
+        Arc::new(manifests::ArchiveManifests::new(Arc::new(
+            UnavailableArchive,
+        ))),
         f.zones
             .iter()
             .map(|zone| zone.clone() as Arc<dyn LogZone>)
@@ -907,6 +912,7 @@ impl Fixture {
         RapidSnapshots::new(
             self.archive.clone(),
             Arc::new(BucketSnapshots(self.archive.clone())),
+            Arc::new(manifests::ArchiveManifests::new(self.archive.clone())),
             self.zones
                 .iter()
                 .map(|z| z.clone() as Arc<dyn LogZone>)

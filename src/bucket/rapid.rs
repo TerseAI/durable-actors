@@ -17,6 +17,7 @@ mod checkpoint;
 mod frame;
 mod gcs;
 mod index;
+pub(crate) mod manifests;
 mod prepared;
 mod reader;
 mod segment;
@@ -25,6 +26,7 @@ pub(crate) mod sweep;
 mod writer;
 
 use frame::{Frame, Record};
+use manifests::{EpochListing, ManifestStore};
 use prepared::Prepared;
 use segment::Segment;
 use tokio_util::task::AbortOnDropHandle;
@@ -67,6 +69,7 @@ pub(crate) struct RapidSnapshots {
 struct LogStorage {
     archive: Arc<dyn Bucket>,
     snapshots: Arc<dyn SnapshotStore>,
+    manifests: Arc<dyn ManifestStore>,
     zones: Vec<Arc<dyn LogZone>>,
     placement: super::RapidPlacement,
     prepared: std::sync::Mutex<Option<Prepared>>,
@@ -74,9 +77,9 @@ struct LogStorage {
     live: std::sync::Mutex<BTreeMap<u64, index::LiveRecord>>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+pub(crate) struct Manifest {
     format: u32,
     id: String,
     stream: StateStream,
@@ -102,6 +105,7 @@ impl RapidSnapshots {
     fn new(
         archive: Arc<dyn Bucket>,
         snapshots: Arc<dyn SnapshotStore>,
+        manifests: Arc<dyn ManifestStore>,
         zones: Vec<Arc<dyn LogZone>>,
         placement: super::RapidPlacement,
         batch: super::ArchiveBatchConfig,
@@ -118,6 +122,7 @@ impl RapidSnapshots {
         let storage = Arc::new(LogStorage {
             archive,
             snapshots,
+            manifests,
             zones,
             placement,
             prepared: std::sync::Mutex::new(None),
@@ -228,18 +233,9 @@ impl SnapshotStore for RapidSnapshots {
         Ok(())
     }
     async fn recover(&self, prefix: &str) -> Result<Option<(String, Payload)>> {
-        for key in self.storage.archive.list(&object_name(prefix)?).await? {
-            if !key.ends_with(".manifest") {
-                continue;
-            }
-            let stored = self
-                .storage
-                .archive
-                .get(&key)
-                .await?
-                .context("manifest disappeared")?;
-            let manifest: Manifest = serde_json::from_reader(stored.bytes.reader())?;
-            manifest.validate(&key, prefix, &self.storage.zones)?;
+        let listing = self.storage.epoch_listing(prefix).await?;
+        for (key, manifest) in listing.segments()? {
+            let manifest = self.storage.manifest(&key, manifest, prefix).await?;
             self.storage.recover_segment(&manifest).await?;
         }
         let latest = self.storage.latest(prefix, false).await?;
@@ -263,6 +259,13 @@ impl SnapshotStore for RapidSnapshots {
 }
 
 impl Manifest {
+    /// Whether the host session `session` of `actor` wrote this manifest.
+    pub(crate) fn written_by(&self, actor: &crate::actor::ActorKey, session: &str) -> bool {
+        self.stream.session == session && self.actor().is_ok_and(|owner| owner == *actor)
+    }
+    fn actor(&self) -> Result<crate::actor::ActorKey> {
+        crate::storage_paths::actor_from_snapshot(&self.stream.object(self.first_version))
+    }
     fn key(&self) -> Result<String> {
         Ok(format!(
             "{}log~{}.manifest",
@@ -274,8 +277,7 @@ impl Manifest {
         Ok(self.key()?.replace(".manifest", &format!(".{kind}")))
     }
     fn object(&self) -> Result<String> {
-        let actor =
-            crate::storage_paths::actor_from_snapshot(&self.stream.object(self.first_version))?;
+        let actor = self.actor()?;
         Ok(format!(
             "{}{}.segment",
             object_name(&crate::storage_paths::snapshots(&actor)?)?.replacen(

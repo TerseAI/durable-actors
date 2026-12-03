@@ -5,6 +5,7 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 
 struct Memory {
     objects: StdMutex<BTreeMap<String, (SystemTime, Payload)>>,
+    kept: StdMutex<BTreeMap<String, (SystemTime, Payload)>>,
     deleted: StdMutex<Vec<(Option<String>, String)>>,
     page_size: usize,
 }
@@ -13,6 +14,7 @@ impl Memory {
     fn new(page_size: usize) -> Self {
         Self {
             objects: StdMutex::new(BTreeMap::new()),
+            kept: StdMutex::new(BTreeMap::new()),
             deleted: StdMutex::new(Vec::new()),
             page_size,
         }
@@ -49,13 +51,30 @@ impl SweepStore for Memory {
         Ok((listed, next))
     }
 
-    async fn get(&self, name: &str) -> Result<Option<Payload>> {
+    async fn kept(&self, actor: &str) -> Result<Vec<Listed>> {
         Ok(self
-            .objects
+            .kept
             .lock()
             .unwrap()
-            .get(name)
-            .map(|(_, bytes)| bytes.clone()))
+            .iter()
+            .filter(|(name, _)| actor_of(name) == actor)
+            .map(|(name, (created, bytes))| Listed {
+                name: name.clone(),
+                created: *created,
+                bytes: bytes.len() as u64,
+            })
+            .collect())
+    }
+
+    async fn get(&self, name: &str) -> Result<Option<Payload>> {
+        let found = |objects: &StdMutex<BTreeMap<String, (SystemTime, Payload)>>| {
+            objects
+                .lock()
+                .unwrap()
+                .get(name)
+                .map(|(_, bytes)| bytes.clone())
+        };
+        Ok(found(&self.objects).or_else(|| found(&self.kept)))
     }
 
     async fn remember(&self, key: &str, bytes: Payload) -> Result<()> {
@@ -74,6 +93,7 @@ impl SweepStore for Memory {
             .push((bucket.map(str::to_owned), name.to_owned()));
         if bucket.is_none() {
             self.objects.lock().unwrap().remove(name);
+            self.kept.lock().unwrap().remove(name);
         }
         Ok(())
     }
@@ -236,6 +256,26 @@ async fn skips_an_actor_whose_history_fails_and_sweeps_the_rest() -> Result<()> 
     assert!(store.deleted.lock().unwrap().contains(&(
         Some("projects/_/buckets/rapid-a".into()),
         "durable-actors-v3-logs-aaa~s1.segment".into()
+    )));
+    Ok(())
+}
+
+#[tokio::test]
+async fn sweeps_segments_whose_manifests_postgres_keeps() -> Result<()> {
+    let store = Memory::new(2);
+    history(&store, false);
+    let kept = name("aaa", 1, "log~s2.manifest");
+    store
+        .kept
+        .lock()
+        .unwrap()
+        .insert(kept.clone(), (SystemTime::now() - 40 * DAY, manifest("s2")));
+    let summary = sweep(&store, SystemTime::now() - 30 * DAY, false).await?;
+    assert_eq!(summary.objects, 5);
+    assert!(store.kept.lock().unwrap().is_empty());
+    assert!(store.deleted.lock().unwrap().contains(&(
+        Some("projects/_/buckets/rapid-a".into()),
+        "durable-actors-v3-logs-aaa~s2.segment".into()
     )));
     Ok(())
 }

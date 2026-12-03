@@ -93,7 +93,7 @@ impl NodeCache {
             )
             .await?,
         );
-        let routes = server::router(store, slots, tokens, None);
+        let routes = server::router(store, slots, tokens, None, None);
         Ok(Self {
             url,
             directory,

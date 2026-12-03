@@ -56,7 +56,8 @@ pub async fn serve_node_cache(shutdown: impl Future<Output = ()> + Send + 'stati
     let tokens = keys::HostTokens::load(config.verifier);
     let listener = TcpListener::bind(config.bind).await?;
     tracing::info!(bind = %config.bind, "node cache is ready");
-    axum::serve(listener, server::router(store, slots, tokens, bucket))
+    let router = server::router(store, slots, tokens, bucket, Some(config.control_plane_url));
+    axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await
         .context("serve node cache")
@@ -82,6 +83,7 @@ pub(crate) async fn local_router(
         slots,
         keys::HostTokens::fixed(verifier),
         None,
+        None,
     ))
 }
 
@@ -95,6 +97,8 @@ struct NodeCacheConfig {
     verifier: keys::VerifierConfig,
     /// The archive bucket parked databases are uploaded to as bases; none means no uploads.
     base_bucket: Option<String>,
+    /// Where restores list Rapid log manifests, with the host's token.
+    control_plane_url: String,
 }
 
 impl NodeCacheConfig {
@@ -116,6 +120,8 @@ impl NodeCacheConfig {
             max_entries > 0,
             "DURABLE_ACTORS_NODE_CACHE_MAX_ENTRIES must be positive"
         );
+        let control_plane_url = get("DURABLE_ACTORS_CONTROL_PLANE_URL")
+            .context("DURABLE_ACTORS_CONTROL_PLANE_URL is required")?;
         Ok(Self {
             bind: get("DURABLE_ACTORS_NODE_CACHE_BIND")
                 .unwrap_or_else(|| "0.0.0.0:7103".into())
@@ -129,12 +135,11 @@ impl NodeCacheConfig {
                 .filter(|name| !name.is_empty()),
             capacity_bytes,
             max_entries,
+            control_plane_url: control_plane_url.clone(),
             verifier: keys::VerifierConfig {
                 jwks_url: format!(
                     "{}{}",
-                    get("DURABLE_ACTORS_CONTROL_PLANE_URL")
-                        .context("DURABLE_ACTORS_CONTROL_PLANE_URL is required")?
-                        .trim_end_matches('/'),
+                    control_plane_url.trim_end_matches('/'),
                     crate::control_plane::JWKS_PATH
                 ),
                 issuer: get("DURABLE_ACTORS_JWT_ISSUER")

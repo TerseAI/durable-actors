@@ -100,6 +100,33 @@ impl ControlPlaneClient {
         }
     }
 
+    pub(crate) async fn publish_log_manifest(
+        &self,
+        manifest: crate::bucket::LogManifest,
+    ) -> Result<bool> {
+        match self
+            .execute(ControlPlaneCommand::PublishLogManifest { manifest })
+            .await?
+        {
+            ControlPlaneCommandReply::LogManifestPublished { stored } => Ok(stored),
+            _ => anyhow::bail!("unexpected log manifest reply"),
+        }
+    }
+
+    pub(crate) async fn list_log_manifests(
+        &self,
+        actor: ActorKey,
+        epochs: Vec<u64>,
+    ) -> Result<Vec<crate::bucket::EpochListing>> {
+        match self
+            .execute(ControlPlaneCommand::ListLogManifests { actor, epochs })
+            .await?
+        {
+            ControlPlaneCommandReply::LogManifests { epochs } => Ok(epochs),
+            _ => anyhow::bail!("unexpected log manifest listing reply"),
+        }
+    }
+
     async fn invoke_actor(&self, call: crate::actor::ActorCall) -> Result<serde_json::Value> {
         match self
             .execute(ControlPlaneCommand::InvokeActor { call })
@@ -108,6 +135,15 @@ impl ControlPlaneClient {
             ControlPlaneCommandReply::Invocation { outcome } => Ok(outcome),
             _ => anyhow::bail!("unexpected actor invocation reply"),
         }
+    }
+
+    /// The host token this client authenticates with.
+    pub(crate) fn token(&self) -> Result<String> {
+        let header = HostAuthorization(self.authorization.clone()).header()?;
+        Ok(header
+            .strip_prefix("Bearer ")
+            .context("host authorization is not a bearer token")?
+            .to_owned())
     }
 
     pub(crate) fn authorization(&self) -> HostAuthorization {

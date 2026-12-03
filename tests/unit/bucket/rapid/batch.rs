@@ -80,6 +80,7 @@ fn controlled(
     let store = RapidSnapshots::new(
         archive.clone(),
         Arc::new(BucketSnapshots(archive.clone())),
+        Arc::new(manifests::ArchiveManifests::new(archive.clone())),
         f.zones
             .iter()
             .map(|z| z.clone() as Arc<dyn LogZone>)
