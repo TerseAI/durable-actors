@@ -35,6 +35,7 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
         .map(|gateway| gateway.router(std::sync::Arc::new(invocations.clone())))
         .unwrap_or_default();
     let hosts = invocations.host_client();
+    let invoke_limit = DefaultBodyLimit::max(invocations.max_invoke_bytes);
     Router::new()
         .route("/openapi.yaml", get(openapi))
         .route("/healthz", get(health))
@@ -51,7 +52,7 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
         )
         .route(
             "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/invoke",
-            post(super::invocation::invoke),
+            post(super::invocation::invoke).layer(invoke_limit),
         )
         .route(
             "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/socket-effects",

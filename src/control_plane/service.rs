@@ -29,7 +29,7 @@ use crate::{
 };
 
 use super::{
-    MAX_CONTROL_PLANE_MESSAGE_BYTES,
+    DEFAULT_MAX_INVOKE_BYTES, MAX_CONTROL_PLANE_MESSAGE_BYTES,
     admin::{AdminRegistry, AdminService, HostLaunchSpec},
     auth::{ActorJwtVerifier, ActorPrincipal},
     code_update::CodeUpdate,
@@ -44,6 +44,8 @@ const FALLBACK_REGION: &str = "north-america-central";
 pub struct ControlPlaneService {
     pub(super) lifecycle: crate::actor_lifecycle::LifecycleStore,
     pub(super) region: Option<String>,
+    /// The largest call a client or actor may send, enforced on the invoke route and host gRPC.
+    pub(super) max_invoke_bytes: usize,
     runtime_access: Option<Arc<crate::bucket::access::RuntimeAccess>>,
     pub(super) routes: Arc<dyn super::routes::RouteStore>,
     pub(super) gateway: Option<super::gateway::Gateway>,
@@ -88,6 +90,7 @@ impl ControlPlaneService {
             gateway: None,
             routes: Arc::new(super::routes::MemoryRoutes::default()),
             region: None,
+            max_invoke_bytes: DEFAULT_MAX_INVOKE_BYTES,
             ownerships,
             auth,
             host_token_issuer: issuer,
@@ -149,8 +152,9 @@ impl ControlPlaneService {
     }
 
     pub fn into_internal_service(self) -> ActorControlPlaneServiceServer<Self> {
+        let max_invoke_bytes = self.max_invoke_bytes;
         ActorControlPlaneServiceServer::new(self)
-            .max_decoding_message_size(MAX_CONTROL_PLANE_MESSAGE_BYTES)
+            .max_decoding_message_size(max_invoke_bytes)
             .max_encoding_message_size(MAX_CONTROL_PLANE_MESSAGE_BYTES)
     }
 

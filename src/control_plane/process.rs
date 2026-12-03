@@ -52,6 +52,7 @@ pub struct ControlPlaneProcessConfig {
     pub events_topic: Option<String>,
     pub region: Option<String>,
     pub alarm_poll_interval: Duration,
+    pub max_invoke_bytes: usize,
     pub redis: Option<RedisConfig>,
     pub organization_limits: Option<super::OrganizationLimits>,
 }
@@ -337,6 +338,7 @@ async fn control_plane_routes(
     service.lifecycle = lifecycle;
     service.gateway = Some(gateway);
     service.region = config.region;
+    service.max_invoke_bytes = config.max_invoke_bytes;
     if let Some(events) = platform_events {
         service = service.with_deployment_events(events);
         republish_deployments(service.clone());
@@ -689,6 +691,7 @@ impl ControlPlaneProcessConfig {
             events_topic: get("DURABLE_ACTORS_EVENTS_TOPIC"),
             region,
             alarm_poll_interval,
+            max_invoke_bytes: max_invoke_bytes(&mut get)?,
             redis: redis_config(&mut get)?,
             organization_limits: super::OrganizationLimits::from_lookup(&mut get, true)?,
         })
@@ -864,6 +867,19 @@ fn alarm_poll_interval(get: &mut impl FnMut(&str) -> Option<String>) -> Result<D
         "DURABLE_ACTORS_ALARM_POLL_INTERVAL_MS must be positive"
     );
     Ok(Duration::from_millis(milliseconds))
+}
+
+fn max_invoke_bytes(get: &mut impl FnMut(&str) -> Option<String>) -> Result<usize> {
+    let bytes: usize = get("DURABLE_ACTORS_MAX_INVOKE_BYTES")
+        .map(|value| value.parse())
+        .transpose()
+        .context("DURABLE_ACTORS_MAX_INVOKE_BYTES must be an integer")?
+        .unwrap_or(super::DEFAULT_MAX_INVOKE_BYTES);
+    ensure!(
+        bytes > 0,
+        "DURABLE_ACTORS_MAX_INVOKE_BYTES must be positive"
+    );
+    Ok(bytes)
 }
 
 fn republish_deployments(service: ControlPlaneService) {

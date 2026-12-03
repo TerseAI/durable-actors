@@ -560,6 +560,22 @@ fn process_environment() -> HashMap<&'static str, &'static str> {
 }
 
 #[test]
+fn invoke_size_limit_defaults_to_32_mib_and_is_configurable() -> Result<()> {
+    let mut values = process_environment();
+    let parse = |values: &HashMap<&str, &str>| {
+        ControlPlaneProcessConfig::from_lookup(|name| values.get(name).map(|value| (*value).into()))
+    };
+    assert_eq!(parse(&values)?.max_invoke_bytes, 32 * 1024 * 1024);
+    values.insert("DURABLE_ACTORS_MAX_INVOKE_BYTES", "1048576");
+    assert_eq!(parse(&values)?.max_invoke_bytes, 1048576);
+    for invalid in ["0", "-1", "oops"] {
+        values.insert("DURABLE_ACTORS_MAX_INVOKE_BYTES", invalid);
+        assert!(parse(&values).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn postgres_pool_size_is_configurable_and_bounded() -> Result<()> {
     let mut values = process_environment();
     let parse = |values: &HashMap<&str, &str>| {

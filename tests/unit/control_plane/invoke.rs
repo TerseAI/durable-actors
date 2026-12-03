@@ -219,6 +219,34 @@ async fn combined_invocation_authenticates_and_validates_requests() -> Result<()
 }
 
 #[tokio::test]
+async fn invoke_bodies_over_the_configured_limit_are_rejected() -> Result<()> {
+    let fixture = Fixture::start(vec![(
+        StatusCode::OK,
+        json!({"type":"completed", "result":7}),
+    )])
+    .await?;
+    let mut service = fixture.service.clone();
+    service.max_invoke_bytes = 1024;
+    let hub = super::super::super::socket_bus::MemorySocketHub::default();
+    let (origin, server, _) =
+        serve_replica(&service, &fixture.admin, &test_issuer()?, &hub).await?;
+    let call = |data: String| {
+        post_actor(
+            &origin,
+            "invoke",
+            "api-key",
+            json!({"requestId":"r", "method":"sendMessage", "args":[data]}),
+        )
+    };
+    let rejected = call("x".repeat(2048)).await?;
+    assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(fixture.host.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(call("x".into()).await?.status(), StatusCode::OK);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn invoke_api_key_reaches_only_actor_rpc_and_socket_routes() -> Result<()> {
     let fixture = Fixture::start(vec![(
         StatusCode::OK,
