@@ -613,7 +613,7 @@ fn temporary_storage_is_disk_backed_and_bounded() {
     let pod = spare_json();
     let resources = &pod["spec"]["containers"][0]["resources"];
     assert_eq!(resources["requests"]["ephemeral-storage"], "256Mi");
-    assert_eq!(resources["limits"]["ephemeral-storage"], "8Gi");
+    assert_eq!(resources["limits"]["ephemeral-storage"], "16Gi");
     for volume in pod["spec"]["volumes"].as_array().unwrap() {
         assert!(volume["emptyDir"]["medium"].is_null());
         assert!(volume["emptyDir"]["sizeLimit"].is_string());

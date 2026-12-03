@@ -58,7 +58,7 @@ spec:
         requests:
           ephemeral-storage: 256Mi
         limits:
-          ephemeral-storage: 8Gi
+          ephemeral-storage: 16Gi
       volumeMounts:
         - name: runtime
           mountPath: /runtime
@@ -80,7 +80,7 @@ spec:
         requests:
           ephemeral-storage: 256Mi
         limits:
-          ephemeral-storage: 8Gi
+          ephemeral-storage: 16Gi
       readinessProbe:
         exec:
           command: [/usr/bin/test, -f, /tmp/durable-actors-spare-ready]
@@ -97,7 +97,7 @@ spec:
   volumes:
     - name: tmp
       emptyDir:
-        sizeLimit: 7Gi
+        sizeLimit: 12Gi
     - name: customer
       emptyDir:
         sizeLimit: 1Gi
