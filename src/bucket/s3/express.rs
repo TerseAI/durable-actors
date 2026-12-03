@@ -18,7 +18,7 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use crate::{
     bucket::{
         Bucket, ManifestStore, RapidBucket, RapidPlacement, RapidSnapshots, SnapshotStoreConfig,
-        rapid::{LogWriter, LogZone, Replica, log_prefix},
+        rapid::{LogWriter, LogZone, Replica, bounded, bounded_transfer, log_prefix},
     },
     payload::{Download, Payload},
 };
@@ -130,10 +130,6 @@ pub(crate) enum ExpressLogRequest {
         segment: String,
         fence: bool,
     },
-    Delete {
-        bucket: String,
-        segment: String,
-    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -141,7 +137,6 @@ pub(crate) enum ExpressLogRequest {
 pub(crate) enum ExpressLogReply {
     Issued { uploads: Vec<Signed> },
     Chunks { chunks: Vec<Chunk> },
-    Deleted,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -164,8 +159,7 @@ impl ExpressLogRequest {
             }
             | Self::Chunks {
                 bucket, segment, ..
-            }
-            | Self::Delete { bucket, segment } => (bucket, segment),
+            } => (bucket, segment),
         }
     }
 }
@@ -221,36 +215,40 @@ impl LogZone for ExpressZone {
     }
 
     async fn read(&self, replica: &Replica, fence: bool) -> Result<Payload> {
-        let mut download = Download::new();
-        for chunk in self.chunks(&replica.object, fence).await? {
-            download = self.fetch(&chunk.download, None, download).await?;
-        }
-        download.finish().await
+        let chunks = bounded(self.chunks(&replica.object, fence)).await?;
+        let bytes = chunks.iter().map(|chunk| chunk.size).sum();
+        bounded_transfer(bytes, async {
+            let mut download = Download::new();
+            for chunk in chunks {
+                download = self.fetch(&chunk.download, None, download).await?;
+            }
+            download.finish().await
+        })
+        .await
     }
 
     async fn read_range(&self, replica: &Replica, start: u64, length: u64) -> Result<Payload> {
-        let end = start + length;
-        let mut download = Download::new();
-        let mut offset = 0;
-        for chunk in self.chunks(&replica.object, false).await? {
-            let (first, last) = (start.max(offset), end.min(offset + chunk.size));
-            if first < last {
-                let range = (first - offset, last - offset - 1);
-                download = self.fetch(&chunk.download, Some(range), download).await?;
+        let chunks = bounded(self.chunks(&replica.object, false)).await?;
+        bounded_transfer(length, async {
+            let end = start + length;
+            let mut download = Download::new();
+            let mut offset = 0;
+            for chunk in chunks {
+                let (first, last) = (start.max(offset), end.min(offset + chunk.size));
+                if first < last {
+                    let range = (first - offset, last - offset - 1);
+                    download = self.fetch(&chunk.download, Some(range), download).await?;
+                }
+                offset += chunk.size;
             }
-            offset += chunk.size;
-        }
-        ensure!(offset >= end, "incomplete Express range");
-        download.finish().await
+            ensure!(offset >= end, "incomplete Express range");
+            download.finish().await
+        })
+        .await
     }
 
-    async fn delete(&self, replica: &Replica) -> Result<()> {
-        self.logs
-            .handle(ExpressLogRequest::Delete {
-                bucket: self.bucket.clone(),
-                segment: replica.object.clone(),
-            })
-            .await?;
+    /// Opening a segment writes nothing, so an unused one has no objects; its URLs expire.
+    async fn delete(&self, _: &Replica) -> Result<()> {
         Ok(())
     }
 }
@@ -405,14 +403,6 @@ impl ExpressLogs for S3ExpressLogs {
             } => ExpressLogReply::Chunks {
                 chunks: self.chunks(&bucket, &segment, fence).await?,
             },
-            ExpressLogRequest::Delete { bucket, segment } => {
-                let keys = self.listing(&bucket, &segment).await?.into_keys();
-                futures_util::future::try_join_all(
-                    keys.map(|key| self.0.delete_object().bucket(&bucket).key(key).send()),
-                )
-                .await?;
-                ExpressLogReply::Deleted
-            }
         })
     }
 }

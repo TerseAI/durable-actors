@@ -20,9 +20,10 @@ fn config() -> SnapshotStoreConfig {
 #[test]
 fn hosts_reach_only_their_own_segments() -> Result<()> {
     let segment = format!("{}abc.segment", log_prefix(&actor())?);
-    let request = |bucket: &str, segment: &str| ExpressLogRequest::Delete {
+    let request = |bucket: &str, segment: &str| ExpressLogRequest::Chunks {
         bucket: bucket.into(),
         segment: segment.into(),
+        fence: false,
     };
     authorize(
         &request("logs--usw2-az1--x-s3", &segment),

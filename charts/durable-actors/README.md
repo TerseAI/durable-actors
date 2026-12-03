@@ -105,7 +105,7 @@ scheduling:
 - Require IMDSv2 with a hop limit of 1 on actor nodes, and enforce NetworkPolicy, for example with the VPC CNI's `enableNetworkPolicy`. On an IPv6 cluster, set `networkPolicy.ipFamilies: [IPv6]`.
 - Add a lifecycle rule that aborts incomplete multipart uploads.
 
-For Rapid writes, list one or two S3 Express One Zone directory buckets, named for their zone IDs, in `storage.rapid.buckets`, for example `{bucket: my-actor-logs--usw2-az1--x-s3, zone: usw2-az1}`. The controller role also needs `s3express:CreateSession` on them; hosts never get Express credentials and write through URLs the controller signs for each log object. The node cache's service account (`<release>-durable-actors-node-cache`) needs a Pod Identity association that reads and writes the bucket, for bases. Expire old log objects with a lifecycle rule on the directory buckets: the history sweeper runs only on GCS.
+For Rapid writes, list one or two S3 Express One Zone directory buckets, named for their zone IDs, in `storage.rapid.buckets`, for example `{bucket: my-actor-logs--usw2-az1--x-s3, zone: usw2-az1}`. The controller role also needs `s3express:CreateSession` on them; hosts never get Express credentials and write through URLs the controller signs for each log object. The node cache's service account (`<release>-durable-actors-node-cache`) needs a Pod Identity association that reads and writes the bucket, for bases. Add no lifecycle rule that deletes log objects: a log can hold changes no base covers yet. The history sweep runs only on GCS, so Express logs are kept.
 
 ## Actor ownership
 

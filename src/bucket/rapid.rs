@@ -365,11 +365,13 @@ impl LogStorage {
     }
 }
 
-async fn bounded<T>(operation: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+pub(crate) async fn bounded<T>(
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
     bounded_transfer(0, operation).await
 }
 
-async fn bounded_transfer<T>(
+pub(crate) async fn bounded_transfer<T>(
     bytes: u64,
     operation: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
