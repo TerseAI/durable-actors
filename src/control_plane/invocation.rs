@@ -108,6 +108,13 @@ async fn resolve_and_dispatch_from_host(
     invocation: &ActorInvocation,
 ) -> Result<HostReply, ApiError> {
     invocation.validate().map_err(ApiError::bad_request)?;
+    if invocation.args.text().get().len() > service.max_invoke_bytes {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!("arguments exceed {} bytes", service.max_invoke_bytes),
+        ));
+    }
     let started = Instant::now();
     let deadline = started + super::CONTROL_PLANE_REQUEST_TIMEOUT;
     let resolve = || async {

@@ -247,7 +247,28 @@ async fn invoke_bodies_over_the_configured_limit_are_rejected() -> Result<()> {
 }
 
 #[tokio::test]
-async fn host_messages_over_the_configured_limit_are_rejected() -> Result<()> {
+async fn actor_calls_over_the_configured_limit_fail_without_dispatch() -> Result<()> {
+    let fixture = Fixture::start(vec![]).await?;
+    let mut service = fixture.service.clone();
+    service.max_invoke_bytes = 1024;
+    let invocation = crate::actor::ActorInvocation {
+        request_id: "r".into(),
+        actor: ActorKey {
+            project_id: "default".into(),
+            actor_name: "ChatRoom".into(),
+            actor_id: "one".into(),
+        },
+        method: "sendMessage".into(),
+        args: vec![json!("x".repeat(2048))].into(),
+    };
+    let outcome = super::super::super::invocation::invoke_from_host(&service, &invocation).await;
+    assert_eq!(outcome["code"], "payload_too_large");
+    assert_eq!(fixture.host.calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_messages_are_not_capped_by_the_invoke_limit() -> Result<()> {
     use crate::grpc::proto::{
         ControlPlaneRequest, actor_control_plane_service_client::ActorControlPlaneServiceClient,
     };
@@ -261,18 +282,14 @@ async fn host_messages_over_the_configured_limit_are_rejected() -> Result<()> {
             .add_service(service.into_internal_service())
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
-    let mut client = ActorControlPlaneServiceClient::connect(url).await?;
-    let mut send = async |bytes: usize| {
-        client
-            .execute(ControlPlaneRequest {
-                command_json: vec![b' '; bytes],
-            })
-            .await
-            .unwrap_err()
-            .code()
-    };
-    assert_eq!(send(2048).await, tonic::Code::OutOfRange);
-    assert_eq!(send(16).await, tonic::Code::Unauthenticated);
+    let status = ActorControlPlaneServiceClient::connect(url)
+        .await?
+        .execute(ControlPlaneRequest {
+            command_json: vec![b' '; 8192],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
     server.abort();
     Ok(())
 }
