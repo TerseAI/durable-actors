@@ -70,26 +70,26 @@ Every configured copy must durably flush before a Rapid write is acknowledged. W
 
 ## AWS
 
-The chart also runs on EKS with S3. Actor nodes run gVisor (`runsc`) under a RuntimeClass of another name than `gvisor`, so sandbox pods carry gVisor's volume annotations, and are labelled and tainted for it:
+The chart also runs on EKS with S3. `presets/aws.yaml` sets what differs from GKE: S3 storage with ownership and Rapid log manifests in PostgreSQL, the label and RuntimeClass of the gVisor (`runsc`) actor nodes, and IPv4-only egress. `presets/gcp.yaml` restates the GKE defaults. Layer a preset under your own values, which name the zone, the bucket and the actor role:
 
 ```yaml
 placement:
   zone: us-west-2a
 storage:
-  provider: s3
   bucket: my-actor-state
-  ownership: postgres
   aws:
     region: us-west-2
     actorRoleArn: arn:aws:iam::123456789012:role/durable-actors-actor
-sandboxNodes:
-  label: terse.ai/sandbox-runtime
-  value: gvisor
-  runtimeClass: durable-actors-gvisor
-networkPolicy:
-  dnsCidrs: []
-  ipFamilies: [IPv4]
 ```
+
+```sh
+helm upgrade --install actors "https://github.com/TerseAI/durable-actors/releases/download/v${VERSION}/durable-actors-${VERSION}.tgz" \
+  --namespace actors --wait --timeout 10m \
+  --values "https://raw.githubusercontent.com/TerseAI/durable-actors/v${VERSION}/charts/durable-actors/presets/aws.yaml" \
+  --values actors-values.yaml
+```
+
+Label and taint the actor nodes `terse.ai/sandbox-runtime=gvisor`, and create their RuntimeClass. A class not named `gvisor` makes sandbox pods carry gVisor's volume annotations:
 
 ```yaml
 apiVersion: node.k8s.io/v1
@@ -102,7 +102,7 @@ scheduling:
 ```
 
 - Give the controller's service account (`<release>-durable-actors`) an EKS Pod Identity association to a role that reads and writes the bucket and may assume `storage.aws.actorRoleArn`. That role's permissions are the most any actor gets: each host's session is narrowed to its actor's state and its deployment's code. Associate no role with the sandbox namespace's `sandbox` service account.
-- Require IMDSv2 with a hop limit of 1 on actor nodes, and enforce NetworkPolicy, for example with the VPC CNI's `enableNetworkPolicy`. List only the cluster's IP family in `networkPolicy.ipFamilies`.
+- Require IMDSv2 with a hop limit of 1 on actor nodes, and enforce NetworkPolicy, for example with the VPC CNI's `enableNetworkPolicy`. On an IPv6 cluster, set `networkPolicy.ipFamilies: [IPv6]`.
 - Add a lifecycle rule that aborts incomplete multipart uploads.
 
 For Rapid writes, list one or two S3 Express One Zone directory buckets, named for their zone IDs, in `storage.rapid.buckets`, for example `{bucket: my-actor-logs--usw2-az1--x-s3, zone: usw2-az1}`. The controller role also needs `s3express:CreateSession` on them; hosts never get Express credentials and write through URLs the controller signs for each log object. The node cache's service account (`<release>-durable-actors-node-cache`) needs a Pod Identity association that reads and writes the bucket, for bases. Expire old log objects with a lifecycle rule on the directory buckets: the history sweeper runs only on GCS.
