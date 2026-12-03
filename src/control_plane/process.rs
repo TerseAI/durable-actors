@@ -869,7 +869,7 @@ fn alarm_poll_interval(get: &mut impl FnMut(&str) -> Option<String>) -> Result<D
     Ok(Duration::from_millis(milliseconds))
 }
 
-fn max_invoke_bytes(get: &mut impl FnMut(&str) -> Option<String>) -> Result<usize> {
+pub(super) fn max_invoke_bytes(get: &mut impl FnMut(&str) -> Option<String>) -> Result<usize> {
     let bytes: usize = get("DURABLE_ACTORS_MAX_INVOKE_BYTES")
         .map(|value| value.parse())
         .transpose()

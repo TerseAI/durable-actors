@@ -407,6 +407,7 @@ async fn local_routes(
         crate::sockets::max_connections(&mut |name| std::env::var(name).ok())?;
     let admission =
         super::organization_limits::local_admission(&mut |name| std::env::var(name).ok())?;
+    let max_invoke_bytes = super::process::max_invoke_bytes(&mut |name| std::env::var(name).ok())?;
     let mut provisioner = SandboxHostProvisioner::new(provider, runtime, issuer.clone(), None)
         .with_runtime_access(storage.access.clone());
     if let Some(admission) = &admission {
@@ -448,6 +449,7 @@ async fn local_routes(
         service.lifecycle = service.lifecycle.with_observer(admission);
     }
     service.gateway = Some(gateway);
+    service.max_invoke_bytes = max_invoke_bytes;
     service.start_access_reconciliation(stop.clone());
     let telemetry_keys = issuer.verifier_keys_json()?;
     let admin = AdminService::new(options.api_key.clone(), registry, issuer)?

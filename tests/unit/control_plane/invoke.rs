@@ -247,6 +247,37 @@ async fn invoke_bodies_over_the_configured_limit_are_rejected() -> Result<()> {
 }
 
 #[tokio::test]
+async fn host_messages_over_the_configured_limit_are_rejected() -> Result<()> {
+    use crate::grpc::proto::{
+        ControlPlaneRequest, actor_control_plane_service_client::ActorControlPlaneServiceClient,
+    };
+    let fixture = Fixture::start(vec![]).await?;
+    let mut service = fixture.service.clone();
+    service.max_invoke_bytes = 1024;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service.into_internal_service())
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let mut client = ActorControlPlaneServiceClient::connect(url).await?;
+    let mut send = async |bytes: usize| {
+        client
+            .execute(ControlPlaneRequest {
+                command_json: vec![b' '; bytes],
+            })
+            .await
+            .unwrap_err()
+            .code()
+    };
+    assert_eq!(send(2048).await, tonic::Code::OutOfRange);
+    assert_eq!(send(16).await, tonic::Code::Unauthenticated);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn invoke_api_key_reaches_only_actor_rpc_and_socket_routes() -> Result<()> {
     let fixture = Fixture::start(vec![(
         StatusCode::OK,
