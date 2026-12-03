@@ -703,13 +703,17 @@ fn executor_command(generic: bool, socket: &str, runtime: ActorRuntime) -> Comma
         .env_remove("DURABLE_ACTORS_HOST_TOKEN")
         .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
         .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
-        .envs(crate::bucket::s3::EXECUTOR_ENVIRONMENT.iter().copied())
+        .envs(
+            crate::bucket::s3::host::EXECUTOR_ENVIRONMENT
+                .iter()
+                .copied(),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
     for (name, _) in std::env::vars_os() {
-        if crate::bucket::s3::is_credential_variable(&name.to_string_lossy()) {
+        if crate::bucket::s3::host::is_credential_variable(&name.to_string_lossy()) {
             command.env_remove(name);
         }
     }

@@ -92,30 +92,15 @@
             "buckets"
           ]
         },
-        "provider": {
-          "type": "string",
-          "enum": [
-            "gcs",
-            "s3"
-          ]
-        },
+        "provider": {"type": "string", "enum": ["gcs", "s3"]},
         "aws": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "region": {
-              "type": "string",
-              "pattern": "^([a-z]{2}-[a-z]+-[0-9])?$"
-            },
-            "actorRoleArn": {
-              "type": "string",
-              "pattern": "^(arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9/+=,.@_-]+)?$"
-            }
+            "region": {"type": "string", "pattern": "^([a-z]{2}-[a-z]+-[0-9])?$"},
+            "actorRoleArn": {"type": "string", "pattern": "^(arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9/+=,.@_-]+)?$"}
           },
-          "required": [
-            "region",
-            "actorRoleArn"
-          ]
+          "required": ["region", "actorRoleArn"]
         }
       },
       "required": [
@@ -184,9 +169,7 @@
         },
         "podAnnotations": {
           "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
+          "additionalProperties": {"type": "string"}
         },
         "tiers": {
           "type": "array",
@@ -194,38 +177,13 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
-              "cpuMillis": {
-                "type": "integer",
-                "minimum": 1
-              },
-              "cpuLimitMillis": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "minimum": 1
-              },
-              "memoryMiB": {
-                "type": "integer",
-                "minimum": 1
-              },
-              "memoryLimitMiB": {
-                "type": "integer",
-                "minimum": 1
-              },
-              "warm": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 256
-              }
+              "cpuMillis": {"type": "integer", "minimum": 1},
+              "cpuLimitMillis": {"type": ["integer", "null"], "minimum": 1},
+              "memoryMiB": {"type": "integer", "minimum": 1},
+              "memoryLimitMiB": {"type": "integer", "minimum": 1},
+              "warm": {"type": "integer", "minimum": 0, "maximum": 256}
             },
-            "required": [
-              "cpuMillis",
-              "cpuLimitMillis",
-              "memoryMiB",
-              "memoryLimitMiB",
-              "warm"
-            ]
+            "required": ["cpuMillis", "cpuLimitMillis", "memoryMiB", "memoryLimitMiB", "warm"]
           }
         },
         "maxStarting": {
@@ -262,10 +220,7 @@
           "minimum": 1
         },
         "cpuLimitMillis": {
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": ["integer", "null"],
           "minimum": 1
         },
         "memoryMiB": {
@@ -273,44 +228,17 @@
           "minimum": 1
         },
         "memoryLimitMiB": {
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": ["integer", "null"],
           "minimum": 1
         },
         "bounds": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "minCpuMillis": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "minimum": 0
-            },
-            "maxCpuMillis": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "minimum": 0
-            },
-            "minMemoryMiB": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "minimum": 0
-            },
-            "maxMemoryMiB": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "minimum": 0
-            }
+            "minCpuMillis": {"type": ["integer", "null"], "minimum": 0},
+            "maxCpuMillis": {"type": ["integer", "null"], "minimum": 0},
+            "minMemoryMiB": {"type": ["integer", "null"], "minimum": 0},
+            "maxMemoryMiB": {"type": ["integer", "null"], "minimum": 0}
           }
         }
       },
@@ -324,31 +252,12 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "enabled": {
-          "type": "boolean"
-        },
-        "maxActiveActors": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 4294967295
-        },
-        "actorStartsPerSecond": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 4294967295
-        },
-        "actorStartBurst": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 4294967295
-        }
+        "enabled": { "type": "boolean" },
+        "maxActiveActors": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "actorStartsPerSecond": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "actorStartBurst": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
       },
-      "required": [
-        "enabled",
-        "maxActiveActors",
-        "actorStartsPerSecond",
-        "actorStartBurst"
-      ]
+      "required": ["enabled", "maxActiveActors", "actorStartsPerSecond", "actorStartBurst"]
     },
     "alarms": {
       "type": "object",
@@ -405,24 +314,13 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "enabled": {
-              "type": "boolean"
-            },
-            "replicas": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "resources": {
-              "type": "object"
-            },
+            "enabled": {"type": "boolean"},
+            "replicas": {"type": "integer", "minimum": 1},
+            "resources": {"type": "object"},
             "platform": {
               "type": "object",
               "additionalProperties": false,
-              "properties": {
-                "issuer": {
-                  "type": "string"
-                }
-              }
+              "properties": {"issuer": {"type": "string"}}
             }
           }
         },
@@ -430,12 +328,8 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "enabled": {
-              "type": "boolean"
-            },
-            "resources": {
-              "type": "object"
-            }
+            "enabled": {"type": "boolean"},
+            "resources": {"type": "object"}
           }
         }
       }
@@ -444,67 +338,31 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "enabled": {
-          "type": "boolean"
-        },
-        "capacityGiB": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "maxEntries": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "hostPath": {
-          "type": "string",
-          "pattern": "^(/.+)?$"
-        },
+        "enabled": {"type": "boolean"},
+        "capacityGiB": {"type": "integer", "minimum": 1},
+        "maxEntries": {"type": "integer", "minimum": 1},
+        "hostPath": {"type": "string", "pattern": "^(/.+)?$"},
         "sqliteSlots": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "enabled": {
-              "type": "boolean"
-            },
-            "sizeGiB": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "diskRoot": {
-              "type": "string",
-              "pattern": "^(/.+)?$"
-            }
+            "enabled": {"type": "boolean"},
+            "sizeGiB": {"type": "integer", "minimum": 1},
+            "diskRoot": {"type": "string", "pattern": "^(/.+)?$"}
           }
         },
-        "nodeSelector": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
-        },
-        "googleServiceAccount": {
-          "type": "string"
-        },
-        "resources": {
-          "type": "object"
-        }
+        "nodeSelector": {"type": "object", "additionalProperties": {"type": "string"}},
+        "googleServiceAccount": {"type": "string"},
+        "resources": {"type": "object"}
       }
     },
     "historySweeper": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "minAgeHours": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "intervalSeconds": {
-          "type": "integer",
-          "minimum": 60
-        },
-        "dryRun": {
-          "type": "boolean"
-        }
+        "minAgeHours": {"type": "integer", "minimum": 1},
+        "intervalSeconds": {"type": "integer", "minimum": 60},
+        "dryRun": {"type": "boolean"}
       }
     },
     "redis": {
@@ -533,6 +391,16 @@
         "type": "string"
       }
     },
+    "sandboxNodes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "label": {"type": "string", "minLength": 1},
+        "value": {"type": "string", "minLength": 1},
+        "runtimeClass": {"type": "string", "minLength": 1}
+      },
+      "required": ["label", "value", "runtimeClass"]
+    },
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,
@@ -548,13 +416,7 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": {
-            "type": "string",
-            "enum": [
-              "IPv4",
-              "IPv6"
-            ]
-          }
+          "items": {"type": "string", "enum": ["IPv4", "IPv6"]}
         }
       },
       "required": [
@@ -565,28 +427,15 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "backend": {
-          "enum": [
-            "none",
-            "clickhouse"
-          ]
-        },
+        "backend": {"enum": ["none", "clickhouse"]},
         "clickhouse": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "url": {
-              "type": "string"
-            },
-            "database": {
-              "type": "string"
-            },
-            "user": {
-              "type": "string"
-            },
-            "passwordSecretKey": {
-              "type": "string"
-            }
+            "url": {"type": "string"},
+            "database": {"type": "string"},
+            "user": {"type": "string"},
+            "passwordSecretKey": {"type": "string"}
           }
         }
       }
@@ -613,29 +462,6 @@
         "typescript",
         "python",
         "collector"
-      ]
-    },
-    "sandboxNodes": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "label": {
-          "type": "string",
-          "minLength": 1
-        },
-        "value": {
-          "type": "string",
-          "minLength": 1
-        },
-        "runtimeClass": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "required": [
-        "label",
-        "value",
-        "runtimeClass"
       ]
     }
   },

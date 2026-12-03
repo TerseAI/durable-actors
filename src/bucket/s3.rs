@@ -20,15 +20,6 @@ use futures_util::{StreamExt, TryStreamExt};
 use super::{Bucket, BucketObject};
 use crate::payload::Payload;
 
-/// Stops AWS clients in actor code from reading the node's instance credentials.
-pub(crate) const EXECUTOR_ENVIRONMENT: &[(&str, &str)] = &[("AWS_EC2_METADATA_DISABLED", "true")];
-
-/// Variables through which AWS clients in actor code could find the host's credentials.
-pub(crate) fn is_credential_variable(name: &str) -> bool {
-    name.starts_with("AWS_") && name != "AWS_EC2_METADATA_DISABLED"
-        || matches!(name, "BOTO_CONFIG" | "BOTO_PATH")
-}
-
 const PART_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PARTS: usize = 10_000;
 const PART_UPLOADS: usize = 8;
@@ -173,7 +164,10 @@ impl S3Bucket {
             .enumerate()
             .map(|(index, offset)| {
                 let part = bytes.slice(offset..bytes.len().min(offset + size));
-                self.upload_part(key, upload_id, i32::try_from(index + 1), part)
+                async move {
+                    let number = i32::try_from(index + 1)?;
+                    self.upload_part(key, upload_id, number, part).await
+                }
             });
         futures_util::stream::iter(parts)
             .buffered(PART_UPLOADS)
@@ -185,10 +179,9 @@ impl S3Bucket {
         &self,
         key: &str,
         upload_id: &str,
-        number: Result<i32, std::num::TryFromIntError>,
+        number: i32,
         part: Payload,
     ) -> Result<CompletedPart> {
-        let number = number?;
         let body = in_memory(part).await?;
         let response = self
             .client

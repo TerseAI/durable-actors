@@ -72,9 +72,8 @@ impl HostStorage {
                     access,
                     scope: |tokens| &tokens.ownership,
                 };
-                Self::open_gcs(
+                let (runtime, storage) = Self::open_gcs(
                     &bucket,
-                    artifact_bucket,
                     config.persistence,
                     credentials,
                     Arc::new(crate::bucket::ControlPlaneManifests::new(client.clone())),
@@ -82,7 +81,15 @@ impl HostStorage {
                     &stop,
                     &actor,
                 )
-                .await?
+                .await?;
+                let artifacts = GcsArtifacts {
+                    storage,
+                    bucket: artifact_bucket,
+                };
+                (
+                    runtime,
+                    Some(Box::new(artifacts) as Box<dyn ArtifactSource>),
+                )
             }
             BucketLocation::S3 {
                 bucket,
@@ -90,13 +97,12 @@ impl HostStorage {
                 artifact_bucket,
             } => {
                 let s3 = s3::host::client(&region, s3::host::SharedCredentials(access));
-                let logs = client.clone();
                 Self::open_s3(
                     &bucket,
                     &artifact_bucket,
                     config.persistence,
                     &s3,
-                    logs,
+                    client.clone(),
                     &stop,
                     &actor,
                 )?
@@ -133,14 +139,13 @@ impl HostStorage {
 
     async fn open_gcs(
         bucket: &str,
-        artifact_bucket: String,
         persistence: crate::bucket::SnapshotStoreConfig,
         credentials: HostCredentials,
         manifests: Arc<dyn crate::bucket::ManifestStore>,
         warm: Option<WarmStorage>,
         stop: &CancellationToken,
         actor: &ActorKey,
-    ) -> Result<(RuntimeStorage, Option<Box<dyn ArtifactSource>>)> {
+    ) -> Result<(RuntimeStorage, google_cloud_storage::client::Storage)> {
         let ownership = credentials.scoped(|tokens| &tokens.ownership);
         let state = credentials.scoped(|tokens| &tokens.state);
         let (authority, state) = match warm {
@@ -163,13 +168,10 @@ impl HostStorage {
             )?),
             None => Arc::new(BucketSnapshots(Arc::new(state))),
         };
-        let artifacts = GcsArtifacts {
-            storage: authority.clients().storage,
-            bucket: artifact_bucket,
-        };
+        let objects = authority.clients().storage;
         let runtime = RuntimeStorage::new(Arc::new(authority), Arc::new(SystemClock))?
             .with_persistence(persistence, snapshots)?;
-        Ok((runtime, Some(Box::new(artifacts))))
+        Ok((runtime, objects))
     }
 
     /// State lives in the archive bucket under Rapid, whose logs go through the control plane.

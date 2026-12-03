@@ -8,6 +8,15 @@ use aws_credential_types::{
 use super::TemporaryCredentials;
 use crate::bucket::access::StorageAccess;
 
+/// Stops AWS clients in actor code from reading the node's instance credentials.
+pub(crate) const EXECUTOR_ENVIRONMENT: &[(&str, &str)] = &[("AWS_EC2_METADATA_DISABLED", "true")];
+
+/// Variables through which AWS clients in actor code could find the host's credentials.
+pub(crate) fn is_credential_variable(name: &str) -> bool {
+    name.starts_with("AWS_") && name != "AWS_EC2_METADATA_DISABLED"
+        || matches!(name, "BOTO_CONFIG" | "BOTO_PATH")
+}
+
 /// An S3 client that signs with `credentials` alone, never the environment's.
 pub(crate) fn client(
     region: &str,

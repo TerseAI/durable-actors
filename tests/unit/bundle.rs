@@ -1,5 +1,6 @@
 use super::*;
 use futures_util::stream;
+use google_cloud_storage::client::Storage;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -33,7 +34,7 @@ async fn bundle_downloads_are_bounded_until_their_bodies_finish() -> Result<()> 
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let storage = google_cloud_storage::client::Storage::builder()
+    let storage = Storage::builder()
         .with_endpoint(format!("http://{}", listener.local_addr()?))
         .with_credentials(anonymous::Builder::new().build())
         .build()
@@ -231,7 +232,7 @@ async fn node_cache_hits_skip_gcs_and_misses_fill_the_cache() -> Result<()> {
     );
     let (gcs_url, _gcs) = serve(gcs).await?;
     let (cache_url, _cache) = serve(cache).await?;
-    let storage = google_cloud_storage::client::Storage::builder()
+    let storage = Storage::builder()
         .with_endpoint(gcs_url)
         .with_credentials(anonymous::Builder::new().build())
         .build()
