@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use aws_sdk_s3::presigning::{PresignedRequest, PresigningConfig};
 use bytes::Bytes;
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use serde::{Deserialize, Serialize};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
@@ -28,6 +29,7 @@ const PREFETCH_BELOW: usize = 32;
 const URL_LIFETIME: Duration = Duration::from_secs(300);
 /// A writer holds at most its current batch and one prefetched batch.
 const OUTSTANDING_UPLOADS: u64 = 2 * UPLOADS_PER_REQUEST;
+const REQUESTS_IN_FLIGHT: usize = 16;
 
 pub(crate) fn snapshots(
     config: &SnapshotStoreConfig,
@@ -216,35 +218,27 @@ impl LogZone for ExpressZone {
 
     async fn read(&self, replica: &Replica, fence: bool) -> Result<Payload> {
         let chunks = bounded(self.chunks(&replica.object, fence)).await?;
-        let bytes = chunks.iter().map(|chunk| chunk.size).sum();
-        bounded_transfer(bytes, async {
-            let mut download = Download::new();
-            for chunk in chunks {
-                download = self.fetch(&chunk.download, None, download).await?;
-            }
-            download.finish().await
-        })
-        .await
+        let parts = chunks
+            .into_iter()
+            .map(|chunk| (chunk.download, None, chunk.size));
+        self.download(parts).await
     }
 
     async fn read_range(&self, replica: &Replica, start: u64, length: u64) -> Result<Payload> {
         let chunks = bounded(self.chunks(&replica.object, false)).await?;
-        bounded_transfer(length, async {
-            let end = start + length;
-            let mut download = Download::new();
-            let mut offset = 0;
-            for chunk in chunks {
-                let (first, last) = (start.max(offset), end.min(offset + chunk.size));
-                if first < last {
-                    let range = (first - offset, last - offset - 1);
-                    download = self.fetch(&chunk.download, Some(range), download).await?;
-                }
-                offset += chunk.size;
+        let end = start + length;
+        let mut parts = Vec::new();
+        let mut offset = 0;
+        for chunk in chunks {
+            let (first, last) = (start.max(offset), end.min(offset + chunk.size));
+            if first < last {
+                let range = (first - offset, last - offset - 1);
+                parts.push((chunk.download, Some(range), last - first));
             }
-            ensure!(offset >= end, "incomplete Express range");
-            download.finish().await
-        })
-        .await
+            offset += chunk.size;
+        }
+        ensure!(offset >= end, "incomplete Express range");
+        self.download(parts).await
     }
 
     /// Opening a segment writes nothing, so an unused one has no objects; its URLs expire.
@@ -266,21 +260,27 @@ impl ExpressZone {
         }
     }
 
-    async fn fetch(
+    /// Fetches a few chunks at a time, each within its own deadline, and joins them in order.
+    async fn download(
         &self,
-        signed: &Signed,
-        range: Option<(u64, u64)>,
-        mut download: Download,
-    ) -> Result<Download> {
+        parts: impl IntoIterator<Item = (Signed, Option<(u64, u64)>, u64)>,
+    ) -> Result<Payload> {
+        let mut fetches = futures_util::stream::iter(parts)
+            .map(|(signed, range, bytes)| bounded_transfer(bytes, self.fetch(signed, range)))
+            .buffered(REQUESTS_IN_FLIGHT);
+        let mut download = Download::new();
+        while let Some(bytes) = fetches.try_next().await? {
+            download = download.append(bytes).await?;
+        }
+        download.finish().await
+    }
+
+    async fn fetch(&self, signed: Signed, range: Option<(u64, u64)>) -> Result<Bytes> {
         let mut request = signed.request(&self.http, reqwest::Method::GET);
         if let Some((first, last)) = range {
             request = request.header("range", format!("bytes={first}-{last}"));
         }
-        let mut response = request.send().await?.error_for_status()?;
-        while let Some(chunk) = response.chunk().await? {
-            download = download.append(chunk).await?;
-        }
-        Ok(download)
+        Ok(request.send().await?.error_for_status()?.bytes().await?)
     }
 }
 
@@ -478,11 +478,19 @@ impl S3ExpressLogs {
     /// Deletes every object of a segment: its chunks and seal.
     pub(crate) async fn delete_segment(&self, bucket: &str, segment: &str) -> Result<()> {
         let keys = self.listing(bucket, segment).await?.into_keys();
-        futures_util::future::try_join_all(
-            keys.map(|key| self.0.delete_object().bucket(bucket).key(key).send()),
-        )
-        .await?;
-        Ok(())
+        futures_util::stream::iter(keys)
+            .map(|key| async move {
+                self.0
+                    .delete_object()
+                    .bucket(bucket)
+                    .key(key)
+                    .send()
+                    .await?;
+                anyhow::Ok(())
+            })
+            .buffer_unordered(REQUESTS_IN_FLIGHT)
+            .try_collect()
+            .await
     }
 
     /// Writes the empty chunk at the log's first gap, counting uploads that land there first.
