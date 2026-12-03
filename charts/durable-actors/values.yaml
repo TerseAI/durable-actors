@@ -81,7 +81,7 @@ nodeCache:
   hostPath: ""
   sqliteSlots:
     enabled: false
-    sizeGiB: 8
+    sizeGiB: 12
     diskRoot: ""
   nodeSelector: {}
   googleServiceAccount: ""

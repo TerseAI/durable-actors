@@ -307,6 +307,7 @@ class BankAccount(Actor):
 - Bind values with `?` placeholders. Values can be `str`, `int`, `float`, `bytes`, or `None`.
 - `self.db` is available only while a method or socket hook runs.
 - The runtime owns transactions and the database file, so `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ATTACH`, `DETACH`, and `VACUUM` are rejected.
+- Each actor's database holds up to 10 GB. A write that would grow it further fails with `database or disk is full`, and the actor keeps running; delete rows to make room.
 - The only allowed PRAGMAs are `table_info`, `table_xinfo`, `index_info`, `index_xinfo`, `index_list`, `foreign_key_list`, `foreign_key_check`, `integrity_check`, `quick_check`, and `user_version`.
 - Names beginning with `__terse_` or `_litestream_` are reserved.
 

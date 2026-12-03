@@ -611,3 +611,29 @@ async fn size_counts_committed_pages_and_waits_out_open_transactions() -> Result
     assert_eq!(database.size().await?, Some(written));
     Ok(())
 }
+
+#[tokio::test]
+async fn writes_past_the_size_limit_fail_and_the_database_stays_usable() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database =
+        SqliteDatabase::open_limited(directory.path().join("actor.sqlite"), 64 * 1024).await?;
+    exec(&database, "CREATE TABLE blobs (data BLOB)", vec![], false).await?;
+
+    let full = exec(
+        &database,
+        "INSERT INTO blobs VALUES (randomblob(1000000))",
+        vec![],
+        false,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        full.to_string().contains("database or disk is full"),
+        "{full:#}"
+    );
+    exec(&database, "INSERT INTO blobs VALUES (x'00')", vec![], false).await?;
+    let count = select(&database, "SELECT count(*) FROM blobs").await?;
+    assert_eq!(count.rows, [[SqlValue::Integer(1)]]);
+    Ok(())
+}

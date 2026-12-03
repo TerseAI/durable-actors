@@ -36,6 +36,8 @@ pub(crate) const ALLOWED_PRAGMAS: [&str; 10] = [
 ];
 // What reads stored state parses it with serde_json, which reads this many levels of arrays and objects.
 const MAX_NESTING: usize = 127;
+// A write that would grow the file past this fails with SQLITE_FULL, before the sandbox runs out of disk.
+const MAX_DATABASE_BYTES: i64 = 10_000_000_000;
 
 pub(crate) struct SqliteDatabase {
     engine: Arc<Mutex<Engine>>,
@@ -50,7 +52,11 @@ pub(crate) struct Executed {
 
 impl SqliteDatabase {
     pub(crate) async fn open(path: PathBuf) -> Result<Self> {
-        let engine = tokio::task::spawn_blocking(move || Engine::open(path)).await??;
+        Self::open_limited(path, MAX_DATABASE_BYTES).await
+    }
+
+    async fn open_limited(path: PathBuf, max_bytes: i64) -> Result<Self> {
+        let engine = tokio::task::spawn_blocking(move || Engine::open(path, max_bytes)).await??;
         Ok(Self {
             engine: Arc::new(Mutex::new(engine)),
         })
@@ -92,12 +98,19 @@ struct Engine {
 }
 
 impl Engine {
-    fn open(path: PathBuf) -> Result<Self> {
+    fn open(path: PathBuf, max_bytes: i64) -> Result<Self> {
         let connection = Connection::open(path)?;
         // Commits are durable once replicated, so the local WAL need not fsync each one.
         connection.execute_batch(
             "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;
             PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = NORMAL",
+        )?;
+        let page_size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        connection.pragma_update_and_check(
+            None,
+            "max_page_count",
+            max_bytes / page_size,
+            |_| Ok(()),
         )?;
         let committed = Arc::new(AtomicBool::new(false));
         let commit = committed.clone();
