@@ -1,11 +1,19 @@
 use super::*;
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 const BACKFILL_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const BACKFILL_LOCK: &str = "log-manifest-backfill";
-const CONCURRENT_MOVES: usize = 16;
 const ARCHIVE_PREFIX: &str = "durable-actors-v3-snapshots-";
+/// Archive actor names continue with a base64url hash, so its first character shards the archive.
+const SHARDS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+/// Shards copied at once; each holds at most one PostgreSQL connection at a time.
+const CONCURRENT_SHARDS: usize = 8;
+/// Archive reads at once within a shard.
+const CONCURRENT_READS: usize = 64;
 
 /// Manifests while a cluster moves them from the archive to PostgreSQL. New manifests go to both,
 /// so control planes still in bucket mode find them during the rollout; reads merge both, since
@@ -52,36 +60,50 @@ impl MovingManifests {
         });
     }
 
-    /// Copies every archive manifest PostgreSQL lacks, a listing page at a time, and returns how
-    /// many it could not copy.
+    /// Copies every archive manifest PostgreSQL lacks and returns how many it could not copy.
+    /// Shards of the archive are listed and copied side by side, a listing page at a time.
     pub(crate) async fn backfill(&self) -> Result<usize> {
         let started = std::time::Instant::now();
-        let (mut found, mut moved, mut remaining) = (0, 0, 0);
+        let pass = stream::iter(SHARDS.chars())
+            .map(|shard| self.backfill_shard(format!("{ARCHIVE_PREFIX}{shard}")))
+            .buffer_unordered(CONCURRENT_SHARDS)
+            .try_fold(Progress::default(), |total, shard| async move {
+                Ok(Progress {
+                    found: total.found + shard.found,
+                    moved: total.moved + shard.moved,
+                    remaining: total.remaining + shard.remaining,
+                })
+            })
+            .await?;
+        tracing::info!(
+            event = "manifest_backfill",
+            found = pass.found,
+            moved = pass.moved,
+            remaining = pass.remaining,
+            duration_ms = started.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(pass.remaining)
+    }
+
+    async fn backfill_shard(&self, prefix: String) -> Result<Progress> {
+        let mut progress = Progress::default();
         let mut page = String::new();
         loop {
             let (keys, next) = self
                 .archive
-                .page_ending(ARCHIVE_PREFIX, ".manifest", &page)
+                .page_ending(&prefix, ".manifest", &page)
                 .await?;
-            found += keys.len();
+            progress.found += keys.len();
             let missing = self.missing(keys).await?;
             let count: usize = missing.values().map(Vec::len).sum();
             let copied = self.copy_page(missing).await;
-            moved += copied;
-            remaining += count - copied;
+            progress.moved += copied;
+            progress.remaining += count - copied;
             if next.is_empty() {
-                break;
+                return Ok(progress);
             }
             page = next;
         }
-        tracing::info!(
-            event = "manifest_backfill",
-            found,
-            moved,
-            remaining,
-            duration_ms = started.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok(remaining)
     }
 
     /// The manifest keys PostgreSQL lacks, by their epoch's archive prefix.
@@ -109,37 +131,57 @@ impl MovingManifests {
         Ok(missing)
     }
 
-    /// Copies each epoch's manifests, listing the epoch once to see whether it is legacy, and
-    /// returns how many it copied.
+    /// Copies a page's manifests in one insert, listing each epoch once to see whether it is
+    /// legacy, and returns how many it copied.
     async fn copy_page(&self, missing: BTreeMap<String, Vec<String>>) -> usize {
-        stream::iter(missing)
-            .map(|(epoch, keys): (String, Vec<String>)| async move {
-                let legacy = match self.archive.list(&epoch).await {
-                    Ok(listed) => listed.iter().any(|key| legacy(key)),
+        let legacy = self.legacy_epochs(missing.keys().cloned().collect()).await;
+        let read: Vec<(Manifest, bool)> = stream::iter(missing)
+            .filter_map(|(epoch, keys)| {
+                let legacy = legacy.get(&epoch).copied();
+                async move { legacy.map(|legacy| stream::iter(keys).map(move |key| (key, legacy))) }
+            })
+            .flatten()
+            .map(|(key, legacy): (String, bool)| async move {
+                match self.read(&key).await {
+                    Ok(manifest) => Some((manifest, legacy)),
                     Err(error) => {
-                        tracing::warn!(error = %format!("{error:#}"), "manifest backfill could not list an epoch");
-                        return 0;
-                    }
-                };
-                let mut copied = 0;
-                for key in keys {
-                    match self.copy(&key, legacy).await {
-                        Ok(()) => copied += 1,
-                        Err(error) => {
-                            tracing::warn!(error = %format!("{error:#}"), key, "manifest backfill could not copy a manifest")
-                        }
+                        tracing::warn!(error = %format!("{error:#}"), key, "manifest backfill could not copy a manifest");
+                        None
                     }
                 }
-                copied
             })
-            .buffer_unordered(CONCURRENT_MOVES)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .sum()
+            .buffer_unordered(CONCURRENT_READS)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
+        match self.postgres.insert_all(&read).await {
+            Ok(_) => read.len(),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "manifest backfill could not insert a page");
+                0
+            }
+        }
     }
 
-    async fn copy(&self, key: &str, legacy: bool) -> Result<()> {
+    /// Whether each epoch's archive holds legacy objects; epochs that fail to list are left out.
+    async fn legacy_epochs(&self, epochs: Vec<String>) -> HashMap<String, bool> {
+        stream::iter(epochs)
+            .map(|epoch: String| async move {
+                match self.archive.list(&epoch).await {
+                    Ok(listed) => Some((epoch, listed.iter().any(|key| legacy(key)))),
+                    Err(error) => {
+                        tracing::warn!(error = %format!("{error:#}"), "manifest backfill could not list an epoch");
+                        None
+                    }
+                }
+            })
+            .buffer_unordered(CONCURRENT_READS)
+            .filter_map(std::future::ready)
+            .collect()
+            .await
+    }
+
+    async fn read(&self, key: &str) -> Result<Manifest> {
         let stored = self
             .archive
             .get(key)
@@ -147,12 +189,15 @@ impl MovingManifests {
             .context("log manifest disappeared")?;
         let manifest: Manifest = serde_json::from_reader(stored.bytes.reader())?;
         ensure!(manifest.key()? == key, "manifest escaped its key");
-        ensure!(
-            self.postgres.insert(&manifest, legacy).await?,
-            "conflicting log manifest"
-        );
-        Ok(())
+        Ok(manifest)
     }
+}
+
+#[derive(Default)]
+struct Progress {
+    found: usize,
+    moved: usize,
+    remaining: usize,
 }
 
 #[async_trait]

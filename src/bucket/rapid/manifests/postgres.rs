@@ -29,31 +29,8 @@ impl PostgresManifests {
     }
 
     pub(super) async fn insert(&self, manifest: &Manifest, legacy: bool) -> Result<bool> {
-        let actor = manifest.actor()?;
-        let epoch = i64::try_from(manifest.stream.owner_epoch)?;
         let json = serde_json::to_value(manifest)?;
-        let key = manifest.key()?;
-        let archive_actor = key.split_once('~').context("invalid manifest key")?.0;
-        let inserted = self
-            .database
-            .execute(
-                "INSERT INTO log_manifests \
-                 (segment_id, project_id, actor_name, actor_id, owner_epoch, manifest, legacy_archive, \
-                 archive_actor) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
-                &[
-                    &manifest.id,
-                    &actor.project_id,
-                    &actor.actor_name,
-                    &actor.actor_id,
-                    &epoch,
-                    &json,
-                    &legacy,
-                    &archive_actor,
-                ],
-            )
-            .await?;
-        if inserted == 1 {
+        if self.insert_all(&[(manifest.clone(), legacy)]).await? == 1 {
             return Ok(true);
         }
         let stored = self
@@ -66,6 +43,34 @@ impl PostgresManifests {
             .context("log manifest disappeared")?;
         let Json(stored): Json<serde_json::Value> = stored.try_get(0)?;
         Ok(stored == json)
+    }
+
+    /// Inserts manifests with their legacy flags in one statement, keeping rows that already
+    /// exist, and returns how many it added.
+    pub(super) async fn insert_all(&self, manifests: &[(Manifest, bool)]) -> Result<u64> {
+        let mut columns = Columns::default();
+        for (manifest, legacy) in manifests {
+            columns.push(manifest, *legacy)?;
+        }
+        self.database
+            .execute(
+                "INSERT INTO log_manifests \
+                 (segment_id, project_id, actor_name, actor_id, owner_epoch, manifest, legacy_archive, \
+                 archive_actor) \
+                 SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[], \
+                 $6::jsonb[], $7::bool[], $8::text[]) ON CONFLICT DO NOTHING",
+                &[
+                    &columns.segment_id,
+                    &columns.project_id,
+                    &columns.actor_name,
+                    &columns.actor_id,
+                    &columns.owner_epoch,
+                    &columns.manifest,
+                    &columns.legacy,
+                    &columns.archive_actor,
+                ],
+            )
+            .await
     }
 
     pub(super) async fn rows(&self, actor: &ActorKey, epochs: &[u64]) -> Result<Vec<EpochRows>> {
@@ -173,5 +178,40 @@ impl ManifestStore for PostgresManifests {
                 manifests: rows.manifests,
             })
             .collect())
+    }
+}
+
+/// Rows of `log_manifests` as column arrays for `UNNEST`.
+#[derive(Default)]
+struct Columns {
+    segment_id: Vec<String>,
+    project_id: Vec<String>,
+    actor_name: Vec<String>,
+    actor_id: Vec<String>,
+    owner_epoch: Vec<i64>,
+    manifest: Vec<serde_json::Value>,
+    legacy: Vec<bool>,
+    archive_actor: Vec<String>,
+}
+
+impl Columns {
+    fn push(&mut self, manifest: &Manifest, legacy: bool) -> Result<()> {
+        let actor = manifest.actor()?;
+        let key = manifest.key()?;
+        self.segment_id.push(manifest.id.clone());
+        self.project_id.push(actor.project_id);
+        self.actor_name.push(actor.actor_name);
+        self.actor_id.push(actor.actor_id);
+        self.owner_epoch
+            .push(i64::try_from(manifest.stream.owner_epoch)?);
+        self.manifest.push(serde_json::to_value(manifest)?);
+        self.legacy.push(legacy);
+        self.archive_actor.push(
+            key.split_once('~')
+                .context("invalid manifest key")?
+                .0
+                .to_owned(),
+        );
+        Ok(())
     }
 }
