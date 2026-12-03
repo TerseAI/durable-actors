@@ -45,6 +45,10 @@
 {{- if and .Values.telemetry.nodeCollector.enabled (not (and .Values.telemetry.collector.enabled .Values.telemetry.collector.platform.issuer)) -}}
 {{ fail "telemetry.nodeCollector requires telemetry.collector with platform.issuer" }}
 {{- end -}}
+{{- if eq .Values.storage.provider "s3" -}}
+{{- if ne .Values.storage.ownership "postgres" }}{{ fail "storage.provider=s3 requires storage.ownership=postgres" }}{{ end -}}
+{{- if or (empty .Values.storage.aws.region) (empty .Values.storage.aws.actorRoleArn) }}{{ fail "storage.provider=s3 requires storage.aws.region and storage.aws.actorRoleArn" }}{{ end -}}
+{{- end -}}
 {{- if .Values.ingress.enabled -}}
 {{- if or (empty .Values.ingress.className) (empty .Values.ingress.tlsSecret) }}{{ fail "ingress requires className and tlsSecret" }}{{ end -}}
 {{- end -}}

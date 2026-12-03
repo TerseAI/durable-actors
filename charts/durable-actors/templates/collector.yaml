@@ -38,9 +38,9 @@ spec:
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
               - matchExpressions:
-                  - key: sandbox.gke.io/runtime
+                  - key: {{ $.Values.sandboxNodes.label | quote }}
                     operator: NotIn
-                    values: [gvisor]
+                    values: [{{ $.Values.sandboxNodes.value | quote }}]
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

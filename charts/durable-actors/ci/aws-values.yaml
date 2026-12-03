@@ -1,0 +1,36 @@
+publicUrl: https://actors.example.com
+placement:
+  zone: us-west-2a
+storage:
+  provider: s3
+  bucket: test-state
+  mode: rapid
+  ownership: postgres
+  rapid:
+    buckets:
+      - {bucket: test-logs--usw2-az1--x-s3, zone: usw2-az1}
+  aws:
+    region: us-west-2
+    actorRoleArn: arn:aws:iam::123456789012:role/actors
+sandboxNodes:
+  label: terse.ai/sandbox-runtime
+  value: gvisor
+  runtimeClass: durable-actors-gvisor
+nodeCache:
+  enabled: true
+  sqliteSlots:
+    enabled: true
+    diskRoot: /var/lib
+  hostPath: /var/lib/durable-actors-cache
+networkPolicy:
+  dnsCidrs: []
+  ipFamilies: [IPv4]
+images:
+  controlPlane:
+    digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  typescript:
+    digest: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  python:
+    digest: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  collector:
+    digest: dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
