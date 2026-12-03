@@ -48,6 +48,7 @@ use std::time::Duration;
 
 pub(crate) const SUPPORTED_CONTROL_PLANE_PAYLOAD_BYTES: usize = usize::MAX;
 pub(crate) const MAX_CONTROL_PLANE_MESSAGE_BYTES: usize = SUPPORTED_CONTROL_PLANE_PAYLOAD_BYTES;
+pub(crate) const DEFAULT_MAX_INVOKE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const CONTROL_PLANE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Marks a host reply as completed, so the control plane can pass a large one on as it arrives.
 pub(crate) const OUTCOME_HEADER: &str = "durable-actors-outcome";

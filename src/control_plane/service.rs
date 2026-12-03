@@ -29,7 +29,7 @@ use crate::{
 };
 
 use super::{
-    MAX_CONTROL_PLANE_MESSAGE_BYTES,
+    DEFAULT_MAX_INVOKE_BYTES, MAX_CONTROL_PLANE_MESSAGE_BYTES,
     admin::{AdminRegistry, AdminService, HostLaunchSpec},
     auth::{ActorJwtVerifier, ActorPrincipal},
     code_update::CodeUpdate,
@@ -46,6 +46,8 @@ const MAX_LISTED_EPOCHS: usize = 64;
 pub struct ControlPlaneService {
     pub(super) lifecycle: crate::actor_lifecycle::LifecycleStore,
     pub(super) region: Option<String>,
+    /// The largest call a client or actor may send: the invoke body, or an actor call's arguments.
+    pub(super) max_invoke_bytes: usize,
     runtime_access: Option<Arc<crate::bucket::access::RuntimeAccess>>,
     pub(super) routes: Arc<dyn super::routes::RouteStore>,
     pub(super) gateway: Option<super::gateway::Gateway>,
@@ -99,6 +101,7 @@ impl ControlPlaneService {
             gateway: None,
             routes: Arc::new(super::routes::MemoryRoutes::default()),
             region: None,
+            max_invoke_bytes: DEFAULT_MAX_INVOKE_BYTES,
             ownerships,
             log_manifests: None,
             auth,
