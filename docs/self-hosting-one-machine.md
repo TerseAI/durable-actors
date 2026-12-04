@@ -27,7 +27,9 @@ DURABLE_ACTORS_SECRET=<the secret from .env>
 
 A backend in the same Compose file reaches the server at `http://actors:7100` instead. Generate its client with `durable-actors generate` while the server runs.
 
-Browsers open WebSockets, and can call actors with [sessions](reference/typescript-guide.md#calling-actors-from-a-browser), at `DURABLE_ACTORS_PUBLIC_URL`. It defaults to `http://localhost:7100`. When users reach the machine by name, set it in `.env` to that origin and put an HTTPS proxy that forwards WebSockets in front of port 7100.
+Browsers open WebSockets at `DURABLE_ACTORS_PUBLIC_URL`. It defaults to `http://localhost:7100`. When users reach the machine by name, set it in `.env` to that origin and put an HTTPS proxy that forwards WebSockets in front of port 7100.
+
+The [example's README](../examples/self-host/README.md) shows two other setups: PostgreSQL for actor ownership and alarms, and a GCS bucket for actor state.
 
 ## Settings
 

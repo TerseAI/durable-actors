@@ -70,6 +70,9 @@ pub struct DevOptions {
         default_value = "local"
     )]
     pub storage: DevStorage,
+    /// Keeps actor ownership and alarms in PostgreSQL instead of the bucket and a local file.
+    #[arg(long, env = "DURABLE_ACTORS_POSTGRES_URL")]
+    pub postgres_url: Option<String>,
     #[arg(long, env = "DURABLE_ACTORS_LOCAL_HOST_BINARY")]
     pub host_binary: Option<PathBuf>,
     #[arg(
@@ -327,6 +330,7 @@ struct LocalState {
         crate::request_traces::live::InProcessFeed,
     ),
     ownerships: Arc<crate::ownership::Ownerships>,
+    database: Option<crate::postgres::PostgresDatabase>,
     access: Arc<RuntimeAccess>,
     region: String,
 }
@@ -351,10 +355,21 @@ async fn local_storage(options: &DevOptions, directory: &Path) -> Result<LocalSt
         bucket.clone(),
         Arc::new(SystemClock),
     )?);
-    let ownerships = Arc::new(crate::ownership::Ownerships::new(
-        Arc::new(crate::ownership::BucketOwnership::new(bucket)),
-        reader.clone(),
-    ));
+    let database = options
+        .postgres_url
+        .as_deref()
+        .map(|url| {
+            crate::postgres::PostgresDatabase::lazy_with_max_connections(
+                url,
+                crate::postgres::DEFAULT_MAX_CONNECTIONS,
+            )
+        })
+        .transpose()?;
+    let store: Arc<dyn crate::ownership::OwnershipStore> = match &database {
+        Some(database) => Arc::new(crate::ownership::PostgresOwnership::new(database.clone())),
+        None => Arc::new(crate::ownership::BucketOwnership::new(bucket)),
+    };
+    let ownerships = Arc::new(crate::ownership::Ownerships::new(store, reader.clone()));
     let bootstrap = Arc::new(RuntimeAccess::new(location, reader.persistence.clone())?);
     let telemetry = Arc::new(
         crate::request_traces::persistence::sqlite::SqliteTracePersistence::new(
@@ -366,6 +381,7 @@ async fn local_storage(options: &DevOptions, directory: &Path) -> Result<LocalSt
         traces: crate::request_traces::TraceStore::new(telemetry.clone(), Arc::new(live.clone())),
         telemetry: (telemetry, live),
         ownerships,
+        database,
         access: bootstrap,
         region: "north-america-east".into(),
     })
@@ -458,9 +474,7 @@ async fn local_routes(
     )
     .with_runtime_access(storage.access.clone())
     .with_deployment_events(platform_events.clone())
-    .with_alarm_store(Arc::new(
-        super::alarms::SqliteAlarmStore::open(directory.join("alarms.sqlite3")).await?,
-    ))
+    .with_alarm_store(alarm_store(storage, directory).await?)
     .with_local_builds(Arc::new(super::local_build::LocalBuilds::new(
         project.to_owned(),
         directory.canonicalize()?.join("code"),
@@ -541,6 +555,18 @@ async fn local_routes(
         ),
         reload,
     ))
+}
+
+async fn alarm_store(
+    storage: &LocalState,
+    directory: &Path,
+) -> Result<Arc<dyn super::alarms::AlarmStore>> {
+    Ok(match &storage.database {
+        Some(database) => Arc::new(super::alarms::PostgresAlarmStore::new(database.clone())),
+        None => {
+            Arc::new(super::alarms::SqliteAlarmStore::open(directory.join("alarms.sqlite3")).await?)
+        }
+    })
 }
 
 struct LocalReload {

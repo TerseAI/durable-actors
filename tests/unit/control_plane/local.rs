@@ -66,6 +66,7 @@ async fn relative_state_directories_are_absolute_in_host_configuration() -> Resu
         data_dir: Some(relative.into()),
         entrypoint: Some("actors.ts".into()),
         storage: DevStorage::Local,
+        postgres_url: None,
         host_binary: None,
         host_ready_timeout_ms: 30_000,
         ready_fd: None,
@@ -200,6 +201,7 @@ async fn listening_beyond_loopback_requires_a_secret() -> Result<()> {
         data_dir: None,
         entrypoint: None,
         storage: DevStorage::Local,
+        postgres_url: None,
         host_binary: None,
         host_ready_timeout_ms: 30_000,
         ready_fd: None,
@@ -211,4 +213,49 @@ async fn listening_beyond_loopback_requires_a_secret() -> Result<()> {
         "{error:#}"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn a_postgres_url_keeps_alarms_in_postgres() -> Result<()> {
+    crate::postgres::testing::with_postgres(async |database| {
+        let directory = tempfile::tempdir()?;
+        let options = DevOptions {
+            watch: false,
+            project_id: "default".into(),
+            api_key: None,
+            invoke_api_key: None,
+            project: directory.path().into(),
+            port: 0,
+            listen_address: std::net::Ipv4Addr::LOCALHOST.into(),
+            public_url: None,
+            data_dir: None,
+            entrypoint: None,
+            storage: DevStorage::Local,
+            postgres_url: Some(database.url.clone()),
+            host_binary: None,
+            host_ready_timeout_ms: 30_000,
+            ready_fd: None,
+            sdk_host: None,
+        };
+        let state = local_storage(&options, directory.path()).await?;
+        let actor = crate::actor::ActorKey {
+            project_id: "default".into(),
+            actor_name: "Counter".into(),
+            actor_id: "one".into(),
+        };
+        alarm_store(&state, directory.path())
+            .await?
+            .update(&actor, Some(42))
+            .await?;
+        let row = database
+            .pool
+            .get()
+            .await?
+            .query_one("SELECT timestamp_ms FROM durable_actors_alarm", &[])
+            .await?;
+        assert_eq!(row.get::<_, Option<i64>>("timestamp_ms"), Some(42));
+        assert!(!directory.path().join("alarms.sqlite3").exists());
+        Ok(())
+    })
+    .await
 }

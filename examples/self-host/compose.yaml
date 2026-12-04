@@ -13,8 +13,13 @@ services:
             DURABLE_ACTORS_PROJECT_ID: ${DURABLE_ACTORS_PROJECT_ID:-default}
             DURABLE_ACTORS_DATA_DIR: /data/state
             DURABLE_ACTORS_CACHE_DIR: /data/runtime
+            # Keep actor state in a GCS bucket instead of the volume:
+            # DURABLE_ACTORS_STORAGE: gcs
+            # DURABLE_ACTORS_BUCKET: ${DURABLE_ACTORS_BUCKET:?Set DURABLE_ACTORS_BUCKET in .env}
+            # GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/gcs-key.json
         volumes:
             - actor-data:/data
+            # - ./gcs-key.json:/run/secrets/gcs-key.json:ro
 
 volumes:
     actor-data:
