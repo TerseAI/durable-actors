@@ -3,6 +3,7 @@ use super::*;
 #[tokio::test]
 async fn organization_suspensions_persist_across_replicas_and_pause_alarms() -> Result<()> {
     use crate::control_plane::alarms::{AlarmStore, PostgresAlarmStore};
+    use crate::control_plane::scheduler::DueStore;
     use AccessSource::{Admin, Billing};
     crate::postgres::testing::with_postgres(async |fixture| {
         let database = PostgresDatabase::connect(&fixture.url).await?;

@@ -3,10 +3,11 @@ import { ActorDefinitionError } from "../errors.js"
 import type { JsonObject, JsonValue } from "../json.js"
 
 import type { ActorAlarm, ActorAlarmInfo } from "./alarm.js"
+import type { ActorBackground } from "./background.js"
 import type { ActorCaller } from "./caller.js"
 import { currentActorCaller } from "./caller.js"
 import type { ActorContext } from "./context.js"
-import { RuntimeActorContext } from "./context.js"
+import { RuntimeActorContext, lifecycleMethods } from "./context.js"
 import type { ActorDatabase } from "./database.js"
 import { validateActorComponent } from "./identity.js"
 import type { ActorSchema } from "./schema.js"
@@ -73,6 +74,11 @@ abstract class Actor<Metadata = JsonValue, Incoming = JsonValue, Outgoing = Inco
         return this.#context.alarm
     }
 
+    /** Runs this actor's methods in the background, each as a retried call of its own. */
+    get background(): ActorBackground<this> {
+        return this.#context.background as ActorBackground<this>
+    }
+
     /**
      * Returns a backend reference. The first call starts the actor if needed.
      * @param actorId - 1–128 ASCII letters, digits, dots, underscores, or hyphens.
@@ -123,7 +129,7 @@ function registerActorClass<Instance extends AnyActor>(
     state: ActorSchema
 ): ActorDefinition {
     const actorName = actorClassName(actorClass)
-    const reserved = state.fields.find(field => field.name === "db" || field.name === "alarm")
+    const reserved = state.fields.find(field => reservedMembers.has(field.name))
     if (reserved !== undefined)
         throw new ActorDefinitionError(`actor field ${reserved.name} is reserved for the actor runtime`)
     const existing = actorDefinitions.get(actorName)
@@ -228,7 +234,7 @@ function discoverMethods(actorClass: ActorClass, actorName: string): string[] {
         if (typeof descriptor.value !== "function") return []
         validateActorComponent("actor method", name)
         if (name === "then") throw new ActorDefinitionError(`actor class ${actorName} cannot define method then`)
-        if (name === "connect" || name === "broadcast" || name === "db" || name === "alarm")
+        if (name === "connect" || name === "broadcast" || reservedMembers.has(name))
             throw new ActorDefinitionError(`actor class ${actorName} cannot define reserved method ${name}`)
         if (!(descriptor.value instanceof asyncFunction))
             throw new ActorDefinitionError(
@@ -241,7 +247,7 @@ function discoverMethods(actorClass: ActorClass, actorName: string): string[] {
     })
 }
 
-const lifecycleMethods = new Set(["onConnect", "onMessage", "onDisconnect", "onAlarm"])
+const reservedMembers = new Set(["db", "alarm", "background"])
 
 function validateActorClass(actorClass: ActorClass, actorName: string): void {
     if (Object.getPrototypeOf(actorClass.prototype) !== Actor.prototype)

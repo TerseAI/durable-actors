@@ -58,6 +58,7 @@ pub struct ControlPlaneService {
     pub(super) registry: Arc<dyn AdminRegistry>,
     provisioner: Arc<dyn HostProvisioner>,
     alarms: Arc<dyn super::alarms::AlarmStore>,
+    tasks: Arc<dyn super::tasks::TaskStore>,
     deployments: Arc<dyn PlatformEvents<DeploymentEvent>>,
     local_builds: Option<Arc<super::local_build::LocalBuilds>>,
     hosts: reqwest::Client,
@@ -109,6 +110,7 @@ impl ControlPlaneService {
             registry,
             provisioner,
             alarms: Arc::new(super::alarms::MemoryAlarmStore::default()),
+            tasks: Arc::new(super::tasks::MemoryTaskStore::default()),
             deployments: Arc::new(NoPlatformEvents),
             local_builds: None,
             hosts: reqwest::Client::builder()
@@ -128,6 +130,11 @@ impl ControlPlaneService {
 
     pub(super) fn with_alarm_store(mut self, alarms: Arc<dyn super::alarms::AlarmStore>) -> Self {
         self.alarms = alarms;
+        self
+    }
+
+    pub(super) fn with_task_store(mut self, tasks: Arc<dyn super::tasks::TaskStore>) -> Self {
+        self.tasks = tasks;
         self
     }
 
@@ -161,6 +168,14 @@ impl ControlPlaneService {
         stop: tokio_util::sync::CancellationToken,
     ) {
         super::alarms::start(self.clone(), self.alarms.clone(), poll_interval, stop);
+    }
+
+    pub(crate) fn start_task_scheduler(
+        &self,
+        poll_interval: std::time::Duration,
+        stop: tokio_util::sync::CancellationToken,
+    ) {
+        super::tasks::start(self.clone(), self.tasks.clone(), poll_interval, stop);
     }
 
     pub fn into_internal_service(self) -> ActorControlPlaneServiceServer<Self> {
@@ -583,6 +598,14 @@ impl ControlPlaneService {
             }
             ControlPlaneCommand::UpdateAlarm { timestamp_ms } => {
                 self.alarms.update(&principal.actor, timestamp_ms).await?;
+                Ok(ControlPlaneCommandReply::Unit)
+            }
+            ControlPlaneCommand::RunTask { task } => {
+                let stored = super::tasks::enqueue(&*self.tasks, &principal.actor, &task).await?;
+                Ok(ControlPlaneCommandReply::TaskStored { stored })
+            }
+            ControlPlaneCommand::CancelTask { id } => {
+                self.tasks.cancel(&principal.actor, &id).await?;
                 Ok(ControlPlaneCommandReply::Unit)
             }
             ControlPlaneCommand::InvokeActor { call } => {

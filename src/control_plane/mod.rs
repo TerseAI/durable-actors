@@ -36,10 +36,12 @@ mod regions;
 mod request_log;
 mod request_outcome;
 mod routes;
+mod scheduler;
 mod service;
 pub(crate) mod session;
 mod socket_edge;
 pub(crate) mod socket_ticket;
+mod tasks;
 #[cfg(test)]
 #[path = "../../tests/support/control_plane.rs"]
 pub(crate) mod testing;

@@ -475,6 +475,7 @@ async fn local_routes(
     .with_runtime_access(storage.access.clone())
     .with_deployment_events(platform_events.clone())
     .with_alarm_store(alarm_store(storage, directory).await?)
+    .with_task_store(task_store(storage, directory).await?)
     .with_local_builds(Arc::new(super::local_build::LocalBuilds::new(
         project.to_owned(),
         directory.canonicalize()?.join("code"),
@@ -570,6 +571,18 @@ async fn alarm_store(
     })
 }
 
+async fn task_store(
+    storage: &LocalState,
+    directory: &Path,
+) -> Result<Arc<dyn super::tasks::TaskStore>> {
+    Ok(match &storage.database {
+        Some(database) => Arc::new(super::tasks::PostgresTaskStore::new(database.clone())),
+        None => {
+            Arc::new(super::tasks::SqliteTaskStore::open(directory.join("tasks.sqlite3")).await?)
+        }
+    })
+}
+
 struct LocalReload {
     service: ControlPlaneService,
     admin: AdminService,
@@ -599,10 +612,12 @@ impl LocalReload {
                 super::code_update::CodeUpdate::Immediate {},
             )
             .await?;
-        // Restored alarms would exhaust their retries and be dropped before the code is deployed.
+        // Restored alarms and tasks would exhaust their retries and be dropped before the code is deployed.
         self.alarms.call_once(|| {
             self.service
-                .start_alarm_scheduler(super::alarms::DEFAULT_POLL_INTERVAL, self.stop.clone())
+                .start_alarm_scheduler(super::scheduler::DEFAULT_POLL_INTERVAL, self.stop.clone());
+            self.service
+                .start_task_scheduler(super::scheduler::DEFAULT_POLL_INTERVAL, self.stop.clone());
         });
         Ok(())
     }

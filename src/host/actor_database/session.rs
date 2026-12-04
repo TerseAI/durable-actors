@@ -189,6 +189,34 @@ impl DatabaseSession {
                     rows_written: 0,
                 });
             }
+            DatabaseCall::RunTask { task } => {
+                // Only a confirmed refusal fails the call alone; an unconfirmed write stops the actor.
+                let refusal = match task.validate() {
+                    Err(error) => Some(error),
+                    Ok(()) => (!self.storage.run_task(task).await?).then(|| {
+                        anyhow::anyhow!("the actor has too many pending background tasks")
+                    }),
+                };
+                return Ok(match refusal {
+                    Some(error) => DatabaseReply::Rejected {
+                        error,
+                        rows_written: 0,
+                    },
+                    None => DatabaseReply::Executed {
+                        result: DatabaseResult::Done,
+                        committed: None,
+                        rows_written: 1,
+                    },
+                });
+            }
+            DatabaseCall::CancelTask { id } => {
+                self.storage.cancel_task(id).await?;
+                return Ok(DatabaseReply::Executed {
+                    result: DatabaseResult::Done,
+                    committed: None,
+                    rows_written: 0,
+                });
+            }
             _ => {}
         }
         let immediate = call.immediate();

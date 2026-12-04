@@ -315,9 +315,38 @@ export class Reminder extends Actor {
 - Setting a new alarm cancels the retries of the previous one.
 - An alarm can run more than once, for example when an attempt times out after its writes were saved. Make `onAlarm` safe to repeat.
 
+## Running work in the background
+
+`this.background.run` queues one of the actor's own methods to run after the current call, as a call of its own. The caller gets its reply without waiting for it. Use it for follow-up work such as updating other actors or calling a slow service.
+
+```typescript
+import { Actor, Persisted } from "durable-actors"
+
+export class Document extends Actor {
+    @Persisted private text = ""
+
+    async save(text: string): Promise<void> {
+        this.text = text
+        this.background.run("notifyWatchers", text.length)
+        this.background.runAfter(60_000, "reindex")
+    }
+
+    async notifyWatchers(length: number): Promise<void> {
+        await Watchers.get(this.id).changed(length)
+    }
+
+    async reindex(): Promise<void> {}
+}
+```
+
+- `run` and `runAfter` return a task ID. `this.background.cancel(taskId)` drops a task that is not yet due; one already due may still run.
+- A task survives the actor going idle, restarts and deploys. The runtime wakes the actor to run it.
+- A task may run for up to 15 minutes. If it throws or does not finish, the runtime retries it up to 6 times with exponential backoff, starting 2 seconds after the first failure, then drops it. Make task methods safe to repeat.
+- Arguments are JSON, up to 64 KB per task. An actor holds up to 1,000 pending tasks.
+
 ## Interleaving calls
 
-An actor runs one call at a time, in the order calls reach it. Method calls, socket events and alarms share one queue, and a call holds the actor until it finishes, including across an `await`. A socket's messages reach `onMessage` in the order the client sent them, each after the previous one finishes. Two clients updating the same state therefore never overlap, and the actor needs no locks or outbox to order their writes.
+An actor runs one call at a time, in the order calls reach it. Method calls, socket events, alarms and background tasks share one queue, and a call holds the actor until it finishes, including across an `await`. A socket's messages reach `onMessage` in the order the client sent them, each after the previous one finishes. Two clients updating the same state therefore never overlap, and the actor needs no locks or outbox to order their writes.
 
 `@Interleave` lets other calls run while that method awaits.
 

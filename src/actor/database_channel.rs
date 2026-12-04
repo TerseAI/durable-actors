@@ -24,7 +24,9 @@ use tokio::{
     sync::mpsc,
 };
 
-use super::{ActorDatabase, DatabaseCall, DatabaseResult, RowSink, SqlCell, SqlValue};
+use super::{
+    ActorDatabase, BackgroundTask, DatabaseCall, DatabaseResult, RowSink, SqlCell, SqlValue,
+};
 
 const NULL: u8 = 0;
 const INTEGER: u8 = 1;
@@ -143,6 +145,14 @@ enum CallHead {
         #[serde(default)]
         immediate: bool,
     },
+    RunTask {
+        id: String,
+        method: String,
+        delay_ms: u64,
+    },
+    CancelTask {
+        id: String,
+    },
     Commit,
     Rollback,
 }
@@ -153,7 +163,7 @@ impl CallHead {
         match self {
             Self::Exec { .. } => None,
             Self::InitializeFields { names } => Some(names.len()),
-            Self::PersistField { .. } => Some(1),
+            Self::PersistField { .. } | Self::RunTask { .. } => Some(1),
             _ => Some(0),
         }
     }
@@ -209,6 +219,20 @@ async fn read_call(reader: &mut Reader, head: CallHead, bindings: usize) -> Resu
             immediate,
         },
         CallHead::DeleteAlarm { immediate } => DatabaseCall::DeleteAlarm { immediate },
+        CallHead::RunTask {
+            id,
+            method,
+            delay_ms,
+        } => DatabaseCall::RunTask {
+            task: BackgroundTask {
+                id,
+                method,
+                args: serde_json::from_str(read_json(reader).await?.get())
+                    .context("background task arguments must be a JSON array")?,
+                delay_ms,
+            },
+        },
+        CallHead::CancelTask { id } => DatabaseCall::CancelTask { id },
         CallHead::Commit => DatabaseCall::Commit,
         CallHead::Rollback => DatabaseCall::Rollback,
     })

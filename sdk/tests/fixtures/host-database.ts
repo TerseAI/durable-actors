@@ -90,6 +90,9 @@ export class HostDatabase {
                 return this.write(() => this.updateAlarm(call.timestamp_ms))
             case "delete_alarm":
                 return this.write(() => this.updateAlarm(null))
+            case "run_task":
+            case "cancel_task":
+                return { type: "done" }
             case "commit":
                 this.commit()
                 return { type: "done" }

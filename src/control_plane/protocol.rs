@@ -18,6 +18,12 @@ pub(crate) enum ControlPlaneCommand {
     UpdateAlarm {
         timestamp_ms: Option<i64>,
     },
+    RunTask {
+        task: crate::actor::BackgroundTask,
+    },
+    CancelTask {
+        id: String,
+    },
     InvokeActor {
         call: crate::actor::ActorCall,
     },
@@ -56,6 +62,9 @@ pub(crate) enum ControlPlaneCommandReply {
         lease: crate::host_leases::HostLease,
     },
     LogManifestPublished {
+        stored: bool,
+    },
+    TaskStored {
         stored: bool,
     },
     LogManifests {
