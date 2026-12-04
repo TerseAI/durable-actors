@@ -8,6 +8,7 @@ pub(crate) use rapid::manifests::{
 };
 pub(crate) use rapid::{Manifest as LogManifest, RAPID_OPERATION_TIMEOUT, RapidSnapshots};
 pub(crate) mod recovery;
+pub(crate) mod s3;
 mod snapshots;
 #[cfg(test)]
 pub(crate) use rapid::base::key as base_key;
@@ -30,6 +31,7 @@ pub use gcs::GcsBucket;
 pub(crate) use gcs::{WarmStorage, bearer as bearer_headers, forwarded_token};
 pub(crate) use runtime::{CachedBase, advance};
 pub use runtime::{LoadedActor, RuntimeStorage, RuntimeStorageReader};
+pub use s3::S3Bucket;
 
 #[derive(Clone, Debug)]
 pub struct BucketObject {

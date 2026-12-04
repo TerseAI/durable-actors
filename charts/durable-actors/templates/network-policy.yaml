@@ -60,9 +60,13 @@ spec:
         - {protocol: TCP, port: 53}
     {{- end }}
     - to:
+        {{- if has "IPv4" .Values.networkPolicy.ipFamilies }}
         - ipBlock:
             cidr: 0.0.0.0/0
             except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 127.0.0.0/8, 100.64.0.0/10]
+        {{- end }}
+        {{- if has "IPv6" .Values.networkPolicy.ipFamilies }}
         - ipBlock:
             cidr: ::/0
             except: ["::1/128", "fc00::/7", "fe80::/10"]
+        {{- end }}

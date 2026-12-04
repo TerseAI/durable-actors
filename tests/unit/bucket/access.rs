@@ -19,6 +19,7 @@ fn credentials_are_scoped_to_one_actor_and_its_deployed_code() -> Result<()> {
     let local = super::super::SnapshotStoreConfig::Local;
     let mut code = crate::bundle::ActorBundle {
         bucket: "code".into(),
+        region: None,
         files: vec![crate::bundle::BundleFile {
             path: "actors.mjs".into(),
             object: "durable-actors/v3/artifacts/12345678-1234-4234-8234-123456789012/actors.mjs"
@@ -144,10 +145,19 @@ async fn every_request_mints_its_own_token() -> Result<()> {
             artifact_bucket: "code".into(),
         },
         token_source: Some(Box::new(Numbered(Default::default()))),
+        aws: None,
         persistence: super::super::SnapshotStoreConfig::Local,
     };
-    let first = access.issue(&actor(), None).await?.context("token")?;
-    let second = access.issue(&actor(), None).await?.context("token")?;
+    let first = access
+        .issue(&actor(), None)
+        .await?
+        .tokens
+        .context("token")?;
+    let second = access
+        .issue(&actor(), None)
+        .await?
+        .tokens
+        .context("token")?;
     assert_ne!(first.ownership.access_token, first.state.access_token);
     assert_ne!(first.ownership.access_token, second.ownership.access_token);
     Ok(())
@@ -229,6 +239,7 @@ async fn each_token_fits_the_boundary_limit_at_the_longest_identifiers() -> Resu
     let bucket = |name: &str| format!("{name}{}", "x".repeat(63 - name.len()));
     let code = crate::bundle::ActorBundle {
         bucket: bucket("code"),
+        region: None,
         files: vec![crate::bundle::BundleFile {
             path: "actors.mjs".into(),
             object: "durable-actors/v3/artifacts/12345678-1234-4234-8234-123456789012/actors.mjs"

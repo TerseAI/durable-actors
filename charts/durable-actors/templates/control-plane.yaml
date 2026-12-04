@@ -3,8 +3,10 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ include "actors.name" . }}
+  {{- with .Values.serviceAccount.googleServiceAccount }}
   annotations:
-    iam.gke.io/gcp-service-account: {{ .Values.serviceAccount.googleServiceAccount | quote }}
+    iam.gke.io/gcp-service-account: {{ . | quote }}
+  {{- end }}
 {{- $workloads := list (dict "name" (include "actors.name" .) "role" "control_plane" "replicas" .Values.replicaCount) (dict "name" (printf "%s-pool-manager" (include "actors.name" .)) "role" "pool_manager" "replicas" 1) }}
 {{- range $workload := $workloads }}
 ---
@@ -36,9 +38,9 @@ spec:
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
               - matchExpressions:
-                  - key: sandbox.gke.io/runtime
+                  - key: {{ $.Values.sandboxNodes.label | quote }}
                     operator: NotIn
-                    values: [gvisor]
+                    values: [{{ $.Values.sandboxNodes.value | quote }}]
       securityContext:
         runAsNonRoot: true
         runAsUser: 10000
@@ -117,6 +119,9 @@ spec:
             - {name: DURABLE_ACTORS_PYTHON_IMAGE, value: {{ include "actors.image" $.Values.images.python | quote }}}
             - {name: DURABLE_ACTORS_GKE_NAMESPACE, value: {{ include "actors.sandboxNamespace" $ | quote }}}
             - {name: DURABLE_ACTORS_GKE_ZONE, value: {{ $.Values.placement.zone | quote }}}
+            {{- if ne $.Values.sandboxNodes.runtimeClass "gvisor" }}
+            - {name: DURABLE_ACTORS_GKE_RUNTIME_CLASS, value: {{ $.Values.sandboxNodes.runtimeClass | quote }}}
+            {{- end }}
             {{- with $.Values.actors.podAnnotations }}
             - {name: DURABLE_ACTORS_GKE_POD_ANNOTATIONS, value: {{ toJson . | quote }}}
             {{- end }}
@@ -130,6 +135,11 @@ spec:
             - {name: DURABLE_ACTORS_PERSISTENCE, value: {{ $.Values.storage.mode | quote }}}
             - {name: DURABLE_ACTORS_OWNERSHIP_STORE, value: {{ $.Values.storage.ownership | quote }}}
             - {name: DURABLE_ACTORS_MANIFEST_STORE, value: {{ $.Values.storage.manifests | quote }}}
+            {{- if eq $.Values.storage.provider "s3" }}
+            - {name: DURABLE_ACTORS_STORAGE_PROVIDER, value: s3}
+            - {name: DURABLE_ACTORS_AWS_REGION, value: {{ $.Values.storage.aws.region | quote }}}
+            - {name: DURABLE_ACTORS_AWS_ACTOR_ROLE_ARN, value: {{ $.Values.storage.aws.actorRoleArn | quote }}}
+            {{- end }}
             - {name: DURABLE_ACTORS_BUCKET, value: {{ $.Values.storage.bucket | quote }}}
             - {name: DURABLE_ACTORS_ARTIFACT_BUCKET, value: {{ $.Values.storage.bucket | quote }}}
             {{- if eq $.Values.storage.mode "rapid" }}

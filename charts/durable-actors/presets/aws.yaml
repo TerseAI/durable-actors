@@ -1,0 +1,10 @@
+storage:
+  provider: s3
+  ownership: postgres
+  manifests: postgres
+sandboxNodes:
+  label: terse.ai/sandbox-runtime
+  value: gvisor
+  runtimeClass: durable-actors-gvisor
+networkPolicy:
+  ipFamilies: [IPv4]

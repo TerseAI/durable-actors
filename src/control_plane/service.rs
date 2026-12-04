@@ -624,6 +624,16 @@ impl ControlPlaneService {
                 let epochs = self.log_manifests()?.list(&actor, &epochs).await?;
                 Ok(ControlPlaneCommandReply::LogManifests { epochs })
             }
+            // Segments are fenced in storage, so a host need not hold its lease to write one.
+            ControlPlaneCommand::ExpressLog { request } => {
+                let reply = self
+                    .runtime_access
+                    .as_ref()
+                    .context("direct storage is not configured")?
+                    .express_log(&principal.actor, request)
+                    .await?;
+                Ok(ControlPlaneCommandReply::ExpressLog { reply })
+            }
             ControlPlaneCommand::RefreshStorageAccess => {
                 self.require_active_host(principal).await?;
                 let spec = self
@@ -631,7 +641,7 @@ impl ControlPlaneService {
                     .launch_spec(&principal.actor.project_id)
                     .await?
                     .context("deployment removed")?;
-                let tokens = self
+                let access = self
                     .runtime_access
                     .as_ref()
                     .context("direct storage is not configured")?
@@ -653,7 +663,7 @@ impl ControlPlaneService {
                     )?
                     .token;
                 Ok(ControlPlaneCommandReply::StorageAccess {
-                    tokens,
+                    access,
                     replacement_token,
                 })
             }

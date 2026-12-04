@@ -3,6 +3,7 @@ pub(crate) mod admin;
 mod alarms;
 mod auth;
 mod client;
+mod cloud_storage;
 pub(crate) mod code_update;
 mod contract_api;
 pub(crate) mod contracts;
@@ -59,6 +60,7 @@ pub use platform_telemetry::PlatformTelemetryConfig;
 
 #[cfg(test)]
 pub(crate) use self::auth::ActorInvocationCapability;
+pub use self::cloud_storage::StorageProviderConfig;
 pub use self::process::{
     AnalyticsBackend, ControlPlaneProcessConfig, ControlPlaneStorageConfig, serve_control_plane,
     serve_pool_manager,

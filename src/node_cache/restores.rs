@@ -40,10 +40,20 @@ const PREPARED_FILE: &str = "base.sqlite";
 pub(crate) struct SlotStorage {
     pub bucket: String,
     pub persistence: SnapshotStoreConfig,
+    /// The host's GCS state token.
+    #[serde(default)]
     pub access_token: String,
     /// The host's control-plane token, which lists its actor's log manifests.
     #[serde(default)]
     pub control_plane_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws: Option<AwsSlotAccess>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct AwsSlotAccess {
+    pub region: String,
+    pub credentials: crate::bucket::s3::TemporaryCredentials,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -432,20 +442,27 @@ async fn open(
     control_plane_url: Option<String>,
 ) -> Result<Arc<dyn crate::bucket::SnapshotStore>, Arc<anyhow::Error>> {
     let opened = async {
-        let state = crate::bucket::GcsBucket::for_restore(
-            &storage.bucket,
-            crate::bucket::forwarded_token(storage.access_token.clone()),
-        )
-        .await?;
-        let manifests = manifest_store(&storage, control_plane_url, &state).await?;
-        let store: Arc<dyn crate::bucket::SnapshotStore> =
-            Arc::new(crate::bucket::RapidSnapshots::gcs(
-                &storage.persistence,
-                state.clients(),
-                manifests,
-                CancellationToken::new(),
-                None,
-            )?);
+        let store: Arc<dyn crate::bucket::SnapshotStore> = match &storage.aws {
+            Some(aws) => Arc::new(open_s3(&storage, aws, control_plane_url).await?),
+            None => {
+                let state = crate::bucket::GcsBucket::for_restore(
+                    &storage.bucket,
+                    crate::bucket::forwarded_token(storage.access_token.clone()),
+                )
+                .await?;
+                let archive = Arc::new(crate::bucket::GcsBucket::with_clients(
+                    archive_bucket(&storage)?,
+                    state.clients(),
+                )?);
+                Arc::new(crate::bucket::RapidSnapshots::gcs(
+                    &storage.persistence,
+                    state.clients(),
+                    manifest_store(&storage, control_plane_url, archive).await?,
+                    CancellationToken::new(),
+                    None,
+                )?)
+            }
+        };
         anyhow::Ok(store)
     };
     opened.await.map_err(Arc::new)
@@ -455,22 +472,65 @@ async fn open(
 async fn manifest_store(
     storage: &SlotStorage,
     control_plane_url: Option<String>,
-    state: &crate::bucket::GcsBucket,
+    archive: Arc<dyn crate::bucket::Bucket>,
 ) -> Result<Arc<dyn crate::bucket::ManifestStore>> {
-    if let (Some(url), Some(token)) = (control_plane_url, &storage.control_plane_token) {
-        let client = crate::control_plane::ControlPlaneClient::connect(url, token).await?;
-        return Ok(Arc::new(crate::bucket::ControlPlaneManifests::new(
+    match control_plane(storage, control_plane_url).await? {
+        Some(client) => Ok(Arc::new(crate::bucket::ControlPlaneManifests::new(
             Arc::new(client),
-        )));
+        ))),
+        None => Ok(Arc::new(crate::bucket::ArchiveManifests::new(archive))),
     }
+}
+
+/// Express logs are read through the host's control plane, as the host itself.
+async fn open_s3(
+    storage: &SlotStorage,
+    aws: &AwsSlotAccess,
+    control_plane_url: Option<String>,
+) -> Result<crate::bucket::RapidSnapshots> {
+    use crate::bucket::s3;
+    let client = s3::host::client(
+        &aws.region,
+        aws_credential_types::Credentials::from(&aws.credentials),
+    );
+    let control_plane = Arc::new(
+        control_plane(storage, control_plane_url)
+            .await?
+            .context("S3 slot restores need the host's control plane")?,
+    );
+    s3::express::snapshots(
+        &storage.persistence,
+        Arc::new(crate::bucket::S3Bucket::new(
+            archive_bucket(storage)?,
+            &client,
+        )?),
+        Arc::new(crate::bucket::ControlPlaneManifests::new(
+            control_plane.clone(),
+        )),
+        control_plane,
+        CancellationToken::new(),
+        None,
+    )
+}
+
+async fn control_plane(
+    storage: &SlotStorage,
+    url: Option<String>,
+) -> Result<Option<crate::control_plane::ControlPlaneClient>> {
+    let (Some(url), Some(token)) = (url, &storage.control_plane_token) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        crate::control_plane::ControlPlaneClient::connect(url, token).await?,
+    ))
+}
+
+fn archive_bucket(storage: &SlotStorage) -> Result<&str> {
     let (_, archive) = storage
         .persistence
         .rapid_settings()
-        .context("Rapid persistence required")?;
-    let archive = crate::bucket::GcsBucket::with_clients(archive, state.clients())?;
-    Ok(Arc::new(crate::bucket::ArchiveManifests::new(Arc::new(
-        archive,
-    ))))
+        .context("slot restores need Rapid persistence")?;
+    Ok(archive)
 }
 
 /// Moves the database built in `staged` into the database directory the host made in its slot,

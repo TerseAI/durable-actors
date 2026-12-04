@@ -1,0 +1,8 @@
+storage:
+  provider: gcs
+sandboxNodes:
+  label: sandbox.gke.io/runtime
+  value: gvisor
+  runtimeClass: gvisor
+networkPolicy:
+  ipFamilies: [IPv4, IPv6]

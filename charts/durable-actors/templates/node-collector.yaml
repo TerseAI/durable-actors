@@ -51,9 +51,9 @@ spec:
     spec:
       serviceAccountName: {{ include "actors.nodeCollectorName" . }}
       nodeSelector:
-        sandbox.gke.io/runtime: gvisor
+        {{ .Values.sandboxNodes.label }}: {{ .Values.sandboxNodes.value | quote }}
       tolerations:
-        - {key: sandbox.gke.io/runtime, operator: Equal, value: gvisor, effect: NoSchedule}
+        - {key: {{ .Values.sandboxNodes.label | quote }}, operator: Equal, value: {{ .Values.sandboxNodes.value | quote }}, effect: NoSchedule}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

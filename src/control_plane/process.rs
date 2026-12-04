@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use tracing::{info, warn};
 
 use crate::{
-    bucket::{GcsBucket, RuntimeStorageReader},
+    bucket::RuntimeStorageReader,
     platform_events::{NoPlatformEvents, PlatformEvents, sandboxes::SandboxKill},
     postgres::PostgresDatabase,
     redis_client::{Redis, RedisConfig},
@@ -21,7 +21,10 @@ use crate::{
     },
 };
 
-use super::{ActorJwtVerifier, ControlPlaneService};
+use super::{
+    ActorJwtVerifier, ControlPlaneService,
+    cloud_storage::{CloudStorage, StorageProviderConfig},
+};
 
 pub(crate) const DEFAULT_JWT_ISSUER: &str = "durable-actors-control-plane";
 pub(crate) const DEFAULT_AUTHORITY_AUDIENCE: &str = "durable-actors-authority";
@@ -65,6 +68,7 @@ pub struct ControlPlaneStorageConfig {
     pub postgres_max_connections: usize,
     pub trace_retention: Duration,
     pub analytics: AnalyticsBackend,
+    pub provider: StorageProviderConfig,
     pub bucket: String,
     pub persistence: crate::bucket::SnapshotStoreConfig,
     pub artifact_bucket: String,
@@ -236,8 +240,8 @@ async fn control_plane_routes(
             ),
         ));
     }
-    let authority = Arc::new(GcsBucket::new(&config.storage.bucket).await?);
-    let exports = Arc::new(super::data::Exports::gcs(config.storage.bucket.clone())?);
+    let cloud = CloudStorage::connect(&config.storage).await?;
+    let exports = Arc::new(cloud.exports(&config.storage.bucket)?);
     let registry = Arc::new(super::PostgresAdminRegistry::from_database(
         database.clone(),
     ));
@@ -245,27 +249,18 @@ async fn control_plane_routes(
         config.storage.manifests,
         &config.storage.persistence,
         &database,
-        &authority,
+        &cloud,
         &stop,
     )?;
-    let snapshots = snapshot_store(
-        authority.clone(),
-        &config.storage.persistence,
-        manifests.clone(),
-        stop.clone(),
-    )
-    .await?;
+    let snapshots = cloud
+        .snapshots(&config.storage.persistence, manifests.clone(), stop.clone())
+        .await?;
     let storage = Arc::new(
-        RuntimeStorageReader::new(authority.clone(), Arc::new(crate::clock::SystemClock))?
-            .with_persistence(config.storage.persistence, snapshots)?,
+        RuntimeStorageReader::new(cloud.authority(), Arc::new(crate::clock::SystemClock))?
+            .with_persistence(config.storage.persistence.clone(), snapshots)?,
     );
     let ownerships = Arc::new(crate::ownership::Ownerships::new(
-        ownership_store(
-            config.storage.ownership,
-            &database,
-            authority.clone(),
-            &stop,
-        ),
+        ownership_store(config.storage.ownership, &database, &cloud, &stop)?,
         storage.clone(),
     ));
     if storage.persistence.rapid_settings().is_some() {
@@ -273,13 +268,7 @@ async fn control_plane_routes(
             .clone()
             .start_abandoned_recovery(stop.child_token());
     }
-    let runtime_access = Arc::new(crate::bucket::access::RuntimeAccess::new(
-        crate::bucket::access::BucketLocation::Gcs {
-            artifact_bucket: config.storage.artifact_bucket.clone(),
-            bucket: config.storage.bucket.clone(),
-        },
-        storage.persistence.clone(),
-    )?);
+    let runtime_access = Arc::new(cloud.access(&config.storage, storage.persistence.clone())?);
     let connections = crate::sandbox::connections::HostConnections::new()?;
     let socket_bus = match &redis {
         Some(redis) => super::socket_bus::RedisSocketBus::start(
@@ -386,39 +375,19 @@ async fn control_plane_routes(
     Ok(tonic::service::Routes::from(public_api).add_service(internal_api))
 }
 
-async fn snapshot_store(
-    authority: Arc<GcsBucket>,
-    persistence: &crate::bucket::SnapshotStoreConfig,
-    manifests: Option<Arc<dyn crate::bucket::ManifestStore>>,
-    stop: tokio_util::sync::CancellationToken,
-) -> Result<Arc<dyn crate::bucket::SnapshotStore>> {
-    let Some(manifests) = manifests else {
-        return Ok(Arc::new(crate::bucket::BucketSnapshots(authority)));
-    };
-    crate::bucket::RapidSnapshots::validate_gcs(persistence, authority.clients()).await?;
-    Ok(Arc::new(crate::bucket::RapidSnapshots::gcs(
-        persistence,
-        authority.clients(),
-        manifests,
-        stop,
-        None,
-    )?))
-}
-
 /// The store of a Rapid installation's log manifests, which hosts reach through this control plane.
 fn manifest_store(
     kind: StoreKind,
     persistence: &crate::bucket::SnapshotStoreConfig,
     database: &PostgresDatabase,
-    authority: &GcsBucket,
+    cloud: &CloudStorage,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<Arc<dyn crate::bucket::ManifestStore>>> {
     use crate::bucket::{ArchiveManifests, MovingManifests, PostgresManifests};
     let Some((_, archive)) = persistence.rapid_settings() else {
         return Ok(None);
     };
-    let archive: Arc<dyn crate::bucket::Bucket> =
-        Arc::new(GcsBucket::with_clients(archive, authority.clients())?);
+    let archive = cloud.bucket(archive)?;
     Ok(Some(match kind {
         StoreKind::Bucket => Arc::new(ArchiveManifests::new(archive)),
         StoreKind::Postgres => Arc::new(PostgresManifests::new(database.clone(), archive)),
@@ -596,10 +565,16 @@ fn history_sweep(
         return Ok(None);
     };
     let manifests = (storage.manifests != StoreKind::Bucket).then(|| database.clone());
-    let config =
-        crate::bucket::SweepConfig::new(archive_bucket.clone(), buckets.clone(), |name| {
-            env::var(name).ok()
-        })?;
+    let aws_region = match &storage.provider {
+        StorageProviderConfig::S3 { region, .. } => Some(region.clone()),
+        StorageProviderConfig::Gcs => None,
+    };
+    let config = crate::bucket::SweepConfig::new(
+        archive_bucket.clone(),
+        buckets.clone(),
+        aws_region,
+        |name| env::var(name).ok(),
+    )?;
     Ok(Some(tokio::spawn(crate::bucket::serve_history_sweeper(
         config,
         manifests,
@@ -696,8 +671,10 @@ impl ControlPlaneProcessConfig {
         if let Some(region) = &region {
             crate::placement::validate_region(region)?;
         }
+        let ownership = store_kind(&mut get, "DURABLE_ACTORS_OWNERSHIP_STORE")?;
         let storage = ControlPlaneStorageConfig {
-            ownership: store_kind(&mut get, "DURABLE_ACTORS_OWNERSHIP_STORE")?,
+            provider: StorageProviderConfig::from_lookup(&mut get, ownership, &persistence)?,
+            ownership,
             manifests: store_kind(&mut get, "DURABLE_ACTORS_MANIFEST_STORE")?,
             persistence,
             artifact_bucket,
@@ -761,23 +738,23 @@ fn store_kind(get: &mut impl FnMut(&str) -> Option<String>, name: &str) -> Resul
 fn ownership_store(
     kind: StoreKind,
     database: &PostgresDatabase,
-    authority: Arc<GcsBucket>,
+    cloud: &CloudStorage,
     stop: &tokio_util::sync::CancellationToken,
-) -> Arc<dyn crate::ownership::OwnershipStore> {
+) -> Result<Arc<dyn crate::ownership::OwnershipStore>> {
     use crate::ownership::{BucketOwnership, MovingOwnership, PostgresOwnership};
-    match kind {
-        StoreKind::Bucket => Arc::new(BucketOwnership::new(authority)),
+    Ok(match kind {
+        StoreKind::Bucket => Arc::new(BucketOwnership::new(cloud.ownership_bucket()?)),
         StoreKind::Postgres => Arc::new(PostgresOwnership::new(database.clone())),
         StoreKind::BucketToPostgres => {
             let moving = Arc::new(MovingOwnership::new(
                 PostgresOwnership::new(database.clone()),
-                BucketOwnership::new(authority),
+                BucketOwnership::new(cloud.ownership_bucket()?),
                 Arc::new(crate::clock::SystemClock),
             ));
             moving.clone().start_backfill(stop.child_token());
             moving
         }
-    }
+    })
 }
 
 fn persistence_config(
@@ -1107,6 +1084,8 @@ fn sandbox_backend(
                             "DURABLE_ACTORS_GKE_POD_ANNOTATIONS must be a JSON object of strings",
                         )?
                         .unwrap_or_default(),
+                    storage_provider: get("DURABLE_ACTORS_STORAGE_PROVIDER")
+                        .filter(|provider| provider != "gcs"),
                 }),
                 regions,
             ))

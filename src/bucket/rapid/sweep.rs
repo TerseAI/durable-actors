@@ -19,6 +19,8 @@ pub struct SweepConfig {
     pub min_age: Duration,
     pub interval: Duration,
     pub dry_run: bool,
+    /// Set when the buckets are in S3.
+    pub aws_region: Option<String>,
 }
 
 impl SweepConfig {
@@ -26,6 +28,7 @@ impl SweepConfig {
     pub fn new(
         archive_bucket: String,
         rapid_buckets: Vec<crate::bucket::RapidBucket>,
+        aws_region: Option<String>,
         mut get: impl FnMut(&str) -> Option<String>,
     ) -> Result<Self> {
         let number = |value: Option<String>, name: &str, default: u64| -> Result<u64> {
@@ -54,19 +57,20 @@ impl SweepConfig {
                 .map(|s| s.parse::<bool>())
                 .transpose()?
                 .unwrap_or(true),
+            aws_region,
         })
     }
 }
 
 /// An archive object as a listing describes it.
-pub(super) struct Listed {
+pub(crate) struct Listed {
     pub name: String,
     pub created: SystemTime,
     pub bytes: u64,
 }
 
 #[async_trait]
-pub(super) trait SweepStore: Send + Sync {
+pub(crate) trait SweepStore: Send + Sync {
     /// One page of the archive's objects under `prefix`, after `page`, and the next page's token,
     /// empty after the last.
     async fn page(&self, prefix: &str, page: &str) -> Result<(Vec<Listed>, String)>;
@@ -105,15 +109,14 @@ pub(crate) async fn serve(
         let started = Instant::now();
         let pass = async {
             let store = store
-                .get_or_try_init(|| {
-                    GcsSweep::new(
-                        &config.archive_bucket,
-                        &config.rapid_buckets,
-                        manifests.clone(),
-                    )
-                })
+                .get_or_try_init(|| open(&config, manifests.clone()))
                 .await?;
-            sweep(store, SystemTime::now() - config.min_age, config.dry_run).await
+            sweep(
+                store.as_ref(),
+                SystemTime::now() - config.min_age,
+                config.dry_run,
+            )
+            .await
         };
         let swept = tokio::select! {
             () = &mut shutdown => return Ok(()),
@@ -138,6 +141,19 @@ pub(crate) async fn serve(
             () = tokio::time::sleep(config.interval) => {}
         }
     }
+}
+
+async fn open(
+    config: &SweepConfig,
+    manifests: Option<PostgresDatabase>,
+) -> Result<Box<dyn SweepStore>> {
+    let (archive, placements) = (&config.archive_bucket, &config.rapid_buckets);
+    Ok(match &config.aws_region {
+        Some(region) => Box::new(
+            crate::bucket::s3::sweep::S3Sweep::new(region, archive, placements, manifests).await?,
+        ),
+        None => Box::new(GcsSweep::new(archive, placements, manifests).await?),
+    })
 }
 
 /// One pass over the archive, an actor at a time: its objects are adjacent in the listing.
@@ -351,11 +367,72 @@ fn epoch_of(name: &str) -> Option<u64> {
         .flatten()
 }
 
+/// The archive side of a sweep that every provider shares: its objects and the manifests
+/// PostgreSQL keeps.
+pub(crate) struct History {
+    objects: Arc<dyn Bucket>,
+    manifests: Option<PostgresManifests>,
+}
+
+impl History {
+    pub(crate) fn new(objects: Arc<dyn Bucket>, manifests: Option<PostgresDatabase>) -> Self {
+        Self {
+            manifests: manifests.map(|database| PostgresManifests::new(database, objects.clone())),
+            objects,
+        }
+    }
+
+    pub(crate) async fn kept(&self, actor: &str) -> Result<Vec<Listed>> {
+        let Some(manifests) = &self.manifests else {
+            return Ok(Vec::new());
+        };
+        Ok(manifests
+            .swept(actor)
+            .await?
+            .into_iter()
+            .map(|(name, created, bytes)| Listed {
+                name,
+                created,
+                bytes,
+            })
+            .collect())
+    }
+
+    pub(crate) async fn get(&self, name: &str) -> Result<Option<Payload>> {
+        if let Some(object) = self.objects.get(name).await? {
+            return Ok(Some(object.bytes));
+        }
+        let (Some(manifests), Some(id)) = (&self.manifests, manifests::segment_id(name)) else {
+            return Ok(None);
+        };
+        manifests
+            .get(id)
+            .await?
+            .map(|manifest| crate::payload::encode(&manifest))
+            .transpose()
+    }
+
+    pub(crate) async fn remember(&self, name: &str, bytes: Payload) -> Result<()> {
+        ensure!(
+            replace(self.objects.as_ref(), name, None, bytes).await?,
+            "conflicting sweep journal"
+        );
+        Ok(())
+    }
+
+    /// Drops the kept manifest of a deleted archive key, if PostgreSQL keeps one.
+    pub(crate) async fn forget(&self, name: &str) -> Result<()> {
+        if let (Some(manifests), Some(id)) = (&self.manifests, manifests::segment_id(name)) {
+            manifests.forget(id).await?;
+        }
+        Ok(())
+    }
+}
+
 struct GcsSweep {
     archive: String,
-    manifests: Option<PostgresManifests>,
+    history: History,
     replicas: std::collections::HashSet<String>,
-    objects: super::super::GcsBucket,
     clients: super::super::gcs::GcsClients,
 }
 
@@ -366,19 +443,14 @@ impl GcsSweep {
         manifests: Option<PostgresDatabase>,
     ) -> Result<Self> {
         let objects = super::super::GcsBucket::new(bucket).await?;
-        let archive: Arc<dyn Bucket> = Arc::new(super::super::GcsBucket::with_clients(
-            bucket,
-            objects.clients(),
-        )?);
         Ok(Self {
             archive: format!("projects/_/buckets/{bucket}"),
-            manifests: manifests.map(|database| PostgresManifests::new(database, archive)),
             replicas: placements
                 .iter()
                 .map(|p| format!("projects/_/buckets/{}", p.bucket))
                 .collect(),
             clients: objects.clients(),
-            objects,
+            history: History::new(Arc::new(objects), manifests),
         })
     }
 }
@@ -411,41 +483,15 @@ impl SweepStore for GcsSweep {
     }
 
     async fn kept(&self, actor: &str) -> Result<Vec<Listed>> {
-        let Some(manifests) = &self.manifests else {
-            return Ok(Vec::new());
-        };
-        Ok(manifests
-            .swept(actor)
-            .await?
-            .into_iter()
-            .map(|(name, created, bytes)| Listed {
-                name,
-                created,
-                bytes,
-            })
-            .collect())
+        self.history.kept(actor).await
     }
 
     async fn get(&self, name: &str) -> Result<Option<Payload>> {
-        if let Some(object) = self.objects.get(name).await? {
-            return Ok(Some(object.bytes));
-        }
-        let (Some(manifests), Some(id)) = (&self.manifests, manifests::segment_id(name)) else {
-            return Ok(None);
-        };
-        manifests
-            .get(id)
-            .await?
-            .map(|manifest| crate::payload::encode(&manifest))
-            .transpose()
+        self.history.get(name).await
     }
 
     async fn remember(&self, name: &str, bytes: Payload) -> Result<()> {
-        ensure!(
-            replace(&self.objects, name, None, bytes).await?,
-            "conflicting sweep journal"
-        );
-        Ok(())
+        self.history.remember(name, bytes).await
     }
 
     fn allows_replica(&self, bucket: &str) -> bool {
@@ -474,12 +520,10 @@ impl SweepStore for GcsSweep {
                     || error.status().is_some_and(|s| s.code.name() == "NOT_FOUND") => {}
             Err(error) => return Err(error.into()),
         }
-        if let (None, Some(manifests), Some(id)) =
-            (bucket, &self.manifests, manifests::segment_id(name))
-        {
-            manifests.forget(id).await?;
+        match bucket {
+            None => self.history.forget(name).await,
+            Some(_) => Ok(()),
         }
-        Ok(())
     }
 }
 

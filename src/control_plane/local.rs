@@ -350,6 +350,9 @@ async fn local_storage(options: &DevOptions, directory: &Path) -> Result<LocalSt
     let bucket: Arc<dyn Bucket> = match &location {
         BucketLocation::File { directory } => Arc::new(FileBucket::new(directory.clone())?),
         BucketLocation::Gcs { bucket, .. } => Arc::new(GcsBucket::new(bucket).await?),
+        BucketLocation::S3 { .. } => {
+            anyhow::bail!("local development stores state in GCS or files")
+        }
     };
     let reader = Arc::new(RuntimeStorageReader::new(
         bucket.clone(),

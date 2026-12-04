@@ -90,7 +90,7 @@ helm upgrade --install actors \
 kubectl -n actors rollout status deployment/actors-durable-actors
 ```
 
-The same chart is published at `oci://ghcr.io/terseai/charts/durable-actors`; use that reference with `--version "$VERSION"` if you prefer OCI distribution.
+The same chart is published at `oci://ghcr.io/terseai/charts/durable-actors`; use that reference with `--version "$VERSION"` if you prefer OCI distribution. To run on EKS with S3 instead, add the chart's AWS preset; see [AWS](../charts/durable-actors/README.md#aws).
 
 Point DNS at your ingress controller. With `ingress.enabled: false`, route your HTTPS gateway to `actors-durable-actors.actors.svc.cluster.local:7100`. Configure the controller's WebSocket timeout through `ingress.annotations` or your external gateway configuration. The public origin is required even when the chart does not create ingress.
 

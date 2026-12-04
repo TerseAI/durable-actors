@@ -25,7 +25,8 @@ pub(crate) struct HostStorageConfig {
     pub bucket: BucketLocation,
     pub persistence: super::SnapshotStoreConfig,
     pub region: String,
-    pub tokens: Option<StorageTokens>,
+    #[serde(flatten)]
+    pub access: StorageAccess,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -33,6 +34,11 @@ pub(crate) struct HostStorageConfig {
 pub(crate) enum BucketLocation {
     Gcs {
         bucket: String,
+        artifact_bucket: String,
+    },
+    S3 {
+        bucket: String,
+        region: String,
         artifact_bucket: String,
     },
     File {
@@ -56,6 +62,27 @@ pub(crate) struct StorageTokens {
     pub state: StorageToken,
 }
 
+/// A host's scoped storage credentials. GCS hosts read `tokens`, as hosts always have.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct StorageAccess {
+    pub tokens: Option<StorageTokens>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws: Option<super::s3::TemporaryCredentials>,
+}
+
+impl StorageAccess {
+    pub(crate) fn expires_at_ms(&self) -> Option<u64> {
+        let gcs = self.tokens.as_ref().map(|tokens| {
+            tokens
+                .ownership
+                .expires_at_ms
+                .min(tokens.state.expires_at_ms)
+        });
+        let aws = self.aws.as_ref().map(|aws| aws.expires_at_ms);
+        gcs.into_iter().chain(aws).min()
+    }
+}
+
 impl std::fmt::Debug for StorageToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StorageToken")
@@ -70,6 +97,7 @@ impl std::fmt::Debug for StorageToken {
 pub(crate) struct RuntimeAccess {
     location: BucketLocation,
     token_source: Option<Box<dyn StorageTokenSource>>,
+    aws: Option<super::s3::AwsAccess>,
     persistence: super::SnapshotStoreConfig,
 }
 
@@ -78,26 +106,63 @@ impl RuntimeAccess {
         Ok(Self {
             token_source: match &location {
                 BucketLocation::Gcs { .. } => Some(Box::new(ClientSideTokens::from_environment()?)),
-                BucketLocation::File { .. } => None,
+                BucketLocation::S3 { .. } | BucketLocation::File { .. } => None,
             },
+            aws: None,
             location,
             persistence,
         })
     }
 
+    pub(crate) fn s3(
+        aws: super::s3::AwsAccess,
+        artifact_bucket: String,
+        persistence: super::SnapshotStoreConfig,
+    ) -> Self {
+        Self {
+            location: BucketLocation::S3 {
+                bucket: aws.bucket().into(),
+                region: aws.region().into(),
+                artifact_bucket,
+            },
+            token_source: None,
+            aws: Some(aws),
+            persistence,
+        }
+    }
+
     pub(crate) fn validate_code(&self, code: &crate::bundle::ActorBundle) -> Result<()> {
-        let BucketLocation::Gcs {
-            artifact_bucket, ..
-        } = &self.location
-        else {
-            anyhow::bail!("compiled GCS bundles require GCS storage");
+        let (artifact_bucket, region) = match &self.location {
+            BucketLocation::Gcs {
+                artifact_bucket, ..
+            } => (artifact_bucket, None),
+            BucketLocation::S3 {
+                artifact_bucket,
+                region,
+                ..
+            } => (artifact_bucket, Some(region)),
+            BucketLocation::File { .. } => anyhow::bail!("compiled bundles require cloud storage"),
         };
         ensure!(
-            code.bucket == *artifact_bucket,
+            code.bucket == *artifact_bucket && code.region.as_ref() == region,
             "code artifact belongs to another bucket"
         );
         artifact_prefix(code)?;
         Ok(())
+    }
+
+    /// Signs or fences S3 Express log chunks for `actor`'s host.
+    pub(crate) async fn express_log(
+        &self,
+        actor: &crate::actor::ActorKey,
+        request: super::s3::ExpressLogRequest,
+    ) -> Result<super::s3::ExpressLogReply> {
+        let aws = self
+            .aws
+            .as_ref()
+            .context("Express logs require S3 storage")?;
+        super::s3::express::authorize(&request, actor, &self.persistence)?;
+        aws.express_log(request).await
     }
 
     pub async fn bootstrap(
@@ -110,7 +175,7 @@ impl RuntimeAccess {
             bucket: self.location.clone(),
             persistence: self.persistence.clone(),
             region: region.into(),
-            tokens: self.issue(actor, code_snapshot).await?,
+            access: self.issue(actor, code_snapshot).await?,
         })?)
     }
 
@@ -118,31 +183,49 @@ impl RuntimeAccess {
         &self,
         actor: &crate::actor::ActorKey,
         code_snapshot: Option<&str>,
-    ) -> Result<Option<StorageTokens>> {
-        let BucketLocation::Gcs {
-            bucket,
-            artifact_bucket,
-        } = &self.location
-        else {
-            return Ok(None);
-        };
+    ) -> Result<StorageAccess> {
         let code = code_snapshot
             .map(crate::bundle::ActorBundle::decode)
             .transpose()?;
-        let scopes = scopes(
-            bucket,
-            &self.persistence,
-            Some(artifact_bucket),
-            actor,
-            code.as_ref(),
-        )?;
+        if let Some(code) = &code {
+            self.validate_code(code)?;
+        }
+        match &self.location {
+            BucketLocation::Gcs { bucket, .. } => Ok(StorageAccess {
+                tokens: Some(self.gcs_tokens(bucket, actor, code.as_ref()).await?),
+                aws: None,
+            }),
+            BucketLocation::S3 { .. } => {
+                let aws = self.aws.as_ref().context("AWS credential issuer missing")?;
+                let prefix = code.as_ref().map(artifact_prefix).transpose()?;
+                let artifacts = code
+                    .as_ref()
+                    .zip(prefix.as_deref())
+                    .map(|(code, prefix)| (code.bucket.as_str(), prefix));
+                Ok(StorageAccess {
+                    tokens: None,
+                    aws: Some(aws.issue(actor, &self.persistence, artifacts).await?),
+                })
+            }
+            BucketLocation::File { .. } => Ok(StorageAccess::default()),
+        }
+    }
+
+    async fn gcs_tokens(
+        &self,
+        bucket: &str,
+        actor: &crate::actor::ActorKey,
+        code: Option<&crate::bundle::ActorBundle>,
+    ) -> Result<StorageTokens> {
+        let artifact_bucket = code.map(|code| code.bucket.as_str());
+        let scopes = scopes(bucket, &self.persistence, artifact_bucket, actor, code)?;
         let source = self
             .token_source
             .as_ref()
             .context("storage token issuer missing")?;
         let (ownership, state) =
             tokio::try_join!(source.issue(&scopes.ownership), source.issue(&scopes.state))?;
-        Ok(Some(StorageTokens { ownership, state }))
+        Ok(StorageTokens { ownership, state })
     }
 }
 
@@ -316,8 +399,8 @@ fn state_rules(
             buckets,
             ..
         } => {
+            let logs = super::rapid::log_prefix(actor)?;
             let prefix = super::rapid::object_name(&prefix)?;
-            let logs = prefix.replacen("snapshots-", "logs-", 1);
             std::iter::once(rule(archive_bucket, prefix, snapshots))
                 .chain(buckets.iter().map(|placement| {
                     rule(&placement.bucket, logs.clone(), Permissions::OBJECT_USER)
@@ -335,7 +418,7 @@ fn rule(bucket: &str, prefix: String, permissions: Permissions) -> Rule {
     }
 }
 
-fn artifact_prefix(code: &crate::bundle::ActorBundle) -> Result<String> {
+pub(crate) fn artifact_prefix(code: &crate::bundle::ActorBundle) -> Result<String> {
     let root = format!("{}artifacts/", crate::storage_paths::ROOT);
     let first = code.files.first().context("code artifact is empty")?;
     let relative = first
