@@ -717,6 +717,7 @@ impl ActorExecutor for ControlledExecutor {
                     request_id: invocation.request_id,
                     method: "onMessage".into(),
                     args: Default::default(),
+                    caller: None,
                 },
                 database,
             )
@@ -1295,14 +1296,14 @@ async fn activation_acquires_on_host_without_preparing_a_write() -> Result<()> {
         args: Default::default(),
     };
     assert_eq!(
-        host.invoke_actor(invoke("one"), 7, HostState::Warm, 0.0)
+        host.invoke_actor(invoke("one"), None, 7, HostState::Warm, 0.0)
             .await
             .0?,
         completed(1)
     );
     host.activate().await?;
     assert_eq!(
-        host.invoke_actor(invoke("two"), 7, HostState::Warm, 0.0)
+        host.invoke_actor(invoke("two"), None, 7, HostState::Warm, 0.0)
             .await
             .0?,
         completed(2)
@@ -1396,6 +1397,7 @@ async fn activation_services_immediate_writes_during_hydration() -> Result<()> {
                     method: "read".into(),
                     args: Default::default(),
                 },
+                None,
                 7,
                 HostState::Warm,
                 0.0,
@@ -1536,6 +1538,7 @@ async fn activation_reuses_recovered_bytes_and_publishes_readiness_without_a_wri
                 method: "increment".into(),
                 args: Default::default(),
             },
+            None,
             7,
             HostState::Warm,
             0.0,
@@ -2717,6 +2720,7 @@ async fn background_database_follows_the_owner_epoch_across_activations() -> Res
                 method: method.into(),
                 args: Default::default(),
             },
+            None,
             owner_epoch,
             HostState::Warm,
             0.0,
@@ -2755,6 +2759,7 @@ async fn invoke(host: &ActorHost, request_id: &str) -> Result<ActorExecutionResu
             method: "increment".into(),
             args: Default::default(),
         },
+        None,
         1,
         HostState::Warm,
         0.0,

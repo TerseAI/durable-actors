@@ -66,6 +66,7 @@ fn delegated_tickets_only_allow_published_rpc_methods() {
         subject: "credential-1".into(),
         grant_id: "grant-1".into(),
         expires_at: i64::MAX,
+        metadata: None,
         methods: vec!["increment".into()],
     };
     assert!(authorize_grant(Some(&grant), Some("increment")).is_ok());

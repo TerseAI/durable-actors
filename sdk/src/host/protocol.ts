@@ -88,7 +88,8 @@ function failedReply(code: string, message: string): FailedReply {
 const invokeCommandSchema = z.object({
     type: z.literal("invoke"),
     request_id: actorComponentSchema,
-    method: actorComponentSchema
+    method: actorComponentSchema,
+    caller: z.object({ subject: z.string(), metadata: jsonValueSchema }).optional()
 })
 
 const websocketEventCommandSchema = z.object({

@@ -29,9 +29,12 @@ async fn assignment_returns_invocation_outcomes_without_a_second_host_request() 
         let fixture = Fixture::start(vec![(StatusCode::OK, outcome.clone())]).await?;
         fixture.host.assign_operation.store(true, Ordering::SeqCst);
         let expiry = (super::super::super::auth::unix_seconds()? + 30) * 1000;
-        let session = fixture
-            .admin
-            .issue_session("default".into(), "subject".into(), expiry)?;
+        let session = fixture.admin.issue_session(
+            "default".into(),
+            "subject".into(),
+            expiry,
+            Default::default(),
+        )?;
         let reply: Value = fixture
             .call(
                 &session.token,
@@ -139,6 +142,22 @@ async fn combined_invocation_resolves_and_dispatches_with_a_scoped_host_token() 
 }
 
 #[tokio::test]
+async fn invocations_without_a_request_id_get_one() -> Result<()> {
+    let fixture = Fixture::start(vec![(
+        StatusCode::OK,
+        json!({"type":"completed", "result":null}),
+    )])
+    .await?;
+    let response = fixture
+        .call("api-key", json!({"method":"sendMessage", "args":["hello"]}))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let requests = fixture.host.requests.lock().unwrap();
+    assert!(uuid::Uuid::parse_str(requests[0].1["requestId"].as_str().unwrap()).is_ok());
+    Ok(())
+}
+
+#[tokio::test]
 async fn large_completed_replies_pass_through_with_their_length() -> Result<()> {
     let host_reply = json!({"type":"completed", "result":{"rows":"x".repeat(2 * crate::payload::ARRIVING_BYTES)}});
     let host_length = serde_json::to_vec(&host_reply)?.len();
@@ -204,9 +223,12 @@ async fn combined_invocation_authenticates_and_validates_requests() -> Result<()
     }
     assert_eq!(fixture.host.calls.load(Ordering::SeqCst), 0);
     let expiry = (super::super::super::auth::unix_seconds()? + 30) * 1000;
-    let session = fixture
-        .admin
-        .issue_session("default".into(), "subject".into(), expiry)?;
+    let session = fixture.admin.issue_session(
+        "default".into(),
+        "subject".into(),
+        expiry,
+        Default::default(),
+    )?;
     let response = fixture.call(&session.token, request).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let requests = fixture.host.requests.lock().unwrap();

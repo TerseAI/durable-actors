@@ -1,5 +1,8 @@
 use super::*;
-use crate::{control_plane::ActorJwtVerifier, request_tracking::HostState};
+use crate::{
+    control_plane::{ActorJwtVerifier, ControlPlaneService},
+    request_tracking::HostState,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 
@@ -329,5 +332,160 @@ impl super::super::service::HostProvisioner for PausedProvisioner {
         _: &[String],
     ) -> Result<crate::sandbox::HostTermination> {
         unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn session_sockets_run_calls_renew_and_close_when_the_session_expires() -> Result<()> {
+    use super::super::session::SessionScope;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let issuer = super::super::service::tests::test_issuer()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64;
+    let session_as = |role: &str, subject: &str, actor_id: &str, lifetime_ms: i64| {
+        let scope = SessionScope {
+            actor_name: Some("Room".into()),
+            actor_id: Some(actor_id.into()),
+            metadata: Some(serde_json::json!({"role": role})),
+        };
+        issuer
+            .issue_session("test".into(), subject.into(), now + lifetime_ms, scope)
+            .map(|issued| issued.token)
+    };
+    let session = |subject: &str, actor_id: &str, lifetime_ms: i64| {
+        session_as("editor", subject, actor_id, lifetime_ms)
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let hub = super::super::socket_bus::MemorySocketHub::default();
+    let gateway = test_gateway(&issuer, format!("http://{address}"), &hub)?;
+    let backend = Arc::new(CallBackend::default());
+    let router = gateway.clone().router(backend.clone());
+    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, router).await
+    }));
+    let url = format!("ws://{address}/v1/socket?project=test&actorName=Room&actorId=one");
+    let connect = |token: Option<String>| {
+        let mut request = url.clone().into_client_request().unwrap();
+        let protocols = match token {
+            Some(token) => format!("durable-actors, {token}"),
+            None => "durable-actors".into(),
+        };
+        request
+            .headers_mut()
+            .insert("sec-websocket-protocol", protocols.parse().unwrap());
+        tokio_tungstenite::connect_async(request)
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        assert!(connect(None).await.is_err());
+        assert!(
+            connect(Some(session("ada", "two", 300_000)?))
+                .await
+                .is_err()
+        );
+        let first = session("ada", "one", 300_000)?;
+        let (mut socket, response) = connect(Some(first.clone())).await?;
+        assert_eq!(
+            response.headers()["sec-websocket-protocol"],
+            "durable-actors"
+        );
+        socket
+            .send(UpstreamMessage::Text(
+                r#"{"$call":1,"method":"ping","args":[]}"#.into(),
+            ))
+            .await?;
+        let reply: serde_json::Value =
+            serde_json::from_str(socket.next().await.unwrap()?.to_text()?)?;
+        assert_eq!(
+            reply,
+            serde_json::json!({"$call": 1, "outcome": {"type": "completed", "result": "ping"}})
+        );
+        let renewed = session("ada", "one", 200_000)?;
+        socket
+            .send(UpstreamMessage::Text(
+                serde_json::json!({"$auth": renewed}).to_string().into(),
+            ))
+            .await?;
+        let reply: serde_json::Value =
+            serde_json::from_str(socket.next().await.unwrap()?.to_text()?)?;
+        assert!(reply["$auth"]["expiresAtMs"].as_i64().unwrap() <= now + 200_000);
+        socket
+            .send(UpstreamMessage::Text(
+                r#" {"method":"ping", "$call":"b"}"#.into(),
+            ))
+            .await?;
+        socket.next().await.unwrap()?;
+        assert_eq!(*backend.tokens.lock().unwrap(), vec![first, renewed]);
+        let other_user = session("bob", "one", 300_000)?;
+        socket
+            .send(UpstreamMessage::Text(
+                serde_json::json!({"$auth": other_user}).to_string().into(),
+            ))
+            .await?;
+        assert!(matches!(
+            socket.next().await.transpose()?,
+            Some(UpstreamMessage::Close(Some(frame))) if u16::from(frame.code) == 4003
+        ));
+        let (mut demoted, _) = connect(Some(session("ada", "one", 300_000)?)).await?;
+        demoted
+            .send(UpstreamMessage::Text(
+                serde_json::json!({"$auth": session_as("viewer", "ada", "one", 300_000)?})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        assert!(matches!(
+            demoted.next().await.transpose()?,
+            Some(UpstreamMessage::Close(Some(frame))) if u16::from(frame.code) == 4102
+        ));
+        let (mut expiring, _) = connect(Some(session("ada", "one", 1_500)?)).await?;
+        assert!(matches!(
+            expiring.next().await.transpose()?,
+            Some(UpstreamMessage::Close(Some(frame))) if u16::from(frame.code) == 4101
+        ));
+        anyhow::Ok(())
+    })
+    .await;
+    gateway.connections.stop.cancel();
+    result??;
+    Ok(())
+}
+
+#[derive(Default)]
+struct CallBackend {
+    tokens: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl SocketBackend for CallBackend {
+    fn dispatcher(&self, _: Arc<SocketGateway>, _: u64) -> Arc<dyn SocketDispatcher> {
+        Arc::new(CallDispatcher(self.tokens.clone()))
+    }
+}
+
+struct CallDispatcher(Arc<std::sync::Mutex<Vec<String>>>);
+
+#[async_trait::async_trait]
+impl SocketDispatcher for CallDispatcher {
+    fn ensure_authority(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn dispatch(
+        &self,
+        _: &crate::sockets::browser::SocketAdmission,
+        _: crate::actor::ActorSocketInvocation,
+    ) -> Result<Vec<crate::actor::ActorSocketEffect>> {
+        Ok(vec![])
+    }
+
+    async fn invoke(
+        &self,
+        _: &crate::sockets::browser::SocketAdmission,
+        token: &str,
+        invocation: crate::actor::ActorInvocation,
+    ) -> serde_json::Value {
+        self.0.lock().unwrap().push(token.to_owned());
+        serde_json::json!({"type": "completed", "result": invocation.method})
     }
 }

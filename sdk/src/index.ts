@@ -1,6 +1,7 @@
 /** @module durable-actors */
 export { Actor } from "./actor/actor.js"
 export type { ActorAlarm, ActorAlarmInfo } from "./actor/alarm.js"
+export type { ActorCaller } from "./actor/caller.js"
 export type { ActorResource, ActorResourceContext } from "./actor/resource.js"
 export type { ActorDatabase, SqliteValue } from "./actor/database.js"
 export { Compute } from "./actor/compute.js"

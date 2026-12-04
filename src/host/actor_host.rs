@@ -14,7 +14,8 @@ use tracing::{error, info, warn};
 use crate::actor::{
     ActorDatabase, ActorExecutionResult, ActorExecutor, ActorInvocation, ActorInvocationFailure,
     ActorKey, ActorMethodInvocation, ActorMethodOutcome, ActorSocketEffect, ActorSocketEvent,
-    ActorSocketInvocation, ActorSocketOutcome, ActorSocketPublisher, validate_socket_effects,
+    ActorSocketInvocation, ActorSocketOutcome, ActorSocketPublisher, InvocationCaller,
+    validate_socket_effects,
 };
 use crate::host_leases::WaitingOperation;
 use crate::payload::JsonPayload;
@@ -170,12 +171,13 @@ impl ActorHost {
     pub(crate) async fn invoke_actor(
         &self,
         invocation: ActorInvocation,
+        caller: Option<InvocationCaller>,
         owner_epoch: u64,
         host_state: HostState,
         routing_ms: f64,
     ) -> (Result<ActorExecutionResult>, Option<RequestMetadata>) {
         self.submit_traced(
-            ActorOperation::Method(invocation),
+            ActorOperation::Method(invocation, caller),
             owner_epoch,
             Instant::now(),
             host_state,
@@ -265,7 +267,7 @@ impl ActorHost {
         let tracer = self.traces.as_ref()?.clone();
         let (kind, connection, metadata) = match operation {
             ActorOperation::Activate { .. } => return None,
-            ActorOperation::Method(_) => (RequestKind::Method, None, None),
+            ActorOperation::Method(..) => (RequestKind::Method, None, None),
             ActorOperation::Socket(invocation) => match &invocation.event {
                 ActorSocketEvent::Connect { connection } => (
                     RequestKind::Websocket,
@@ -615,12 +617,15 @@ async fn run_request(
         let ActorOperation::Activate { actor, reply } = request.operation else {
             unreachable!()
         };
-        request.operation = ActorOperation::Method(ActorInvocation {
-            actor: actor.clone(),
-            request_id: "activate".into(),
-            method: "activate".into(),
-            args: Default::default(),
-        });
+        request.operation = ActorOperation::Method(
+            ActorInvocation {
+                actor: actor.clone(),
+                request_id: "activate".into(),
+                method: "activate".into(),
+                args: Default::default(),
+            },
+            None,
+        );
         let result = activate(actor, &executor, &database).await;
         let recovery = match &result {
             Ok(activation) => {
@@ -652,7 +657,7 @@ async fn run_request(
     let _guard = ScopeGuard(scope.clone());
     let prepared = scope
         .prepare(
-            matches!(request.operation, ActorOperation::Method(_)),
+            matches!(request.operation, ActorOperation::Method(..)),
             &mut request.tracker,
         )
         .await;
@@ -751,13 +756,14 @@ async fn execute(
     database: Arc<dyn ActorDatabase>,
 ) -> Result<ActorMethodOutcome> {
     match operation {
-        ActorOperation::Method(invocation) => {
+        ActorOperation::Method(invocation, caller) => {
             executor
                 .invoke(
                     ActorMethodInvocation {
                         request_id: invocation.request_id.clone(),
                         method: invocation.method.clone(),
                         args: invocation.args.clone(),
+                        caller: caller.clone(),
                     },
                     database,
                 )
@@ -940,7 +946,7 @@ enum ActorOperation {
         actor: ActorKey,
         reply: oneshot::Sender<Result<ActorActivation>>,
     },
-    Method(ActorInvocation),
+    Method(ActorInvocation, Option<InvocationCaller>),
     Socket(ActorSocketInvocation),
 }
 
@@ -974,7 +980,7 @@ impl ActorOperation {
                 method: "activate".into(),
                 args: Default::default(),
             }),
-            Self::Method(invocation) => Cow::Borrowed(invocation),
+            Self::Method(invocation, _) => Cow::Borrowed(invocation),
             Self::Socket(invocation) => Cow::Owned(ActorInvocation {
                 request_id: invocation.request_id.clone(),
                 actor: invocation.actor.clone(),
