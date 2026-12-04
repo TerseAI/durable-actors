@@ -18,13 +18,38 @@ export interface ActorConnectionDependencies {
     readonly random?: () => number
 }
 
-export interface ActorConnectionEvents {
-    readonly message: unknown
-    readonly open: undefined
-    readonly close: { readonly code: number; readonly reason: string }
+// Mirrors ActorConnection in actor/socket.ts, which this standalone runtime cannot import.
+export interface ActorConnectionEventMap<Receive = unknown> {
+    readonly open: { readonly type: "open" }
+    readonly message: { readonly type: "message"; readonly data: Receive }
+    readonly close: {
+        readonly type: "close"
+        readonly code: number
+        readonly reason: string
+        readonly wasClean: boolean
+    }
+    readonly error: { readonly type: "error" }
 }
 
-export type ActorConnectionStatus = "connecting" | "open" | "closed"
+export interface ActorConnection<Send = unknown, Receive = Send> extends ActorRpcTransport {
+    /** WebSocket state: 0 connecting, 1 open, 2 closing, 3 closed. */
+    readonly readyState: number
+    /** Sends a message to the actor's `onMessage`, queued until the socket is open. */
+    send(data: Send): void
+    close(code?: number, reason?: string): void
+    addEventListener<Type extends keyof ActorConnectionEventMap<Receive>>(
+        type: Type,
+        listener: (event: ActorConnectionEventMap<Receive>[Type]) => void
+    ): void
+    removeEventListener<Type extends keyof ActorConnectionEventMap<Receive>>(
+        type: Type,
+        listener: (event: ActorConnectionEventMap<Receive>[Type]) => void
+    ): void
+}
+
+const CONNECTING = 0
+const OPEN = 1
+const CLOSED = 3
 
 interface PendingCall {
     readonly resolve: (value: unknown) => void
@@ -37,16 +62,17 @@ interface PendingCall {
  * and actor messages, which the actor handles in the order they are sent. The session is renewed
  * on the open socket 30 seconds before it expires.
  *
- * After a drop it reconnects, unless the gateway closed it with a code from 4000 to 4099.
- * Calls in flight during a drop fail with `outcome_unknown` and are not resent; calls made
- * while disconnected are sent once it reconnects.
+ * Each socket close emits `close`. After a drop it reconnects, with `readyState` back at 0, unless
+ * the gateway closed it with a code from 4000 to 4099, which leaves it at 3. Calls in flight
+ * during a drop fail with `outcome_unknown` and are not resent; calls made while disconnected are
+ * sent once it reconnects.
  */
-export class ActorConnection implements ActorRpcTransport {
-    status: ActorConnectionStatus = "connecting"
+export class SessionConnection implements ActorConnection {
+    readyState = CONNECTING
     private socket: WebSocket | undefined
     private readonly outbox: { frame: string; call?: number }[] = []
     private readonly calls = new Map<number, PendingCall>()
-    private readonly listeners = new Map<keyof ActorConnectionEvents, Set<(value: never) => void>>()
+    private readonly listeners = new Map<keyof ActorConnectionEventMap, Set<(event: never) => void>>()
     private nextCall = 0
     private attempts = 0
     private cancelTimer: (() => void) | undefined
@@ -73,26 +99,31 @@ export class ActorConnection implements ActorRpcTransport {
         void this.connect()
     }
 
-    on<Event extends keyof ActorConnectionEvents>(
-        event: Event,
-        listener: (value: ActorConnectionEvents[Event]) => void
-    ): () => void {
-        const listeners = this.listeners.get(event) ?? new Set()
+    addEventListener<Type extends keyof ActorConnectionEventMap>(
+        type: Type,
+        listener: (event: ActorConnectionEventMap[Type]) => void
+    ): void {
+        const listeners = this.listeners.get(type) ?? new Set()
         listeners.add(listener)
-        this.listeners.set(event, listeners)
-        return () => listeners.delete(listener)
+        this.listeners.set(type, listeners)
     }
 
-    /** Sends a message to the actor's `onMessage`. */
-    send(message: unknown): void {
-        if (this.status === "closed") throw new Error("Actor connection is closed")
-        this.write({ frame: JSON.stringify(message) })
+    removeEventListener<Type extends keyof ActorConnectionEventMap>(
+        type: Type,
+        listener: (event: ActorConnectionEventMap[Type]) => void
+    ): void {
+        this.listeners.get(type)?.delete(listener)
+    }
+
+    send(data: unknown): void {
+        if (this.stopped) throw new Error("Actor connection is closed")
+        this.write({ frame: JSON.stringify(data) })
     }
 
     invoke(actorName: string, actorId: string, method: string, args: readonly unknown[]): Promise<unknown> {
         if (actorName !== this.options.actorName || actorId !== this.options.actorId)
             throw new Error(`This connection is for ${this.options.actorName}/${this.options.actorId}`)
-        if (this.status === "closed") return Promise.reject(new Error("Actor connection is closed"))
+        if (this.stopped) return Promise.reject(new Error("Actor connection is closed"))
         const call = ++this.nextCall
         return new Promise((resolve, reject) => {
             this.calls.set(call, { resolve, reject, sent: false })
@@ -100,17 +131,17 @@ export class ActorConnection implements ActorRpcTransport {
         })
     }
 
-    close(): void {
-        this.stop(1000, "closed by client")
-        this.socket?.close(1000)
+    close(code = 1000, reason = "closed by client"): void {
+        this.stop(code, reason)
+        this.socket?.close(code, reason)
     }
 
     private get stopped(): boolean {
-        return this.status === "closed"
+        return this.readyState === CLOSED
     }
 
     private async connect(): Promise<void> {
-        this.status = "connecting"
+        this.readyState = CONNECTING
         let session: ActorSession
         try {
             session = await this.options.getSession()
@@ -131,19 +162,20 @@ export class ActorConnection implements ActorRpcTransport {
         this.socket = socket
         socket.onopen = () => this.opened(session)
         socket.onmessage = event => this.receive(String(event.data))
-        socket.onclose = event => this.dropped(socket, event.code, event.reason)
+        socket.onerror = () => this.emit("error", { type: "error" })
+        socket.onclose = event => this.dropped(socket, event.code, event.reason, event.wasClean)
     }
 
     private opened(session: ActorSession): void {
-        this.status = "open"
+        this.readyState = OPEN
         this.attempts = 0
         for (const item of this.outbox.splice(0)) this.write(item)
         this.scheduleRenewal(session.expiresAtMs)
-        this.emit("open", undefined)
+        this.emit("open", { type: "open" })
     }
 
     private write(item: { frame: string; call?: number }): void {
-        if (this.status !== "open" || !this.socket) {
+        if (this.readyState !== OPEN || !this.socket) {
             this.outbox.push(item)
             return
         }
@@ -165,7 +197,7 @@ export class ActorConnection implements ActorRpcTransport {
             this.settle(message.$call, message.outcome)
             return
         }
-        this.emit("message", message)
+        this.emit("message", { type: "message", data: message })
     }
 
     private settle(id: number, outcome: unknown): void {
@@ -183,7 +215,7 @@ export class ActorConnection implements ActorRpcTransport {
         }
     }
 
-    private dropped(socket: WebSocket, code: number, reason: string): void {
+    private dropped(socket: WebSocket, code: number, reason: string, wasClean: boolean): void {
         if (socket !== this.socket) return
         this.socket = undefined
         this.cancelTimer?.()
@@ -198,15 +230,15 @@ export class ActorConnection implements ActorRpcTransport {
                     )
                 )
             }
-        if (this.status === "closed") return
-        if (code >= 4000 && code < 4100) return this.stop(code, reason)
-        this.emit("close", { code, reason })
+        if (this.stopped) return
+        if (code >= 4000 && code < 4100) return this.stop(code, reason, wasClean)
+        this.emit("close", { type: "close", code, reason, wasClean })
         if (code >= 4100 && code < 4200) void this.connect()
         else this.retry()
     }
 
     private retry(): void {
-        this.status = "connecting"
+        this.readyState = CONNECTING
         const delayMs = Math.min(10_000, 250 * 2 ** this.attempts++) * (0.8 + 0.4 * this.random())
         this.cancelTimer = this.schedule(() => void this.connect(), delayMs)
     }
@@ -234,25 +266,27 @@ export class ActorConnection implements ActorRpcTransport {
         this.scheduleRenewal(session.expiresAtMs)
     }
 
-    private stop(code: number, reason: string): void {
-        if (this.status === "closed") return
-        this.status = "closed"
+    private stop(code: number, reason: string, wasClean = true): void {
+        if (this.stopped) return
+        this.readyState = CLOSED
         this.cancelTimer?.()
         for (const [id, call] of this.calls)
             call.reject(new ActorInvocationError("unavailable", String(id), `the connection closed: ${reason}`))
         this.calls.clear()
         this.outbox.length = 0
-        this.emit("close", { code, reason })
+        this.emit("close", { type: "close", code, reason, wasClean })
     }
 
-    private emit<Event extends keyof ActorConnectionEvents>(event: Event, value: ActorConnectionEvents[Event]): void {
-        for (const listener of this.listeners.get(event) ?? []) (listener as (value: unknown) => void)(value)
+    private emit<Type extends keyof ActorConnectionEventMap>(type: Type, event: ActorConnectionEventMap[Type]): void {
+        for (const listener of this.listeners.get(type) ?? []) (listener as (event: unknown) => void)(event)
     }
 }
 
 /** Opens a connection to one actor for a browser or another untrusted client. */
-export function connectActor(options: ActorConnectionOptions): ActorConnection {
-    return new ActorConnection(options)
+export function connectActor<Send = unknown, Receive = Send>(
+    options: ActorConnectionOptions
+): ActorConnection<Send, Receive> {
+    return new SessionConnection(options) as ActorConnection<Send, Receive>
 }
 
 function socketUrl(session: ActorSession, options: ActorConnectionOptions): string {
