@@ -44,3 +44,7 @@ The control-plane URL must match that project's actor runtime port. Leave each p
 In each project, run `bun run dev:actors`, wait for `Ready`, then run `bun run dev` in a second terminal. Open the corresponding app port above.
 
 If a file/watch limit disables automatic actor reload, the runtime continues serving requests. Restart `bun run dev:actors` after source changes. You can also opt out of watching with `bun run dev:actors --no-watch`.
+
+## Self-hosting
+
+[Self-host](self-host/) holds the Dockerfile and Compose file that run an actor project on one machine. [Self-host on one machine](../docs/self-hosting-one-machine.md) explains them.

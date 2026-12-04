@@ -66,6 +66,8 @@ Optional `.env` overrides:
 | `DURABLE_ACTORS_PROJECT`    | Current directory                  | Actor project directory                    |
 | `DURABLE_ACTORS_ENTRYPOINT` | Auto-detected | Actor source file, relative to the project; discovers `actors.ts` or `actors.py` in `src/` or the project root |
 | `DURABLE_ACTORS_PYTHON`     | Project `.venv`                    | Python interpreter                         |
+| `DURABLE_ACTORS_LISTEN_ADDRESS` | `127.0.0.1` | Listening IP address; beyond loopback requires `DURABLE_ACTORS_SECRET` |
+| `DURABLE_ACTORS_PUBLIC_URL` | The listening origin | Origin clients reach the server at |
 
 Python projects use the interpreter running the CLI. The `DURABLE_ACTORS_PYTHON` override applies to the Bun CLI and native runtime.
 

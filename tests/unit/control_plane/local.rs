@@ -61,6 +61,8 @@ async fn relative_state_directories_are_absolute_in_host_configuration() -> Resu
         invoke_api_key: None,
         project: cwd.clone(),
         port: 0,
+        listen_address: std::net::Ipv4Addr::LOCALHOST.into(),
+        public_url: None,
         data_dir: Some(relative.into()),
         entrypoint: Some("actors.ts".into()),
         storage: DevStorage::Local,
@@ -162,6 +164,51 @@ fn actor_source_discovery_supports_both_languages_and_project_layouts() -> Resul
     assert_eq!(
         resolve_entrypoint(root.path(), Some("actors.py"))?,
         "actors.py"
+    );
+    Ok(())
+}
+
+#[test]
+fn hosts_reach_a_server_listening_everywhere_through_loopback() {
+    assert_eq!(
+        local_origin("0.0.0.0:7100".parse().unwrap()),
+        "http://127.0.0.1:7100"
+    );
+    assert_eq!(
+        local_origin("[::]:7100".parse().unwrap()),
+        "http://[::1]:7100"
+    );
+    assert_eq!(
+        local_origin("10.0.0.5:7100".parse().unwrap()),
+        "http://10.0.0.5:7100"
+    );
+}
+
+#[tokio::test]
+async fn listening_beyond_loopback_requires_a_secret() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    std::fs::write(project.path().join("actors.ts"), "")?;
+    let options = DevOptions {
+        watch: false,
+        project_id: "default".into(),
+        api_key: None,
+        invoke_api_key: None,
+        project: project.path().into(),
+        port: 0,
+        listen_address: std::net::Ipv4Addr::UNSPECIFIED.into(),
+        public_url: None,
+        data_dir: None,
+        entrypoint: None,
+        storage: DevStorage::Local,
+        host_binary: None,
+        host_ready_timeout_ms: 30_000,
+        ready_fd: None,
+        sdk_host: None,
+    };
+    let error = serve_local(options, async {}).await.unwrap_err();
+    assert!(
+        error.to_string().contains("DURABLE_ACTORS_SECRET"),
+        "{error:#}"
     );
     Ok(())
 }

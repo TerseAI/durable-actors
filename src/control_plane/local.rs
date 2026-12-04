@@ -49,6 +49,16 @@ pub struct DevOptions {
     pub project: PathBuf,
     #[arg(long, env = "DURABLE_ACTORS_PORT", default_value_t = 7100)]
     pub port: u16,
+    /// Address to listen on. Anything beyond loopback requires DURABLE_ACTORS_SECRET.
+    #[arg(
+        long,
+        env = "DURABLE_ACTORS_LISTEN_ADDRESS",
+        default_value = "127.0.0.1"
+    )]
+    pub listen_address: std::net::IpAddr,
+    /// Origin clients reach this server at, for WebSocket and export URLs.
+    #[arg(long, env = "DURABLE_ACTORS_PUBLIC_URL")]
+    pub public_url: Option<String>,
     #[arg(long, env = "DURABLE_ACTORS_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
     #[arg(long, env = "DURABLE_ACTORS_ENTRYPOINT")]
@@ -126,10 +136,23 @@ pub async fn serve_local(
         .clone()
         .unwrap_or_else(|| project.join(".durable-actors"));
     let _lock = prepare_directory(&directory)?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, options.port))
+    ensure!(
+        options.listen_address.is_loopback() || options.api_key.is_some(),
+        "listening beyond loopback requires DURABLE_ACTORS_SECRET"
+    );
+    let listener = TcpListener::bind((options.listen_address, options.port))
         .await
         .context("bind local runtime; use --port to select another port")?;
-    let origin = format!("http://{}", listener.local_addr()?);
+    let origin = local_origin(listener.local_addr()?);
+    options.public_url = options
+        .public_url
+        .as_deref()
+        .map(|url| {
+            super::process::validated_http_url(url, "DURABLE_ACTORS_PUBLIC_URL")
+                .map(|url| url.trim_end_matches('/').to_owned())
+        })
+        .transpose()?;
+    let public_origin = options.public_url.clone().unwrap_or_else(|| origin.clone());
     let storage = local_storage(&options, &directory).await?;
     let abandoned_leases = abandoned_leases(&options, &storage).await?;
     let host_binary = match &options.host_binary {
@@ -179,7 +202,7 @@ pub async fn serve_local(
         anstream::println!(
             "{}",
             styled_local_ready_message(
-                &origin,
+                &public_origin,
                 &directory,
                 &options.project_id,
                 options.api_key.as_deref()
@@ -424,7 +447,8 @@ async fn local_routes(
         crate::sandbox::connections::HostConnections::new()?.client,
         platform_events.clone(),
     )?;
-    let gateway = super::gateway::Gateway::new(&issuer, origin.to_owned(), socket_gateway)?;
+    let public_origin = options.public_url.as_deref().unwrap_or(origin);
+    let gateway = super::gateway::Gateway::new(&issuer, public_origin.to_owned(), socket_gateway)?;
     let mut service = ControlPlaneService::new(
         storage.ownerships.clone(),
         auth,
@@ -485,7 +509,7 @@ async fn local_routes(
             service.clone(),
             Some(Arc::new(super::data::Exports::Local {
                 directory: directory.canonicalize()?.join("exports"),
-                origin: origin.to_owned(),
+                origin: public_origin.to_owned(),
             })),
         ))
         .nest("/node-cache", node_cache);
@@ -560,6 +584,16 @@ fn local_issuer() -> Result<ActorJwtIssuer> {
         "durable-actors-invoke",
         Duration::from_secs(86_400),
     )
+}
+
+/// Where this machine's hosts reach the server: loopback when it listens on every address.
+fn local_origin(address: std::net::SocketAddr) -> String {
+    let ip = match address.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    format!("http://{}", std::net::SocketAddr::new(ip, address.port()))
 }
 
 fn notify_launcher(

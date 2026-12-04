@@ -1,0 +1,20 @@
+services:
+    actors:
+        build: .
+        init: true
+        restart: unless-stopped
+        stop_grace_period: 30s
+        ports:
+            - "7100:7100"
+        environment:
+            DURABLE_ACTORS_LISTEN_ADDRESS: 0.0.0.0
+            DURABLE_ACTORS_PUBLIC_URL: ${DURABLE_ACTORS_PUBLIC_URL:-http://localhost:7100}
+            DURABLE_ACTORS_SECRET: ${DURABLE_ACTORS_SECRET:?Set DURABLE_ACTORS_SECRET in .env}
+            DURABLE_ACTORS_PROJECT_ID: ${DURABLE_ACTORS_PROJECT_ID:-default}
+            DURABLE_ACTORS_DATA_DIR: /data/state
+            DURABLE_ACTORS_CACHE_DIR: /data/runtime
+        volumes:
+            - actor-data:/data
+
+volumes:
+    actor-data:
