@@ -9,7 +9,7 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any
 
-from .actor_base import ActorBase
+from .actor_base import ActorBase, ActorCaller, caller_context
 from .contract import Document, Method, decode, describe_actor, encode
 from .database import ActorAlarmInfo, RuntimeActorContext, actor_database_invocation
 from .socket import Effects, SocketScope, scope_context
@@ -99,6 +99,10 @@ class ActorRuntime:
             not connecting,
         )
         token = scope_context.set(scope)
+        caller = command.get("caller")
+        caller_token = caller_context.set(
+            ActorCaller(caller["subject"], caller.get("metadata")) if caller else None
+        )
         try:
             if not self.definition.reentrant_methods:
                 await self.database.begin()
@@ -169,6 +173,7 @@ class ActorRuntime:
             )
         finally:
             scope.active = False
+            caller_context.reset(caller_token)
             scope_context.reset(token)
 
     def state_updates(self, before: Document, after: Document, command: Document) -> list[Document]:

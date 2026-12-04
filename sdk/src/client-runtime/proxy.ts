@@ -1,5 +1,6 @@
 import { ActorProtocolError, ActorSerializationError, ActorValidationError } from "./errors.js"
 import { isRecord } from "./http.js"
+import type { ActorSession } from "./session.js"
 import {
     authorizationHeaders,
     configuredSettings,
@@ -35,6 +36,20 @@ type SocketAuthorization<Actors extends Record<string, ProxyActor>> = {
     }
 }[keyof Actors & string]
 
+/** One actor a browser may call directly for a few minutes, on behalf of `subject`. */
+type SessionAuthorization<Actors extends Record<string, ProxyActor>> = {
+    [Name in keyof Actors & string]: {
+        readonly actorName: Name
+        readonly actorId: string
+        /** Your user's ID. The actor reads it as `this.caller.subject`. */
+        readonly subject: string
+        /** JSON the actor reads as `this.caller.metadata`, such as the user's role. */
+        readonly metadata?: unknown
+        /** Defaults to 300000 ms, the longest a session lasts; accepts 10000–300000 ms. */
+        readonly ttlMs?: number
+    }
+}[keyof Actors & string]
+
 /** Browser connection URL and admission deadline in Unix milliseconds. Treat the URL as a credential. */
 interface SocketGrant {
     websocketUrl: string
@@ -42,7 +57,7 @@ interface SocketGrant {
     connectByMs: number
 }
 
-/** Issues browser connection URLs from your backend. */
+/** Issues browser connection URLs and actor sessions from your backend. */
 class SocketProxy<Actors extends Record<string, ProxyActor>> {
     private readonly projectId: string
     private readonly origin: string
@@ -62,7 +77,7 @@ class SocketProxy<Actors extends Record<string, ProxyActor>> {
         this.origin = settings.controlPlaneUrl
         this.apiKey = settings.credential
         this.projectId = settings.projectId
-        this.fetchRequest = dependencies.fetch ?? globalThis.fetch
+        this.fetchRequest = dependencies.fetch ?? ((input, init) => globalThis.fetch(input, init))
     }
 
     /**
@@ -91,6 +106,36 @@ class SocketProxy<Actors extends Record<string, ProxyActor>> {
         if (!response.ok) throw new Error(`WebSocket authorization could not be issued (HTTP ${response.status})`)
         return socketGrant(await response.json())
     }
+
+    /**
+     * Call after authenticating the user and checking actor access. Needs the administrative secret.
+     * Return the session to the browser's `connectActor({ getSession })` or `createActorSessionTransport({ getSession })`.
+     */
+    async prepareSession(authorization: SessionAuthorization<Actors>): Promise<ActorSession> {
+        const actorName = validateActorComponent("actor name", authorization.actorName)
+        if (!Object.hasOwn(this.actors, actorName)) throw new Error(`Unknown actor name: ${actorName}`)
+        const ttlMs = authorization.ttlMs ?? 300_000
+        if (!Number.isSafeInteger(ttlMs) || ttlMs < 10_000 || ttlMs > 300_000)
+            throw new Error("Session lifetime must be between ten seconds and five minutes")
+        const response = await this.fetchRequest(
+            `${this.origin}/v1/projects/${encodeURIComponent(this.projectId)}/sessions`,
+            {
+                method: "POST",
+                redirect: "manual",
+                headers: { ...authorizationHeaders(this.apiKey), "content-type": "application/json" },
+                body: JSON.stringify({
+                    subject: authorization.subject,
+                    expiresAtMs: Date.now() + ttlMs,
+                    actorName,
+                    actorId: validateActorComponent("actor ID", authorization.actorId),
+                    metadata: authorization.metadata
+                }),
+                signal: AbortSignal.timeout(this.setupTimeoutMs)
+            }
+        )
+        if (!response.ok) throw new Error(`Actor session could not be issued (HTTP ${response.status})`)
+        return actorSession(await response.json(), this.projectId, this.origin)
+    }
 }
 
 function proxySettings(options: SocketProxyOptions) {
@@ -105,7 +150,14 @@ function proxySettings(options: SocketProxyOptions) {
 }
 
 export { SocketProxy }
-export type { ProxyActor, SocketAuthorization, SocketGrant, SocketProxyDependencies, SocketProxyOptions }
+export type {
+    ProxyActor,
+    SessionAuthorization,
+    SocketAuthorization,
+    SocketGrant,
+    SocketProxyDependencies,
+    SocketProxyOptions
+}
 
 function socketGrant(value: unknown): SocketGrant {
     if (
@@ -123,6 +175,14 @@ function socketGrant(value: unknown): SocketGrant {
         homeRegion: value.homeRegion,
         connectByMs: value.connectByMs as number
     }
+}
+
+function actorSession(value: unknown, projectId: string, controlPlaneUrl: string): ActorSession {
+    if (!isRecord(value) || typeof value.token !== "string" || !Number.isSafeInteger(value.expiresAtMs))
+        throw new ActorProtocolError("invalid actor session response")
+    // The runtime's public URL, which browsers reach even when this backend uses an internal address.
+    const publicUrl = typeof value.controlPlaneUrl === "string" ? value.controlPlaneUrl : controlPlaneUrl
+    return { projectId, controlPlaneUrl: publicUrl, token: value.token, expiresAtMs: value.expiresAtMs as number }
 }
 
 function socketMetadata(value: unknown): unknown {

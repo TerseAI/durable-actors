@@ -292,6 +292,18 @@ class Wire(Actor):
 
 Interleaving changes failure handling for the whole class. A failed call normally rolls back its field and SQLite changes. Once any method in a class uses `@interleave`, no call in that class rolls back, because overlapping calls may already have used the changes.
 
+## Knowing the caller
+
+A browser can call an actor directly with a session your backend issues from `POST /v1/projects/{project_id}/sessions`, narrowed to one actor with `actorName` and `actorId`. A method reads that session's `subject` and `metadata` from `self.caller`, which is `None` for calls from your backend:
+
+```python
+last_reader: str = persisted("")
+
+def get_balance(self) -> int:
+    self.last_reader = self.caller.subject if self.caller else "backend"
+    return self.balance
+```
+
 ## Using SQLite
 
 Each actor has its own SQLite database at `self.db`. `self.db.exec(sql, *bindings)` runs one statement and returns its rows as dictionaries. Here, `deposit` records each deposit in a ledger table:

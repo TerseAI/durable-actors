@@ -110,6 +110,44 @@ pub(super) async fn invoke_from_host(
         .unwrap_or_else(ApiError::into_outcome)
 }
 
+/// Runs a method call a browser made on its socket, authorized like an HTTP call with `token`.
+pub(super) async fn invoke_for_socket(
+    state: &PublicApiState,
+    token: &str,
+    home_region: Option<String>,
+    invocation: &ActorInvocation,
+) -> Value {
+    let outcome = async {
+        invocation.validate().map_err(ApiError::bad_request)?;
+        if invocation.args.text().get().len() > state.invocations.max_invoke_bytes {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                format!(
+                    "arguments exceed {} bytes",
+                    state.invocations.max_invoke_bytes
+                ),
+            ));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}")
+                .parse()
+                .map_err(|_| ApiError::unauthorized("actor session was rejected"))?,
+        );
+        let reply = resolve_and_dispatch(state, &headers, home_region, invocation).await?;
+        let text = reply
+            .text
+            .into_text()
+            .await
+            .map_err(|_| outcome_unknown())?;
+        text.decode().map_err(ApiError::internal)
+    }
+    .await;
+    outcome.unwrap_or_else(ApiError::into_outcome)
+}
+
 async fn resolve_and_dispatch_from_host(
     service: &super::ControlPlaneService,
     invocation: &ActorInvocation,

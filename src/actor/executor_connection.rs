@@ -46,6 +46,15 @@ pub struct ActorMethodInvocation {
     pub method: String,
     #[serde(skip)]
     pub args: ActorArgs,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<InvocationCaller>,
+}
+
+/// Who a session-scoped call runs for: its session's subject and metadata.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct InvocationCaller {
+    pub subject: String,
+    pub metadata: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

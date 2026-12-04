@@ -1054,6 +1054,7 @@ fn invocation(id: &str, method: &str) -> ActorMethodInvocation {
         request_id: id.into(),
         method: method.into(),
         args: Default::default(),
+        caller: None,
     }
 }
 

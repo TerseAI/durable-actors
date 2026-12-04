@@ -9,9 +9,12 @@ use super::{
     auth::{bearer_token, decode_public_keys, unix_seconds},
 };
 use crate::actor::ActorKey;
+use serde_json::Value;
 
 pub(super) const MAX_SESSION_LIFETIME_SECONDS: i64 = 300;
 pub(super) const INVOKE_KEY_SUBJECT: &str = "invoke-api-key";
+// Sessions are JWTs capped at 8 KiB.
+const MAX_SESSION_METADATA_BYTES: usize = 2048;
 
 #[derive(Clone)]
 pub(crate) struct SessionVerifier {
@@ -34,6 +37,20 @@ pub(crate) struct ActorSession {
     pub nbf: i64,
     #[serde(rename = "exp")]
     pub expires_at: i64,
+    #[serde(rename = "actorName", default, skip_serializing_if = "Option::is_none")]
+    pub actor_name: Option<String>,
+    #[serde(rename = "actorId", default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+/// Narrows a session to one actor, and names who it is for.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionScope {
+    pub actor_name: Option<String>,
+    pub actor_id: Option<String>,
+    pub metadata: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +60,18 @@ pub(crate) struct InvocationGrant {
     pub grant_id: String,
     pub expires_at: i64,
     pub methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+impl InvocationGrant {
+    /// The session's subject and metadata, for the actor method it calls. Invoke-key calls have none.
+    pub(crate) fn caller(&self) -> Option<crate::actor::InvocationCaller> {
+        (self.subject != INVOKE_KEY_SUBJECT).then(|| crate::actor::InvocationCaller {
+            subject: self.subject.clone(),
+            metadata: self.metadata.clone().unwrap_or(Value::Null),
+        })
+    }
 }
 
 impl SessionVerifier {
@@ -64,7 +93,20 @@ impl SessionVerifier {
         authorization: &str,
         project_id: &str,
     ) -> Result<ActorSession> {
-        let token = bearer_token(authorization)?;
+        self.verify(bearer_token(authorization)?, project_id)
+    }
+
+    /// Admits a socket, or renews one, for an actor this session covers.
+    pub(crate) fn admit_socket(&self, token: &str, actor: &ActorKey) -> Result<ActorSession> {
+        let session = self.verify(token, &actor.project_id)?;
+        ensure!(
+            session.admits(actor),
+            "actor session does not cover this actor"
+        );
+        Ok(session)
+    }
+
+    fn verify(&self, token: &str, project_id: &str) -> Result<ActorSession> {
         ensure!(token.len() <= 8192, "actor session is too large");
         let header = decode_header(token)?;
         ensure!(
@@ -111,7 +153,7 @@ impl ActorSession {
                 && self.expires_at.saturating_sub(self.iat) <= MAX_SESSION_LIFETIME_SECONDS,
             "invalid actor session lifetime"
         );
-        Ok(())
+        self.validate_scope()
     }
 
     pub(crate) fn invocation(
@@ -124,6 +166,10 @@ impl ActorSession {
             "actor session project mismatch"
         );
         ensure!(
+            self.admits(actor),
+            "actor session does not cover this actor"
+        );
+        ensure!(
             !published_methods.is_empty(),
             "actor has no published RPC methods"
         );
@@ -132,7 +178,40 @@ impl ActorSession {
             grant_id: self.jti,
             expires_at: self.expires_at,
             methods: published_methods,
+            metadata: self.metadata,
         })
+    }
+}
+
+impl ActorSession {
+    fn validate_scope(&self) -> Result<()> {
+        if let Some(name) = &self.actor_name {
+            validate_component("actor name", name, 128)?;
+        }
+        if let Some(id) = &self.actor_id {
+            ensure!(
+                self.actor_name.is_some(),
+                "an actor ID scope needs an actor name"
+            );
+            validate_component("actor ID", id, 255)?;
+        }
+        if let Some(metadata) = &self.metadata {
+            ensure!(
+                metadata.to_string().len() <= MAX_SESSION_METADATA_BYTES,
+                "session metadata exceeds {MAX_SESSION_METADATA_BYTES} bytes"
+            );
+        }
+        Ok(())
+    }
+
+    fn admits(&self, actor: &ActorKey) -> bool {
+        self.actor_name
+            .as_ref()
+            .is_none_or(|name| *name == actor.actor_name)
+            && self
+                .actor_id
+                .as_ref()
+                .is_none_or(|id| *id == actor.actor_id)
     }
 }
 

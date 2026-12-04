@@ -94,7 +94,8 @@ impl ActorHostHttpService {
                     .into_text()
                     .await;
                 }
-                self.execute(invocation, owner_epoch, HostState::Cold, routing_ms)
+                let caller = grant.as_ref().and_then(|grant| grant.caller());
+                self.execute(invocation, caller, owner_epoch, HostState::Cold, routing_ms)
                     .await
                     .body()?
                     .into_text()
@@ -209,6 +210,7 @@ impl ActorHostHttpService {
     async fn execute(
         &self,
         invocation: ActorInvocation,
+        caller: Option<crate::actor::InvocationCaller>,
         owner_epoch: u64,
         host_state: HostState,
         routing_ms: f64,
@@ -216,7 +218,7 @@ impl ActorHostHttpService {
         let request_id = invocation.request_id.clone();
         let (result, metadata) = self
             .host
-            .invoke_actor(invocation, owner_epoch, host_state, routing_ms)
+            .invoke_actor(invocation, caller, owner_epoch, host_state, routing_ms)
             .await;
         let outcome = match result {
             Ok(ActorExecutionResult::Completed { result, effects }) => {
@@ -312,6 +314,7 @@ async fn invoke(
     Ok(service
         .execute(
             invocation,
+            grant.and_then(|grant| grant.caller()),
             request.owner_epoch,
             request.host_state,
             request.routing_ms,

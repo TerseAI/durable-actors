@@ -17,13 +17,15 @@ use super::{
     },
     socket_bus::RedisSocketBus,
     socket_gateway::{EdgeSocketEvent, SocketEventReply, SocketGateway},
-    socket_ticket::SocketTicket,
 };
 use crate::{
-    actor::{ActorKey, ActorSocketEffect, ActorSocketInvocation},
+    actor::{ActorInvocation, ActorKey, ActorSocketEffect, ActorSocketInvocation},
     platform_events::{NoPlatformEvents, PlatformEvents, sockets::SocketEvent},
     redis_client::{Redis, RedisConfig},
-    sockets::{SocketRegistry, browser::SocketDispatcher},
+    sockets::{
+        SocketRegistry,
+        browser::{SocketAdmission, SocketDispatcher},
+    },
 };
 
 /// Holds browser WebSockets and hands their events to the control plane, so control-plane
@@ -144,6 +146,7 @@ impl SocketEdgeConfig {
 #[derive(Clone)]
 struct ControlPlaneBackend {
     http: reqwest::Client,
+    origin: String,
     url: String,
     api_key: Option<String>,
 }
@@ -155,6 +158,7 @@ impl ControlPlaneBackend {
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(2))
                 .build()?,
+            origin: config.control_plane_url.trim_end_matches('/').to_owned(),
             url: format!(
                 "{}/internal/socket-events",
                 config.control_plane_url.trim_end_matches('/')
@@ -192,18 +196,31 @@ impl SocketDispatcher for EdgeSocketDispatcher {
 
     async fn dispatch(
         &self,
-        ticket: &SocketTicket,
+        admission: &SocketAdmission,
         invocation: ActorSocketInvocation,
     ) -> Result<Vec<ActorSocketEffect>> {
         let event = EdgeSocketEvent {
-            home_region: ticket.home_region.clone(),
+            home_region: admission.home_region.clone(),
             invocation,
         };
         let result = self.send(&event).await;
         if let Err(error) = &result {
-            tracing::warn!(actor = %ticket.actor.storage_key().as_str(), error = %format!("{error:#}"), "socket event delivery failed");
+            tracing::warn!(actor = %admission.actor.storage_key().as_str(), error = %format!("{error:#}"), "socket event delivery failed");
         }
         result
+    }
+
+    async fn invoke(
+        &self,
+        admission: &SocketAdmission,
+        token: &str,
+        invocation: ActorInvocation,
+    ) -> serde_json::Value {
+        self.call(admission, token, &invocation)
+            .await
+            .unwrap_or_else(|error| {
+                serde_json::json!({"type": "failed", "code": "outcome_unknown", "message": format!("{error:#}")})
+            })
     }
 
     async fn deliver(
@@ -218,6 +235,44 @@ impl SocketDispatcher for EdgeSocketDispatcher {
 }
 
 impl EdgeSocketDispatcher {
+    /// Calls the control plane's invoke route as the socket's session.
+    async fn call(
+        &self,
+        admission: &SocketAdmission,
+        token: &str,
+        invocation: &ActorInvocation,
+    ) -> Result<serde_json::Value> {
+        let actor = &invocation.actor;
+        let reply: serde_json::Value = self
+            .backend
+            .http
+            .post(format!(
+                "{}/v1/projects/{}/actors/{}/{}/invoke",
+                self.backend.origin, actor.project_id, actor.actor_name, actor.actor_id
+            ))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "requestId": invocation.request_id,
+                "method": invocation.method,
+                "args": invocation.args,
+                "homeRegion": admission.home_region,
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        Ok(match reply {
+            serde_json::Value::Object(mut reply) if reply.contains_key("outcome") => {
+                reply.remove("outcome").unwrap_or_default()
+            }
+            serde_json::Value::Object(mut reply) => {
+                let error = reply.remove("error").unwrap_or_default();
+                serde_json::json!({"type": "failed", "code": error["code"], "message": error["message"]})
+            }
+            _ => anyhow::bail!("invalid invoke reply"),
+        })
+    }
+
     /// Retries only while the event surely did not run: no control plane took the connection,
     /// or one answered that it did not execute it.
     async fn send(&self, event: &EdgeSocketEvent) -> Result<Vec<ActorSocketEffect>> {

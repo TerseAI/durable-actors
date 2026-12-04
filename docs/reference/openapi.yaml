@@ -163,7 +163,7 @@ paths:
             tags: [Sessions]
             summary: Issue a scoped RPC session
             security: [{ ApiKey: [] }]
-            description: Requires the configured administrative secret and an active deployment. The trusted backend must authenticate its caller and check project ACLs first. Sessions authorize all actor types, actor IDs, and published RPC methods in exactly one project. Expiry is capped by the requested absolute deadline, 60 seconds, and the runtime maximum JWT lifetime. Session credentials cannot issue sessions or access administrative APIs or WebSockets.
+            description: Requires the configured administrative secret and an active deployment. The trusted backend must authenticate its caller and check project ACLs first. Sessions authorize published RPC methods in exactly one project, covering all actor types and actor IDs unless `actorName` and `actorId` narrow them. A browser can call `invoke` and `find-actor` with a session; both answer CORS preflights from any origin. A session that covers the actor also opens a session socket at `/v1/socket`, which carries method calls and renewals. An invoked method reads the session's `subject` and `metadata` as its caller. Expiry is capped by the requested absolute deadline, five minutes, and the runtime maximum JWT lifetime. Session credentials cannot issue sessions or access administrative APIs.
             requestBody:
                 required: true
                 content:
@@ -182,6 +182,7 @@ paths:
                                 properties:
                                     token: { type: string }
                                     expiresAtMs: { type: integer, format: int64 }
+                                    controlPlaneUrl: { type: string, format: uri, description: "The runtime's public URL, which browsers use for calls and sockets." }
                 "400": { $ref: "#/components/responses/InvalidRequest" }
                 "401": { $ref: "#/components/responses/Unauthenticated" }
                 "403": { $ref: "#/components/responses/AccessDisabled" }
@@ -899,13 +900,24 @@ paths:
             operationId: openWebSocket
             tags: [WebSockets]
             summary: Open a WebSocket
-            description: Pass websocketUrl from the find-websocket response directly to new WebSocket() before connectByMs. Authorization is checked on connection; accepted sockets remain authorized until they close, including while the actor hibernates. Organization suspensions reject new connections and stop further actor events on existing sockets. Reconnects require a valid ticket.
+            description: >-
+                Opens a socket with either a socket ticket or an actor session.
+                With a ticket, pass websocketUrl from the find-websocket response directly to new WebSocket() before connectByMs; the socket remains authorized until it closes, including while the actor hibernates.
+                With a session, name the actor in the project, actorName and actorId query parameters, and offer the subprotocols durable-actors and the session token; the server selects durable-actors.
+                A session socket carries method calls as {"$call", "method", "args"} frames, answered by {"$call", "outcome"}, and renewals as {"$auth": token} frames for the same subject, answered by {"$auth": {"expiresAtMs"}}.
+                It closes with code 4101 when its session expires without a renewal, 4102 when a renewal changes the session's metadata, and 4003 when a renewal is rejected.
+                Organization suspensions reject new connections and stop further actor events on existing sockets.
             servers:
                 - url: https://{actorHost}
                   variables:
                       actorHost: { default: actor-host.example.com }
             security:
                 - SocketTicket: []
+                - ActorSession: []
+            parameters:
+                - { name: project, in: query, schema: { type: string } }
+                - { name: actorName, in: query, schema: { type: string } }
+                - { name: actorId, in: query, schema: { type: string } }
             responses:
                 "101": { description: WebSocket upgrade accepted. }
                 "400": { $ref: "#/components/responses/UpgradeError" }
@@ -934,7 +946,7 @@ components:
         ActorSession:
             type: http
             scheme: bearer
-            description: Runtime-issued project-scoped session, accepted only for actor RPC discovery.
+            description: Runtime-issued session, optionally scoped to one actor. Accepted for actor discovery, invocation, and session sockets.
         SocketTicket:
             type: apiKey
             in: query
@@ -1485,13 +1497,16 @@ components:
             additionalProperties: false
             required: [subject, expiresAtMs]
             properties:
-                subject: { type: string, minLength: 1, maxLength: 128, description: "Stable opaque credential fingerprint, not a secret." }
+                subject: { type: string, minLength: 1, maxLength: 128, description: "Your user's ID, which the actor reads as its caller's subject. `invoke-api-key` is reserved." }
                 expiresAtMs:
                     {
                         type: integer,
                         format: int64,
                         description: "Absolute authorization deadline in Unix milliseconds. Set this from the start of application authentication, not after it completes."
                     }
+                actorName: { type: string, maxLength: 128, description: "Limits the session to this actor type." }
+                actorId: { type: string, maxLength: 255, description: "Limits the session to this actor. Requires `actorName`." }
+                metadata: { description: "JSON the invoked method reads as its caller's metadata, such as a role. At most 2048 bytes once serialized." }
         FindActorRequest:
             type: object
             additionalProperties: false

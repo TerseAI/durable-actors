@@ -10,7 +10,7 @@ pub use self::{
     executor_connection::{
         ActorExecutor, ActorInterleavedOutcome, ActorMethodInvocation, ActorMethodOutcome,
         ActorSocketConnection, ActorSocketEffect, ActorSocketEvent, ActorSocketInvocation,
-        ActorSocketMessage, ActorSocketOutcome, ActorSocketTagMatch,
+        ActorSocketMessage, ActorSocketOutcome, ActorSocketTagMatch, InvocationCaller,
     },
     protocol::{
         ActorArgs, ActorCall, ActorExecutionResult, ActorInvocation, ActorInvocationFailure,

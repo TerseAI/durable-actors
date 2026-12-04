@@ -112,7 +112,12 @@ impl ActorJwtIssuer {
         project_id: String,
         subject: String,
         deadline_ms: i64,
+        scope: super::session::SessionScope,
     ) -> Result<IssuedActorToken> {
+        ensure!(
+            subject != super::session::INVOKE_KEY_SUBJECT,
+            "session subject {subject} is reserved"
+        );
         let now = unix_millis()? / 1000;
         let expires_at = (deadline_ms / 1000).min(self.session_deadline(now)?);
         let session = super::session::ActorSession {
@@ -125,6 +130,9 @@ impl ActorJwtIssuer {
             iat: now,
             nbf: now,
             expires_at,
+            actor_name: scope.actor_name,
+            actor_id: scope.actor_id,
+            metadata: scope.metadata,
         };
         session.validate(now)?;
         let token = self.sign(&session)?;
@@ -152,6 +160,9 @@ impl ActorJwtIssuer {
             iat: now,
             nbf: now,
             expires_at: self.session_deadline(now)?,
+            actor_name: None,
+            actor_id: None,
+            metadata: None,
         };
         session.validate(now)?;
         Ok(session)
