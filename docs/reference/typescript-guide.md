@@ -265,9 +265,10 @@ export class Reminder extends Actor {
 ```
 
 - `onAlarm` may run for up to 15 minutes.
-- If `onAlarm` throws or does not finish, the runtime retries it up to 6 times with exponential backoff, starting 2 seconds after the first failure. `alarm.isRetry` and `alarm.retryCount` describe the attempt. After the last retry, the alarm is cleared.
+- If `onAlarm` throws, the alarm is cleared and not retried. Catch errors and set a new alarm to try again.
+- If the alarm cannot be delivered, for example because the actor's host is unavailable or the run does not finish within 15 minutes, the runtime retries it up to 6 times with exponential backoff, starting 2 seconds after the first failure. `alarm.isRetry` and `alarm.retryCount` describe the attempt. After the last retry, the alarm is cleared.
 - Setting a new alarm cancels the retries of the previous one.
-- An alarm can run more than once, for example when an attempt times out after its writes were saved. Make `onAlarm` safe to repeat.
+- An alarm can run more than once, for example when a delivery fails after its writes were saved. Make `onAlarm` safe to repeat.
 
 ## Interleaving calls
 

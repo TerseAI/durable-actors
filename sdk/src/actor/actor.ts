@@ -34,7 +34,8 @@ interface Actor<Metadata = JsonValue, Incoming = JsonValue, Outgoing = Incoming,
     ): Promise<void>
     /**
      * Runs when the actor's scheduled alarm becomes due. The alarm is cleared afterward unless this callback sets a new one.
-     * A throwing callback is retried up to 6 times with exponential backoff, starting 2 seconds after the first failure.
+     * A delivery that fails before the callback completes is retried up to 6 times with exponential backoff, starting
+     * 2 seconds after the first failure. A callback that throws is not retried.
      */
     onAlarm?(alarm: ActorAlarmInfo): Promise<void>
 }

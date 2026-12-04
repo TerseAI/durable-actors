@@ -57,9 +57,6 @@ pub(super) async fn invoke_alarm(
         let reply = outcome.text.into_text().await?;
         anyhow::bail!("alarm was not executed: {}", reply.get());
     }
-    if let Some(code) = outcome.failure {
-        anyhow::bail!("onAlarm failed: {code}");
-    }
     Ok(())
 }
 

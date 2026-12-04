@@ -13,6 +13,6 @@ export class Flaky extends Actor {
 
     async onAlarm(alarm: ActorAlarmInfo): Promise<void> {
         this.attempts = [...this.attempts, alarm.retryCount]
-        if (alarm.retryCount < 2) throw new Error("not yet")
+        throw new Error("handler failure")
     }
 }
