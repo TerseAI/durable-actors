@@ -271,7 +271,9 @@ export class Reminder extends Actor {
 
 ## Interleaving calls
 
-An actor runs one call at a time, and a call holds the actor until it finishes, including across an `await`. `@Interleave` lets other calls run while that method awaits.
+An actor runs one call at a time, in the order calls reach it. Method calls, socket events and alarms share one queue, and a call holds the actor until it finishes, including across an `await`. A socket's messages reach `onMessage` in the order the client sent them, each after the previous one finishes. Two clients updating the same state therefore never overlap, and the actor needs no locks or outbox to order their writes.
+
+`@Interleave` lets other calls run while that method awaits.
 
 Add a second actor for wire transfers to `src/actors.ts`:
 

@@ -259,7 +259,9 @@ class Reminder(Actor):
 
 ## Interleaving calls
 
-An actor runs one call at a time by default. Python methods run in a worker thread, and an `@interleave` method does not hold the actor while it runs: other calls can start at any point during it, not only while it waits on I/O. Protect state that overlapping calls share, for example with a `threading.Lock` in an `ephemeral()` field.
+An actor runs one call at a time by default, in the order calls reach it. Method calls, socket events and alarms share one queue, and a socket's messages reach `on_message` in the order the client sent them, each after the previous one finishes. Two clients updating the same state therefore never overlap.
+
+Python methods run in a worker thread, and an `@interleave` method does not hold the actor while it runs: other calls can start at any point during it, not only while it waits on I/O. Protect state that overlapping calls share, for example with a `threading.Lock` in an `ephemeral()` field.
 
 Add a second actor for wire transfers to `src/actors.py`:
 
