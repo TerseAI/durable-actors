@@ -22,11 +22,6 @@ const SocketProxy = class {
 export { createActorStub, createActorTransport, SocketProxy }
 export { createActorSessionTransport } from "./session.js"
 export { connectActor } from "./connection.js"
-export type {
-    ActorConnection,
-    ActorConnectionEvents,
-    ActorConnectionOptions,
-    ActorConnectionStatus
-} from "./connection.js"
+export type { ActorConnection, ActorConnectionEventMap, ActorConnectionOptions } from "./connection.js"
 export { ActorInvocationError, ActorSessionRejectedError } from "./errors.js"
 export type { ActorSession, ActorSessionTransportOptions, ActorSessionTransport } from "./session.js"

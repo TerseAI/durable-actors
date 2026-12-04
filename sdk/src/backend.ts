@@ -40,7 +40,7 @@ export function createActorSessionTransport(options: ActorSessionTransportOption
 }
 export { ActorSessionRejectedError } from "./client-runtime/session.js"
 export { connectActor } from "./client-runtime/connection.js"
-export type { ActorConnection, ActorConnectionEvents, ActorConnectionOptions } from "./client-runtime/connection.js"
+export type { ActorConnectionOptions } from "./client-runtime/connection.js"
 export type { ActorSession, ActorSessionTransportOptions, ActorSessionTransport } from "./client-runtime/session.js"
 export type { DurableActorsClientOptions }
 

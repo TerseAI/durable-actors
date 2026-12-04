@@ -1,15 +1,17 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 
-import { ActorConnection } from "../../src/client-runtime/connection.js"
+import type { ActorConnection } from "../../src/actor/socket.js"
+import { SessionConnection, connectActor } from "../../src/client-runtime/connection.js"
 import { ActorInvocationError, ActorSessionRejectedError } from "../../src/client-runtime/errors.js"
 import type { ActorSession } from "../../src/client-runtime/session.js"
+import type { JsonValue } from "../../src/json.js"
 
 test("calls and messages share one socket opened with the session token", async () => {
     const f = fixture()
     const connection = f.connect()
     const received: unknown[] = []
-    connection.on("message", message => received.push(message))
+    connection.addEventListener("message", event => received.push(event.data))
     const call = connection.invoke("Room", "one", "addStroke", [{ x: 1 }])
     connection.send({ type: "cursor" })
     const socket = await f.opened()
@@ -54,16 +56,16 @@ test("rejected sessions and 4000-range closes stop reconnecting", async () => {
     const connection = f.connect()
     const socket = await f.opened()
     const closes: number[] = []
-    connection.on("close", close => closes.push(close.code))
+    connection.addEventListener("close", close => closes.push(close.code))
     socket.close(4003, "session renewal rejected")
-    assert.equal(connection.status, "closed")
+    assert.equal(connection.readyState, 3)
     assert.deepEqual(closes, [4003])
     assert.equal(f.sockets.length, 1)
 
     const rejected = fixture({ reject: true })
     const refused = rejected.connect()
     await new Promise(resolve => setImmediate(resolve))
-    assert.equal(refused.status, "closed")
+    assert.equal(refused.readyState, 3)
     assert.equal(rejected.sockets.length, 0)
 })
 
@@ -71,7 +73,7 @@ test("closing or reconnecting ignores session requests that finish later", async
     let fail: (error: Error) => void = () => {}
     const sockets: FakeSocket[] = []
     const timers: unknown[] = []
-    const connection = new ActorConnection(
+    const connection = new SessionConnection(
         {
             actorName: "Room",
             actorId: "one",
@@ -93,7 +95,7 @@ test("closing or reconnecting ignores session requests that finish later", async
     connection.close()
     fail(new Error("network down"))
     await new Promise(resolve => setImmediate(resolve))
-    assert.equal(connection.status, "closed")
+    assert.equal(connection.readyState, 3)
     assert.deepEqual([sockets.length, timers.length], [0, 0])
 
     const f = fixture()
@@ -103,7 +105,7 @@ test("closing or reconnecting ignores session requests that finish later", async
     first.close(1006, "dropped")
     await renewal
     assert.deepEqual(first.sent, [])
-    assert.equal(live.status, "connecting")
+    assert.equal(live.readyState, 0)
 })
 
 function fixture(options: { reject?: boolean } = {}) {
@@ -132,7 +134,7 @@ function fixture(options: { reject?: boolean } = {}) {
         sockets,
         timers,
         connect: () =>
-            new ActorConnection(
+            new SessionConnection(
                 { actorName: "Room", actorId: "one", getSession },
                 {
                     WebSocket: Socket as unknown as new (url: string, protocols: string[]) => WebSocket,
@@ -183,6 +185,19 @@ class FakeSocket {
         this.onclose?.({ code, reason })
     }
 }
+
+test("connectActor returns the SDK's ActorConnection", () => {
+    const connection: ActorConnection = connectActor<JsonValue>({
+        actorName: "Room",
+        actorId: "one",
+        getSession: () => new Promise(() => {})
+    })
+    const listener = () => {}
+    connection.addEventListener("open", listener)
+    connection.removeEventListener("open", listener)
+    connection.close()
+    assert.equal(connection.readyState, 3)
+})
 
 function invocationError(code: string) {
     return (error: unknown) => error instanceof ActorInvocationError && error.code === code

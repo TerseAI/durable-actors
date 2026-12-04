@@ -204,12 +204,12 @@ const connection = connectActor({
     actorId: "demo",
     getSession: async () => (await fetch("/api/actor-session?account=demo")).json()
 })
-connection.on("message", message => console.log(message))
+connection.addEventListener("message", event => console.log(event.data))
 const account = actors.BankAccount.get("demo", connection)
 console.log(await account.getBalance())
 ```
 
-The token travels in the `Sec-WebSocket-Protocol` header, not the URL. The actor handles calls and messages in the order the browser sends them, and sees the session's `metadata` as the socket's metadata.
+The connection is the SDK's `ActorConnection`, which follows the WebSocket API: `readyState`, `send`, `close`, and `addEventListener` for `open`, `message`, `close` and `error`. It also carries method calls. The token travels in the `Sec-WebSocket-Protocol` header, not the URL. The actor handles calls and messages in the order the browser sends them, and sees the session's `metadata` as the socket's metadata.
 
 - **Renewal.** 30 seconds before a session expires, the connection gets a new one from `getSession` and sends it on the open socket. A renewal must be for the same subject; one with different metadata closes the socket with code 4102, and the connection reconnects with it.
 - **Expiry.** A socket whose session expires without a renewal closes with code 4101, and the connection reconnects with a new session. To cut off a user, stop issuing their sessions; their access ends within one session lifetime. Throw `ActorSessionRejectedError` from `getSession` to stop reconnecting.
