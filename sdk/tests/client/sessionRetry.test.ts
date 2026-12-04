@@ -37,6 +37,38 @@ test("session renewal updates the credential on the next invocation", async t =>
     assert.deepEqual(f.authorizations, ["Bearer session-1", "Bearer session-2"])
 })
 
+test("the default fetch runs with the global object as its receiver, as browsers require", async t => {
+    const original = globalThis.fetch
+    t.after(() => {
+        globalThis.fetch = original
+    })
+    globalThis.fetch = async function (this: unknown) {
+        if (this !== globalThis) throw new TypeError("Illegal invocation")
+        return Response.json({ outcome: { type: "completed", result: 1 } })
+    } as typeof fetch
+    const client = new HttpActorClient({
+        projectId: "project",
+        controlPlaneUrl: "https://actors.example",
+        apiKey: "key"
+    })
+    assert.equal(await client.invoke("Counter", "one", "increment", []), 1)
+})
+
+test("a session refused for an actor reports the control plane's reason", async t => {
+    const f = fixture(async () =>
+        Response.json(
+            { error: { code: "forbidden", message: "actor session does not cover this actor" } },
+            { status: 403 }
+        )
+    )
+    t.after(() => f.client.dispose())
+    await assert.rejects(f.client.invoke("Counter", "one", "increment", []), (error: ActorInvocationError) => {
+        assert.equal(error.code, "forbidden")
+        assert.equal(error.message, "actor session does not cover this actor")
+        return true
+    })
+})
+
 function fixture(invoke: (attempt: number) => Promise<Response>) {
     let now = 0
     let exchanges = 0

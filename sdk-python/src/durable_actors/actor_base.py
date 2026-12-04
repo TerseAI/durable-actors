@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic
 
 from typing_extensions import TypeVar
@@ -16,6 +18,17 @@ Metadata = TypeVar("Metadata", default=JsonValue)
 Incoming = TypeVar("Incoming", default=JsonValue)
 Outgoing = TypeVar("Outgoing", default=Incoming)
 Tag = TypeVar("Tag", bound=str, default=str)
+
+
+@dataclass(frozen=True)
+class ActorCaller:
+    """Who a call made with a scoped actor session runs for."""
+
+    subject: str
+    metadata: JsonValue
+
+
+caller_context: ContextVar[ActorCaller | None] = ContextVar("actor_caller", default=None)
 
 
 class ActorBase(Generic[Metadata, Incoming, Outgoing, Tag]):
@@ -47,6 +60,11 @@ class ActorBase(Generic[Metadata, Incoming, Outgoing, Tag]):
         from .socket import current_scope
 
         return current_scope(self).actor_id
+
+    @property
+    def caller(self) -> ActorCaller | None:
+        """Who the running method was called for, when the call came with a scoped actor session."""
+        return caller_context.get()
 
     def set_websocket_auto_response(
         self, request: str | None = None, response: str | None = None

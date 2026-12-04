@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util"
 
 import type { ActorDefinition, AnyActor } from "../actor/actor.js"
+import { runWithActorCaller } from "../actor/caller.js"
 import { RuntimeActorContext } from "../actor/context.js"
 import { runWithActorDatabase } from "../actor/database.js"
 import type { ActorIdentity } from "../actor/identity.js"
@@ -125,9 +126,11 @@ class ActorRuntime {
                 instance,
                 this.connections,
                 async () =>
-                    runWithActorDatabase(
-                        instance,
-                        async () => Reflect.apply(method, instance, command.args) as Promise<unknown>
+                    runWithActorDatabase(instance, async () =>
+                        runWithActorCaller(
+                            command.caller,
+                            async () => Reflect.apply(method, instance, command.args) as Promise<unknown>
+                        )
                     ),
                 this.publish,
                 this.schemas

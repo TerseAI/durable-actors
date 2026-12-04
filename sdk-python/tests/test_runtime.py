@@ -340,3 +340,23 @@ async def test_async_actor_persists_results_across_awaits():
     for expected in [6, 7, 8]:
         assert (await runtime.handle(command()))["result"] == expected
     assert runtime.host.fields() == {"count": 8}
+
+
+async def test_scoped_session_calls_see_their_caller():
+    def describe(caller) -> str:
+        return "none" if caller is None else f"{caller.subject}:{caller.metadata}"
+
+    class Canvas(Actor):
+        def who(self) -> str:
+            return describe(self.caller)
+
+    class AsyncCanvas(AsyncActor):
+        async def who(self) -> str:
+            return describe(self.caller)
+
+    caller = {"subject": "user-7", "metadata": {"role": "editor"}}
+    for actor in [Canvas, AsyncCanvas]:
+        runtime = ActorRuntime(actor, Effects())
+        reply = await runtime.handle(command("who", caller=caller))
+        assert reply["result"] == "user-7:{'role': 'editor'}"
+        assert (await runtime.handle(command("who")))["result"] == "none"

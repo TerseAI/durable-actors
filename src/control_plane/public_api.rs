@@ -29,12 +29,17 @@ pub(super) struct PublicApiState {
 
 pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> Router {
     let contracts = super::contract_api::router(admin.clone());
+    let hosts = invocations.host_client();
+    let state = PublicApiState {
+        invocations: invocations.clone(),
+        admin,
+        hosts,
+    };
     let gateway = invocations
         .gateway
         .clone()
-        .map(|gateway| gateway.router(std::sync::Arc::new(invocations.clone())))
+        .map(|gateway| gateway.router(std::sync::Arc::new(state.clone())))
         .unwrap_or_default();
-    let hosts = invocations.host_client();
     let invoke_limit = DefaultBodyLimit::max(invocations.max_invoke_bytes);
     Router::new()
         .route("/openapi.yaml", get(openapi))
@@ -52,7 +57,7 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
         )
         .route(
             "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/invoke",
-            post(super::invocation::invoke).layer(invoke_limit),
+            post(super::invocation::invoke).layer((invoke_limit, browser_cors())),
         )
         .route(
             "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/socket-effects",
@@ -60,7 +65,7 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
         )
         .route(
             "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/find-actor",
-            post(find_actor),
+            post(find_actor).layer(browser_cors()),
         )
         .route(
             "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/find-websocket",
@@ -68,13 +73,22 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
         )
         .route("/internal/socket-events", post(edge_socket_event))
         .layer(DefaultBodyLimit::max(MAX_CONTROL_PLANE_MESSAGE_BYTES))
-        .with_state(PublicApiState {
-            invocations,
-            admin,
-            hosts,
-        })
+        .with_state(state)
         .merge(contracts)
         .merge(gateway)
+}
+
+/// Lets browsers call actors with a session token. Credentials travel in the authorization header, never cookies.
+fn browser_cors() -> tower_http::cors::CorsLayer {
+    tower_http::cors::CorsLayer::new()
+        .allow_origin(tower_http::cors::Any)
+        .allow_methods([axum::http::Method::POST])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static("x-request-id"),
+        ])
+        .max_age(std::time::Duration::from_secs(600))
 }
 
 async fn health(State(state): State<PublicApiState>) -> (StatusCode, &'static str) {
@@ -148,7 +162,16 @@ async fn issue_session(
     let Json(request) = request.map_err(ApiError::json)?;
     let issued = state
         .admin
-        .issue_session(project.clone(), request.subject, request.expires_at_ms)
+        .issue_session(
+            project.clone(),
+            request.subject,
+            request.expires_at_ms,
+            super::session::SessionScope {
+                actor_name: request.actor_name,
+                actor_id: request.actor_id,
+                metadata: request.metadata,
+            },
+        )
         .map_err(ApiError::bad_request)?;
     if state
         .admin
@@ -165,7 +188,11 @@ async fn issue_session(
     }
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({"token":issued.token, "expiresAtMs":issued.expires_at_ms})),
+        Json(serde_json::json!({
+            "token": issued.token,
+            "expiresAtMs": issued.expires_at_ms,
+            "controlPlaneUrl": state.invocations.gateway.as_ref().map(|gateway| &gateway.origin),
+        })),
     )
         .into_response())
 }
@@ -175,6 +202,9 @@ async fn issue_session(
 struct IssueSessionRequest {
     subject: String,
     expires_at_ms: i64,
+    actor_name: Option<String>,
+    actor_id: Option<String>,
+    metadata: Option<serde_json::Value>,
 }
 
 async fn find_websocket(
@@ -452,12 +482,8 @@ pub(super) async fn resolve_actor_target(
                                 ApiError::new(StatusCode::NOT_FOUND, "not_found", "actor not found")
                             })?,
                         )
-                        .map_err(|_| {
-                            ApiError::new(
-                                StatusCode::FORBIDDEN,
-                                "forbidden",
-                                "actor has no published RPC methods",
-                            )
+                        .map_err(|error| {
+                            ApiError::new(StatusCode::FORBIDDEN, "forbidden", error.to_string())
                         })?,
                 )
             }

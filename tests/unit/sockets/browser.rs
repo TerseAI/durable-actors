@@ -11,7 +11,7 @@ fn serve(
     ticket: SocketTicket,
 ) -> axum::response::Response {
     let (response, socket) = upgrade.upgrade(crate::sockets::socket_options()).unwrap();
-    tokio::spawn(async move { run(socket.await.unwrap(), state, ticket).await });
+    tokio::spawn(async move { run(socket.await.unwrap(), state, ticket.into(), None).await });
     response.map(Body::new)
 }
 
@@ -115,7 +115,7 @@ impl SocketDispatcher for Dispatcher {
 
     async fn dispatch(
         &self,
-        _: &SocketTicket,
+        _: &SocketAdmission,
         invocation: ActorSocketInvocation,
     ) -> Result<Vec<ActorSocketEffect>> {
         self.0.send(invocation.event.clone())?;

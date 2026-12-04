@@ -2,6 +2,7 @@
 
 from .actor import Actor as Actor
 from .actor import interleave as interleave
+from .actor_base import ActorCaller as ActorCaller
 from .async_actor import AsyncActor as AsyncActor
 from .async_client import AsyncActorTransport as AsyncActorTransport
 from .async_client import AsyncClient as AsyncClient

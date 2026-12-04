@@ -29,9 +29,12 @@ async fn assignment_returns_invocation_outcomes_without_a_second_host_request() 
         let fixture = Fixture::start(vec![(StatusCode::OK, outcome.clone())]).await?;
         fixture.host.assign_operation.store(true, Ordering::SeqCst);
         let expiry = (super::super::super::auth::unix_seconds()? + 30) * 1000;
-        let session = fixture
-            .admin
-            .issue_session("default".into(), "subject".into(), expiry)?;
+        let session = fixture.admin.issue_session(
+            "default".into(),
+            "subject".into(),
+            expiry,
+            Default::default(),
+        )?;
         let reply: Value = fixture
             .call(
                 &session.token,
@@ -204,9 +207,12 @@ async fn combined_invocation_authenticates_and_validates_requests() -> Result<()
     }
     assert_eq!(fixture.host.calls.load(Ordering::SeqCst), 0);
     let expiry = (super::super::super::auth::unix_seconds()? + 30) * 1000;
-    let session = fixture
-        .admin
-        .issue_session("default".into(), "subject".into(), expiry)?;
+    let session = fixture.admin.issue_session(
+        "default".into(),
+        "subject".into(),
+        expiry,
+        Default::default(),
+    )?;
     let response = fixture.call(&session.token, request).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let requests = fixture.host.requests.lock().unwrap();

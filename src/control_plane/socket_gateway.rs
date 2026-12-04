@@ -1,7 +1,7 @@
 use super::{
+    public_api::PublicApiState,
     service::{ActorTarget, ControlPlaneService},
     socket_bus::SocketBus,
-    socket_ticket::SocketTicket,
 };
 use crate::request_tracking::HostState;
 use crate::{
@@ -10,7 +10,10 @@ use crate::{
         PlatformEvents,
         sockets::{ALIVE_INTERVAL, SocketEvent},
     },
-    sockets::{SocketRegistry, browser::SocketDispatcher},
+    sockets::{
+        SocketRegistry,
+        browser::{SocketAdmission, SocketDispatcher},
+    },
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -266,7 +269,7 @@ impl SocketGateway {
 
 pub(super) struct GatewaySocketDispatcher {
     pub gateway: Arc<SocketGateway>,
-    pub service: ControlPlaneService,
+    pub api: PublicApiState,
     pub generation: u64,
 }
 
@@ -277,17 +280,35 @@ impl SocketDispatcher for GatewaySocketDispatcher {
     }
     async fn dispatch(
         &self,
-        ticket: &SocketTicket,
+        admission: &SocketAdmission,
         invocation: ActorSocketInvocation,
     ) -> Result<Vec<ActorSocketEffect>> {
         let result = self
             .gateway
-            .dispatch(&self.service, ticket.home_region.as_deref(), invocation)
+            .dispatch(
+                &self.api.invocations,
+                admission.home_region.as_deref(),
+                invocation,
+            )
             .await;
         if let Err(error) = &result {
-            tracing::warn!(actor = %ticket.actor.storage_key().as_str(), error = %format!("{error:#}"), "socket event delivery failed");
+            tracing::warn!(actor = %admission.actor.storage_key().as_str(), error = %format!("{error:#}"), "socket event delivery failed");
         }
         result
+    }
+    async fn invoke(
+        &self,
+        admission: &SocketAdmission,
+        token: &str,
+        invocation: crate::actor::ActorInvocation,
+    ) -> serde_json::Value {
+        super::invocation::invoke_for_socket(
+            &self.api,
+            token,
+            admission.home_region.clone(),
+            &invocation,
+        )
+        .await
     }
     async fn deliver(
         &self,
@@ -298,9 +319,10 @@ impl SocketDispatcher for GatewaySocketDispatcher {
         self.gateway.publish(actor, effects);
         Ok(())
     }
-    fn notify(&self, ticket: &SocketTicket, event: &crate::actor::ActorSocketEvent) {
-        self.service
-            .log_committed_socket_message(&ticket.actor, event);
+    fn notify(&self, admission: &SocketAdmission, event: &crate::actor::ActorSocketEvent) {
+        self.api
+            .invocations
+            .log_committed_socket_message(&admission.actor, event);
     }
 }
 
