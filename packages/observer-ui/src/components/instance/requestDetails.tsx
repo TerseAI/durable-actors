@@ -1,7 +1,7 @@
 import { ArrowRight } from "lucide-react"
 
 import { useDrawer } from "../../client/DrawerContext.js"
-import { formatMs, formatMsParts, formatPreciseDateTime } from "../../format.js"
+import { formatMsParts, formatPreciseDateTime } from "../../format.js"
 import { serviceTime } from "../../lib/requestStats.js"
 import { cn } from "../../lib/utils.js"
 import type { RequestOutcome, RequestTrace } from "../../types/Requests.js"
@@ -41,16 +41,20 @@ export function RequestDetails({ call, blocker, onShowLogs }: RequestDetailsProp
 
 function RequestFacts({ call, blocker, onShowLogs }: RequestDetailsProps) {
     const queued = call.queueWaitMs
-    const running = queued === null ? null : serviceTime(call)
-    const queueShare = queued !== null && call.durationMs > 0 ? (queued / call.durationMs) * 100 : 0
+    const routing = call.routingMs
+    const overall = routing + call.durationMs
+    const routingShare = overall > 0 ? (routing / overall) * 100 : 0
+    const queueShare = overall > 0 ? ((queued ?? 0) / overall) * 100 : 0
     return (
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-            <div className="grid grid-cols-3 gap-3">
-                <TimingValue label="Queue" ms={queued} />
-                <TimingValue label="In actor" ms={running} />
-                <TimingValue label="Overall" ms={call.durationMs} />
+            <TimingValue label="Overall" ms={overall} />
+            <div className="mt-3.5 grid grid-cols-3 gap-3">
+                <TimingValue label="Routing & startup" ms={routing} />
+                <TimingValue label="Queue wait" ms={queued} />
+                <TimingValue label={queued === null ? "At host" : "In actor"} ms={queued === null ? call.durationMs : serviceTime(call)} />
             </div>
             <div className="mt-3.5 flex h-2 overflow-hidden rounded-full bg-muted" aria-hidden>
+                {routingShare > 0 && <span className="shrink-0 bg-chart-2" style={{ width: `${routingShare}%` }} />}
                 {queueShare > 0 && <QueueStripes style={{ width: `${queueShare}%` }} />}
                 <span className={cn("min-w-0.5 flex-1", call.outcome === "completed" ? "bg-foreground" : "bg-danger")} />
             </div>
@@ -69,7 +73,6 @@ function RequestFacts({ call, blocker, onShowLogs }: RequestDetailsProps) {
             )}
             <dl className="mt-5 border-t">
                 <Detail label="Request ID" value={call.requestId} mono />
-                <Detail label="Routing" value={formatMs(call.routingMs)} />
                 <Detail label="Kind" value={kindLabels[call.kind]} />
                 <Detail label="Outcome" value={outcomeLabels[call.outcome]} danger={call.outcome !== "completed"} />
                 <Detail label="Actor" value={call.actorName} mono />
