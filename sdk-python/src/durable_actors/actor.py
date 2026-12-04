@@ -89,9 +89,15 @@ class Actor(ActorBase[Metadata, Incoming, Outgoing, Tag]):
         """
         pass
 
-    def on_alarm(self) -> None:
-        """Handle a due alarm. It is cleared afterward unless this hook sets a new one."""
-        pass
+    if not TYPE_CHECKING:
+        # Hidden from type checkers, so an override may take an ActorAlarmInfo or no argument.
+        def on_alarm(self, alarm=None):
+            """Handle a due alarm. It is cleared afterward unless this hook sets a new one.
+
+            A raising hook is retried up to 6 times with exponential backoff, starting 2 seconds
+            after the first failure.
+            """
+            pass
 
     def get_connections(self, tag: Tag | None = None) -> list[ActorSocket[Metadata, Outgoing, Tag]]:
         """Return connected sockets from a synchronous actor method or hook.

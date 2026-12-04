@@ -11,7 +11,7 @@ from typing import Any
 
 from .actor_base import ActorBase
 from .contract import Document, Method, decode, describe_actor, encode
-from .database import RuntimeActorContext, actor_database_invocation
+from .database import ActorAlarmInfo, RuntimeActorContext, actor_database_invocation
 from .socket import Effects, SocketScope, scope_context
 from .sqlite import DatabaseCommitError, DatabaseProxy
 from .threads import run_in_thread
@@ -109,8 +109,9 @@ class ActorRuntime:
                     await invoke_handler(scope, getattr(instance, name), *args)
                 result = None
             elif alarm_event:
+                handler = getattr(instance, name)
                 admit()
-                await invoke_handler(scope, getattr(instance, name))
+                await invoke_handler(scope, handler, *alarm_arguments(handler, command["args"]))
                 result = None
             else:
                 method = self.definition.methods[name]
@@ -221,6 +222,13 @@ class ActorRuntime:
             for name, field in self.definition.fields.items()
             if field.persisted
         }
+
+
+def alarm_arguments(handler: Callable[..., Any], args: list[Document]) -> list[ActorAlarmInfo]:
+    if not inspect.signature(handler).parameters:
+        return []
+    delivery: Document = args[0] if args else {}
+    return [ActorAlarmInfo(bool(delivery.get("isRetry")), int(delivery.get("retryCount", 0)))]
 
 
 async def invoke_handler(

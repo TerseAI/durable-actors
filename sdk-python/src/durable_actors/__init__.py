@@ -17,6 +17,7 @@ from .compute import compute as compute
 from .connection import StateSnapshot as StateSnapshot
 from .connection import StateUpdate as StateUpdate
 from .database import ActorAlarm as ActorAlarm
+from .database import ActorAlarmInfo as ActorAlarmInfo
 from .database import ActorDatabase as ActorDatabase
 from .database import AsyncActorAlarm as AsyncActorAlarm
 from .database import AsyncActorDatabase as AsyncActorDatabase

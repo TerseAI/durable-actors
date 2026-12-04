@@ -237,7 +237,7 @@ Each actor has one alarm. Setting it again replaces the previous timestamp. When
 ```python
 import time
 
-from durable_actors import Actor, persisted
+from durable_actors import Actor, ActorAlarmInfo, persisted
 
 
 class Reminder(Actor):
@@ -246,9 +246,16 @@ class Reminder(Actor):
     def schedule(self, delay_ms: int) -> None:
         self.alarm.set(time.time_ns() // 1_000_000 + delay_ms)
 
-    def on_alarm(self) -> None:
+    def on_alarm(self, alarm: ActorAlarmInfo) -> None:
+        if alarm.retry_count > 3:
+            print("reminder keeps failing")
         self.sent = True
 ```
+
+- `on_alarm` may run for up to 15 minutes. It may also take no argument.
+- If `on_alarm` raises or does not finish, the runtime retries it up to 6 times with exponential backoff, starting 2 seconds after the first failure. `alarm.is_retry` and `alarm.retry_count` describe the attempt. After the last retry, the alarm is cleared.
+- Setting a new alarm cancels the retries of the previous one.
+- An alarm can run more than once, for example when an attempt times out after its writes were saved. Make `on_alarm` safe to repeat.
 
 ## Interleaving calls
 

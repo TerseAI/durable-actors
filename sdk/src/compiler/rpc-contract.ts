@@ -66,8 +66,8 @@ function publicMethods(checker: ts.TypeChecker, actor: ts.ClassDeclaration) {
 function validateAlarmLifecycle(label: string, member: ts.MethodDeclaration): void {
     if (!member.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) || member.asteriskToken)
         throw new ActorDefinitionError(`${label}: lifecycle hook must be async`)
-    if (member.parameters.length !== 0)
-        throw new ActorDefinitionError(`${label}: lifecycle hook must take no arguments`)
+    if (member.parameters.length > 1)
+        throw new ActorDefinitionError(`${label}: lifecycle hook takes at most one argument`)
 }
 
 function isPublicInstance(member: ts.ClassElement): boolean {

@@ -2,7 +2,7 @@ import { actorClient } from "../client/client.js"
 import { ActorDefinitionError } from "../errors.js"
 import type { JsonObject, JsonValue } from "../json.js"
 
-import type { ActorAlarm } from "./alarm.js"
+import type { ActorAlarm, ActorAlarmInfo } from "./alarm.js"
 import type { ActorContext } from "./context.js"
 import { RuntimeActorContext } from "./context.js"
 import type { ActorDatabase } from "./database.js"
@@ -32,8 +32,11 @@ interface Actor<Metadata = JsonValue, Incoming = JsonValue, Outgoing = Incoming,
         reason: string,
         wasClean: boolean
     ): Promise<void>
-    /** Runs when the actor's scheduled alarm becomes due. The alarm is cleared afterward unless this callback sets a new one. */
-    onAlarm?(): Promise<void>
+    /**
+     * Runs when the actor's scheduled alarm becomes due. The alarm is cleared afterward unless this callback sets a new one.
+     * A throwing callback is retried up to 6 times with exponential backoff, starting 2 seconds after the first failure.
+     */
+    onAlarm?(alarm: ActorAlarmInfo): Promise<void>
 }
 
 /**
@@ -222,8 +225,8 @@ function discoverMethods(actorClass: ActorClass, actorName: string): string[] {
             throw new ActorDefinitionError(
                 `actor method ${actorName}.${name} must be async. For a sync helper, use a \`#private\` method or a module-level function.`
             )
-        if (name === "onAlarm" && descriptor.value.length !== 0)
-            throw new ActorDefinitionError(`actor lifecycle hook ${actorName}.onAlarm must take no arguments`)
+        if (name === "onAlarm" && descriptor.value.length > 1)
+            throw new ActorDefinitionError(`actor lifecycle hook ${actorName}.onAlarm takes at most one argument`)
         if (lifecycleMethods.has(name)) return []
         return [name]
     })

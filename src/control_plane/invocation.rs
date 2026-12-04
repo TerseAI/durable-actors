@@ -35,9 +35,13 @@ pub(super) async fn invoke_alarm(
         .context("could not route alarm")?;
     let invocation = ActorInvocation {
         actor: alarm.actor.clone(),
-        request_id: format!("alarm-{}", alarm.revision),
+        // Each attempt has its own ID, or the host would replay the failed attempt's stored result.
+        request_id: format!("alarm-{}-{}", alarm.revision, alarm.retry_count),
         method: "onAlarm".into(),
-        args: ActorArgs::default(),
+        args: ActorArgs::from(vec![serde_json::json!({
+            "isRetry": alarm.retry_count > 0,
+            "retryCount": alarm.retry_count,
+        })]),
     };
     let outcome = dispatch(
         service,
@@ -52,6 +56,9 @@ pub(super) async fn invoke_alarm(
     if !outcome.ran {
         let reply = outcome.text.into_text().await?;
         anyhow::bail!("alarm was not executed: {}", reply.get());
+    }
+    if let Some(code) = outcome.failure {
+        anyhow::bail!("onAlarm failed: {code}");
     }
     Ok(())
 }

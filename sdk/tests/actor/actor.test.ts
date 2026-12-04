@@ -132,3 +132,14 @@ test("onAlarm is a lifecycle hook, not an RPC method", () => {
     // @ts-expect-error lifecycle hooks are not callable through actor references
     assert.equal(reference.onAlarm, undefined)
 })
+
+test("onAlarm takes at most one argument", () => {
+    class AlarmArgumentsProbe extends Actor {
+        // @ts-expect-error onAlarm receives one argument
+        async onAlarm(_alarm: unknown, _extra: unknown): Promise<void> {}
+    }
+    assert.throws(
+        () => registerActorClass(AlarmArgumentsProbe as never, { actorName: "AlarmArgumentsProbe", fields: [] }),
+        /onAlarm takes at most one argument/
+    )
+})

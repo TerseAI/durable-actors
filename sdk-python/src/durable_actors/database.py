@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from functools import partial
 from typing import Protocol
 from weakref import ref
@@ -44,6 +45,16 @@ class ActorDatabase:
         """Execute one statement with positional bindings and return its rows."""
         _require_active_invocation(self._actor)
         return self._storage.exec(sql, *bindings)
+
+
+@dataclass(frozen=True)
+class ActorAlarmInfo:
+    """Describes the delivery that runs `on_alarm`."""
+
+    is_retry: bool
+    """Whether an earlier attempt to deliver this alarm failed."""
+    retry_count: int
+    """How many attempts failed before this one."""
 
 
 class ActorAlarm:
