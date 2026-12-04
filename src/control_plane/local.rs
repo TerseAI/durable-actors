@@ -517,10 +517,11 @@ async fn local_routes(
         )?,
     )
     .await?;
-    let exports = Arc::new(super::data::Exports::Local {
-        directory: directory.canonicalize()?.join("exports"),
-        origin: public_origin.to_owned(),
-    });
+    let exports = Arc::new(super::data::Exports::local(
+        directory.canonicalize()?.join("exports"),
+        origin.to_owned(),
+        public_origin.to_owned(),
+    ));
     let observe = super::inspection::local_router(inspector).merge(super::data::local_router(
         service.clone(),
         Some(exports.clone()),

@@ -47,12 +47,12 @@ pub(super) fn local_router(service: ControlPlaneService, exports: Option<Arc<Exp
 /// Where local hosts upload exports and browsers download them.
 pub(super) fn local_export_router(exports: Option<&Exports>) -> Router {
     match exports {
-        Some(Exports::Local { directory, .. }) => Router::new()
+        Some(Exports::Local(local)) => Router::new()
             .route(
                 "/local-exports/{name}",
                 axum::routing::put(store_local_export).get(read_local_export),
             )
-            .with_state(directory.clone()),
+            .with_state(local.clone()),
         _ => Router::new(),
     }
 }
@@ -63,13 +63,32 @@ pub(super) enum Exports {
         bucket: String,
         signer: google_cloud_auth::signer::Signer,
     },
-    Local {
-        directory: std::path::PathBuf,
-        origin: String,
-    },
+    Local(Arc<LocalExports>),
+}
+
+/// Hosts upload through the server's own address; browsers download through its public one.
+pub(super) struct LocalExports {
+    directory: std::path::PathBuf,
+    upload_origin: String,
+    download_origin: String,
+    /// The route is reachable without the secret, so it takes only uploads it has issued.
+    pending: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Exports {
+    pub(super) fn local(
+        directory: std::path::PathBuf,
+        upload_origin: String,
+        download_origin: String,
+    ) -> Self {
+        Self::Local(Arc::new(LocalExports {
+            directory,
+            upload_origin,
+            download_origin,
+            pending: Default::default(),
+        }))
+    }
+
     pub(super) fn gcs(bucket: String) -> anyhow::Result<Self> {
         Ok(Self::Gcs {
             bucket,
@@ -81,9 +100,12 @@ impl Exports {
     async fn links(&self, actor: &ActorKey) -> anyhow::Result<(String, String)> {
         let name = format!("{}.sqlite", uuid::Uuid::new_v4());
         match self {
-            Self::Local { origin, .. } => {
-                let link = format!("{origin}/local-exports/{name}");
-                Ok((link.clone(), link))
+            Self::Local(local) => {
+                local.pending.lock().unwrap().insert(name.clone());
+                Ok((
+                    format!("{}/local-exports/{name}", local.upload_origin),
+                    format!("{}/local-exports/{name}", local.download_origin),
+                ))
             }
             Self::Gcs { bucket, signer } => {
                 let object = format!("exports/{}/{name}", actor.project_id);
@@ -109,16 +131,24 @@ impl Exports {
 }
 
 async fn store_local_export(
-    State(directory): State<std::path::PathBuf>,
+    State(local): State<Arc<LocalExports>>,
     Path(name): Path<String>,
     body: axum::body::Body,
 ) -> Result<StatusCode, ApiError> {
     use futures_util::TryStreamExt;
-    let path = local_export(&directory, &name)?;
-    tokio::fs::create_dir_all(&directory)
+    if !local.pending.lock().unwrap().remove(&name) {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "export upload not found",
+        ));
+    }
+    let directory = &local.directory;
+    let path = local_export(directory, &name)?;
+    tokio::fs::create_dir_all(directory)
         .await
         .map_err(ApiError::internal)?;
-    remove_expired_exports(&directory).await;
+    remove_expired_exports(directory).await;
     let mut file = tokio::fs::File::create(path)
         .await
         .map_err(ApiError::internal)?;
@@ -131,10 +161,10 @@ async fn store_local_export(
 }
 
 async fn read_local_export(
-    State(directory): State<std::path::PathBuf>,
+    State(local): State<Arc<LocalExports>>,
     Path(name): Path<String>,
 ) -> Result<Response, ApiError> {
-    let file = tokio::fs::File::open(local_export(&directory, &name)?)
+    let file = tokio::fs::File::open(local_export(&local.directory, &name)?)
         .await
         .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "not_found", "export not found"))?;
     let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
@@ -337,3 +367,7 @@ fn file_name(actor: &ActorKey) -> String {
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/control_plane/data.rs"]
+mod tests;
