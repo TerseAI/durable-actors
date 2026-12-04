@@ -206,10 +206,11 @@ impl HostStorage {
         self.ensure_authority()
     }
 
-    pub(super) async fn run_task(&self, task: &crate::actor::BackgroundTask) -> Result<()> {
+    pub(super) async fn run_task(&self, task: &crate::actor::BackgroundTask) -> Result<bool> {
         self.ensure_authority()?;
-        self.observer.run_task(task).await?;
-        self.ensure_authority()
+        let stored = self.observer.run_task(task).await?;
+        self.ensure_authority()?;
+        Ok(stored)
     }
 
     pub(super) async fn cancel_task(&self, id: &str) -> Result<()> {
@@ -298,7 +299,7 @@ impl ActorStorage for HostStorage {
         HostStorage::update_alarm(self, timestamp_ms).await
     }
 
-    async fn run_task(&self, task: &crate::actor::BackgroundTask) -> Result<()> {
+    async fn run_task(&self, task: &crate::actor::BackgroundTask) -> Result<bool> {
         HostStorage::run_task(self, task).await
     }
 

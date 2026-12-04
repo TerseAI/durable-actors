@@ -1633,8 +1633,8 @@ impl ActorStorage for FakeAuthority {
         Ok(())
     }
 
-    async fn run_task(&self, _task: &crate::actor::BackgroundTask) -> Result<()> {
-        Ok(())
+    async fn run_task(&self, _task: &crate::actor::BackgroundTask) -> Result<bool> {
+        Ok(true)
     }
 
     async fn cancel_task(&self, _id: &str) -> Result<()> {

@@ -64,6 +64,9 @@ pub(crate) enum ControlPlaneCommandReply {
     LogManifestPublished {
         stored: bool,
     },
+    TaskStored {
+        stored: bool,
+    },
     LogManifests {
         epochs: Vec<crate::bucket::EpochListing>,
     },

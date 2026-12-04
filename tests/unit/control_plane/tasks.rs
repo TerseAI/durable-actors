@@ -88,7 +88,7 @@ async fn an_actor_holds_a_bounded_number_of_pending_tasks() -> Result<()> {
         store.add(&actor(), &task(&index.to_string()), 100).await?;
     }
 
-    assert!(store.add(&actor(), &task("extra"), 100).await.is_err());
+    assert!(!store.add(&actor(), &task("extra"), 100).await?);
     Ok(())
 }
 

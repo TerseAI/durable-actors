@@ -601,8 +601,8 @@ impl ControlPlaneService {
                 Ok(ControlPlaneCommandReply::Unit)
             }
             ControlPlaneCommand::RunTask { task } => {
-                super::tasks::enqueue(&*self.tasks, &principal.actor, &task).await?;
-                Ok(ControlPlaneCommandReply::Unit)
+                let stored = super::tasks::enqueue(&*self.tasks, &principal.actor, &task).await?;
+                Ok(ControlPlaneCommandReply::TaskStored { stored })
             }
             ControlPlaneCommand::CancelTask { id } => {
                 self.tasks.cancel(&principal.actor, &id).await?;

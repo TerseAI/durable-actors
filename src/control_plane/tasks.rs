@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use rusqlite::{Connection, params};
 use tokio_util::sync::CancellationToken;
@@ -46,16 +46,17 @@ impl Claim for ClaimedTask {
 
 #[async_trait]
 pub(super) trait TaskStore: DueStore<ClaimedTask> {
-    /// Fails when the actor already has [`MAX_PENDING`] tasks.
-    async fn add(&self, actor: &ActorKey, task: &BackgroundTask, run_at_ms: i64) -> Result<()>;
+    /// Whether the task was stored: an actor that already has [`MAX_PENDING`] tasks takes no more.
+    async fn add(&self, actor: &ActorKey, task: &BackgroundTask, run_at_ms: i64) -> Result<bool>;
     async fn cancel(&self, actor: &ActorKey, id: &str) -> Result<()>;
 }
 
+/// Whether the task was stored, which an actor at its pending limit is refused.
 pub(super) async fn enqueue(
     store: &dyn TaskStore,
     actor: &ActorKey,
     task: &BackgroundTask,
-) -> Result<()> {
+) -> Result<bool> {
     task.validate()?;
     let delay_ms = i64::try_from(task.delay_ms).context("background task delay overflow")?;
     let run_at_ms = now_ms()?
@@ -115,7 +116,7 @@ impl PostgresTaskStore {
 
 #[async_trait]
 impl TaskStore for PostgresTaskStore {
-    async fn add(&self, actor: &ActorKey, task: &BackgroundTask, run_at_ms: i64) -> Result<()> {
+    async fn add(&self, actor: &ActorKey, task: &BackgroundTask, run_at_ms: i64) -> Result<bool> {
         let added = self
             .database
             .execute(
@@ -139,7 +140,7 @@ impl TaskStore for PostgresTaskStore {
                 ],
             )
             .await?;
-        ensure_added(added > 0)
+        Ok(added > 0)
     }
 
     async fn cancel(&self, actor: &ActorKey, id: &str) -> Result<()> {
@@ -234,14 +235,6 @@ impl DueStore<ClaimedTask> for PostgresTaskStore {
     }
 }
 
-fn ensure_added(added: bool) -> Result<()> {
-    ensure!(
-        added,
-        "an actor holds at most {MAX_PENDING} pending background tasks"
-    );
-    Ok(())
-}
-
 pub(super) struct SqliteTaskStore(Arc<Mutex<Connection>>);
 
 impl SqliteTaskStore {
@@ -276,7 +269,7 @@ impl SqliteTaskStore {
 
 #[async_trait]
 impl TaskStore for SqliteTaskStore {
-    async fn add(&self, actor: &ActorKey, task: &BackgroundTask, run_at_ms: i64) -> Result<()> {
+    async fn add(&self, actor: &ActorKey, task: &BackgroundTask, run_at_ms: i64) -> Result<bool> {
         let (actor, task) = (actor.clone(), task.clone());
         self.run(move |connection| {
             let added = connection.execute(
@@ -299,7 +292,7 @@ impl TaskStore for SqliteTaskStore {
                     MAX_PENDING as i64
                 ],
             )?;
-            ensure_added(added > 0)
+            Ok(added > 0)
         })
         .await
     }
@@ -403,10 +396,12 @@ struct MemoryTask {
 
 #[async_trait]
 impl TaskStore for MemoryTaskStore {
-    async fn add(&self, actor: &ActorKey, task: &BackgroundTask, run_at_ms: i64) -> Result<()> {
+    async fn add(&self, actor: &ActorKey, task: &BackgroundTask, run_at_ms: i64) -> Result<bool> {
         let mut tasks = self.tasks.lock().unwrap();
         let pending = tasks.keys().filter(|(owner, _)| owner == actor).count();
-        ensure_added(pending < MAX_PENDING)?;
+        if pending >= MAX_PENDING {
+            return Ok(false);
+        }
         tasks.insert(
             (actor.clone(), task.id.clone()),
             MemoryTask {
@@ -417,7 +412,7 @@ impl TaskStore for MemoryTaskStore {
                 retry_count: 0,
             },
         );
-        Ok(())
+        Ok(true)
     }
 
     async fn cancel(&self, actor: &ActorKey, id: &str) -> Result<()> {

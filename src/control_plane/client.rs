@@ -72,20 +72,24 @@ impl ControlPlaneClient {
         }
     }
 
-    pub(crate) async fn run_task(&self, task: &crate::actor::BackgroundTask) -> Result<()> {
-        self.unit(ControlPlaneCommand::RunTask { task: task.clone() })
-            .await
+    /// Whether the control plane stored the task; it refuses one over the actor's pending limit.
+    pub(crate) async fn run_task(&self, task: &crate::actor::BackgroundTask) -> Result<bool> {
+        match self
+            .execute(ControlPlaneCommand::RunTask { task: task.clone() })
+            .await?
+        {
+            ControlPlaneCommandReply::TaskStored { stored } => Ok(stored),
+            _ => anyhow::bail!("unexpected background task reply"),
+        }
     }
 
     pub(crate) async fn cancel_task(&self, id: &str) -> Result<()> {
-        self.unit(ControlPlaneCommand::CancelTask { id: id.to_owned() })
-            .await
-    }
-
-    async fn unit(&self, command: ControlPlaneCommand) -> Result<()> {
-        match self.execute(command).await? {
+        match self
+            .execute(ControlPlaneCommand::CancelTask { id: id.to_owned() })
+            .await?
+        {
             ControlPlaneCommandReply::Unit => Ok(()),
-            _ => anyhow::bail!("unexpected control plane reply"),
+            _ => anyhow::bail!("unexpected background task reply"),
         }
     }
 

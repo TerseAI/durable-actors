@@ -35,7 +35,8 @@ pub(crate) trait ActorStorage: Send + Sync {
     ) -> Result<crate::bucket::RestoredSqlite>;
     async fn get_alarm(&self) -> Result<Option<i64>>;
     async fn update_alarm(&self, timestamp_ms: Option<i64>) -> Result<()>;
-    async fn run_task(&self, task: &crate::actor::BackgroundTask) -> Result<()>;
+    /// Whether the task was stored; an actor at its pending limit is refused.
+    async fn run_task(&self, task: &crate::actor::BackgroundTask) -> Result<bool>;
     async fn cancel_task(&self, id: &str) -> Result<()>;
     fn ensure_authority(&self) -> Result<()>;
     async fn prepare_state_write(
