@@ -253,3 +253,25 @@ async fn fixture(
     let expiry = now + 25;
     Ok((service, admin, expiry, verifier))
 }
+
+#[tokio::test]
+async fn admin_only_routes_need_the_admin_secret() -> Result<()> {
+    let (_service, admin, _expiry, _verifier) = fixture(Some("admin-secret")).await?;
+    let router = super::super::super::public_api::admin_only(
+        axum::Router::new().route("/observe", axum::routing::get(|| async { "data" })),
+        admin,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let observe = format!("http://{}/observe", listener.local_addr()?);
+    let server = tokio::spawn(async { axum::serve(listener, router).await });
+    let client = reqwest::Client::new();
+    assert_eq!(client.get(&observe).send().await?.status(), 401);
+    let authorized = client
+        .get(&observe)
+        .bearer_auth("admin-secret")
+        .send()
+        .await?;
+    assert_eq!(authorized.status(), 200);
+    server.abort();
+    Ok(())
+}
