@@ -45,18 +45,6 @@ pub(crate) struct ActorSession {
     pub metadata: Option<Value>,
 }
 
-/// A revocation covers the session: it was issued before its subject's access to the actor was revoked.
-#[derive(Debug)]
-pub(crate) struct SessionRevoked;
-
-impl std::fmt::Display for SessionRevoked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("actor session was revoked")
-    }
-}
-
-impl std::error::Error for SessionRevoked {}
-
 /// Narrows a session to one actor, and names who it is for.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SessionScope {

@@ -343,12 +343,7 @@ async fn control_plane_routes(
     )
     .with_runtime_access(runtime_access)
     .with_log_manifests(manifests)
-    .with_alarm_store(Arc::new(super::alarms::PostgresAlarmStore::new(
-        database.clone(),
-    )))
-    .with_session_revocations(Arc::new(
-        super::session_revocations::PostgresSessionRevocations::new(database),
-    ));
+    .with_alarm_store(Arc::new(super::alarms::PostgresAlarmStore::new(database)));
     if let Some(redis) = redis {
         service.routes = Arc::new(super::routes::RedisRoutes::new(
             redis,

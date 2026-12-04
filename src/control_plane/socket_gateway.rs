@@ -1,19 +1,18 @@
 use super::{
     public_api::PublicApiState,
     service::{ActorTarget, ControlPlaneService},
-    session::SessionRevoked,
     socket_bus::SocketBus,
 };
 use crate::request_tracking::HostState;
 use crate::{
-    actor::{ActorKey, ActorSocketEffect, ActorSocketEvent, ActorSocketInvocation},
+    actor::{ActorKey, ActorSocketEffect, ActorSocketInvocation},
     platform_events::{
         PlatformEvents,
         sockets::{ALIVE_INTERVAL, SocketEvent},
     },
     sockets::{
         SocketRegistry,
-        browser::{AdmittedSession, SocketAdmission, SocketDispatcher},
+        browser::{SocketAdmission, SocketDispatcher},
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -39,8 +38,6 @@ pub(crate) struct SocketEventRequest {
 pub(crate) struct EdgeSocketEvent {
     #[serde(default)]
     pub home_region: Option<String>,
-    #[serde(default)]
-    pub session: Option<AdmittedSession>,
     pub invocation: ActorSocketInvocation,
 }
 
@@ -49,7 +46,6 @@ pub(crate) struct EdgeSocketEvent {
 pub(crate) enum SocketEventReply {
     Completed { effects: Vec<ActorSocketEffect> },
     NotExecuted,
-    Revoked,
     Failed { message: String },
 }
 
@@ -154,14 +150,8 @@ impl SocketGateway {
         &self,
         service: &ControlPlaneService,
         home_region: Option<&str>,
-        session: Option<&AdmittedSession>,
         invocation: ActorSocketInvocation,
     ) -> Result<Vec<ActorSocketEffect>> {
-        if let (ActorSocketEvent::Connect { .. }, Some(session)) = (&invocation.event, session) {
-            service
-                .ensure_session_current(&invocation.actor, &session.subject, session.issued_at)
-                .await?;
-        }
         let started = Instant::now();
         let retry_deadline = started + super::CONTROL_PLANE_REQUEST_TIMEOUT;
         let mut host_state = HostState::Warm;
@@ -250,7 +240,6 @@ impl SocketGateway {
             match reply {
                 SocketEventReply::Completed { effects } => return Ok(effects),
                 SocketEventReply::NotExecuted => self.invalidate(service, actor, &target).await,
-                SocketEventReply::Revoked => return Err(SessionRevoked.into()),
                 SocketEventReply::Failed { message } => {
                     anyhow::bail!("socket handler failed: {message}")
                 }
@@ -299,13 +288,10 @@ impl SocketDispatcher for GatewaySocketDispatcher {
             .dispatch(
                 &self.api.invocations,
                 admission.home_region.as_deref(),
-                admission.session.as_ref(),
                 invocation,
             )
             .await;
-        if let Err(error) = &result
-            && !error.is::<SessionRevoked>()
-        {
+        if let Err(error) = &result {
             tracing::warn!(actor = %admission.actor.storage_key().as_str(), error = %format!("{error:#}"), "socket event delivery failed");
         }
         result

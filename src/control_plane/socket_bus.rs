@@ -27,7 +27,7 @@ pub(super) trait SocketBus: Send + Sync {
     async fn publish(&self, actor: &ActorKey, effects: Vec<ActorSocketEffect>) -> Result<()>;
     /// Closes the subject's session sockets on every gateway, or every subject's, whose session
     /// was issued before `revoked_before_ms`.
-    async fn revoke_sessions(
+    async fn close_sessions(
         &self,
         actor: &ActorKey,
         subject: Option<&str>,
@@ -89,7 +89,7 @@ impl SocketBus for MemorySocketBus {
         Ok(())
     }
 
-    async fn revoke_sessions(
+    async fn close_sessions(
         &self,
         actor: &ActorKey,
         subject: Option<&str>,
@@ -97,7 +97,7 @@ impl SocketBus for MemorySocketBus {
     ) -> Result<()> {
         for gateway in self.hub.gateways() {
             gateway
-                .revoke_sessions(actor, subject, revoked_before_ms)
+                .close_sessions(actor, subject, revoked_before_ms)
                 .await;
         }
         Ok(())
@@ -175,7 +175,7 @@ enum Envelope {
         /// The sockets the effects are for; `None` when they concern every socket of the actor.
         connection_ids: Option<BTreeSet<String>>,
     },
-    RevokeSessions {
+    CloseSessions {
         actor: ActorKey,
         subject: Option<String>,
         revoked_before_ms: i64,
@@ -453,13 +453,13 @@ impl Shared {
                 key,
                 connection_ids,
             } => self.receive_stored(&actor, &key, connection_ids).await,
-            Envelope::RevokeSessions {
+            Envelope::CloseSessions {
                 actor,
                 subject,
                 revoked_before_ms,
             } => {
                 self.registry
-                    .revoke_sessions(&actor, subject.as_deref(), revoked_before_ms)
+                    .close_sessions(&actor, subject.as_deref(), revoked_before_ms)
                     .await
             }
             Envelope::Question {
@@ -694,13 +694,13 @@ impl SocketBus for RedisSocketBus {
         self.shared.publish_effects(actor, effects).await
     }
 
-    async fn revoke_sessions(
+    async fn close_sessions(
         &self,
         actor: &ActorKey,
         subject: Option<&str>,
         revoked_before_ms: i64,
     ) -> Result<()> {
-        let envelope = Envelope::RevokeSessions {
+        let envelope = Envelope::CloseSessions {
             actor: actor.clone(),
             subject: subject.map(str::to_owned),
             revoked_before_ms,

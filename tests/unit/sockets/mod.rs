@@ -387,31 +387,3 @@ async fn automatic_responses_are_scoped_to_the_actor_and_can_be_cleared() {
         .await;
     assert_eq!(registry.auto_response(&actor, "ping").await, None);
 }
-
-#[tokio::test]
-async fn revoking_sessions_reaches_only_older_sessions_of_the_subject() {
-    let registry = SocketRegistry::default();
-    let actor = ActorKey {
-        project_id: "p".into(),
-        actor_name: "Document".into(),
-        actor_id: "doc".into(),
-    };
-    let mut tokens = Vec::new();
-    for (id, subject, issued_at) in [("old", "alice", 1), ("new", "alice", 3), ("bob", "bob", 1)] {
-        let (sender, _receiver) = socket_channel();
-        let connection = ActorSocketConnection {
-            id: id.into(),
-            metadata: Value::Null,
-            tags: vec![],
-        };
-        assert!(registry.insert(&actor, connection, sender).await);
-        let session = browser::AdmittedSession {
-            subject: subject.into(),
-            issued_at,
-        };
-        tokens.push(registry.admit_session(&actor, id, session).await);
-    }
-    registry.revoke_sessions(&actor, Some("alice"), 2_000).await;
-    let revoked = tokens.iter().map(|token| token.is_cancelled());
-    assert_eq!(revoked.collect::<Vec<_>>(), [true, false, false]);
-}

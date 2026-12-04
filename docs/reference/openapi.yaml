@@ -163,7 +163,7 @@ paths:
             tags: [Sessions]
             summary: Issue a scoped RPC session
             security: [{ ApiKey: [] }]
-            description: Requires the configured administrative secret and an active deployment. The trusted backend must authenticate its caller and check project ACLs first. Sessions authorize published RPC methods in exactly one project, covering all actor types and actor IDs unless `actorName` and `actorId` narrow them. A browser can call `invoke` and `find-actor` with a session; both answer CORS preflights from any origin. A session that covers the actor also opens a session socket at `/v1/socket`, which carries method calls and renewals. An invoked method reads the session's `subject` and `metadata` as its caller. Expiry is capped by the requested absolute deadline, five minutes, and the runtime maximum JWT lifetime. `revoke-sessions` ends a subject's sessions on one actor before they expire. Session credentials cannot issue sessions or access administrative APIs.
+            description: Requires the configured administrative secret and an active deployment. The trusted backend must authenticate its caller and check project ACLs first. Sessions authorize published RPC methods in exactly one project, covering all actor types and actor IDs unless `actorName` and `actorId` narrow them. A browser can call `invoke` and `find-actor` with a session; both answer CORS preflights from any origin. A session that covers the actor also opens a session socket at `/v1/socket`, which carries method calls and renewals. An invoked method reads the session's `subject` and `metadata` as its caller. Expiry is capped by the requested absolute deadline, five minutes, and the runtime maximum JWT lifetime. Session credentials cannot issue sessions or access administrative APIs.
             requestBody:
                 required: true
                 content:
@@ -197,9 +197,9 @@ paths:
         post:
             operationId: revokeActorSessions
             tags: [Sessions]
-            summary: Revoke a subject's sessions on an actor
+            summary: Close a subject's session sockets on an actor
             security: [{ ApiKey: [] }]
-            description: Requires the administrative secret. Refuses the subject's sessions on this actor, or every subject's when `subject` is omitted, issued before `revokedBeforeMs`. Calls with them fail with 401 and code `session_revoked`, and their session sockets close with code 4004. Sessions issued after the reply, which takes up to about 1.5 seconds, work.
+            description: Requires the administrative secret. Closes the actor's session sockets opened with the subject's sessions, or every subject's when `subject` is omitted, issued before `revokedBeforeMs`, with code 4004. Sessions already issued stay valid until they expire.
             requestBody:
                 required: true
                 content:
@@ -211,7 +211,7 @@ paths:
                                 subject: { type: string, minLength: 1 }
             responses:
                 "200":
-                    description: Sessions issued before `revokedBeforeMs` are refused on the actor.
+                    description: Sockets of sessions issued before `revokedBeforeMs` are closing.
                     content:
                         application/json:
                             schema:
@@ -938,7 +938,7 @@ paths:
                 With a ticket, pass websocketUrl from the find-websocket response directly to new WebSocket() before connectByMs; the socket remains authorized until it closes, including while the actor hibernates.
                 With a session, name the actor in the project, actorName and actorId query parameters, and offer the subprotocols durable-actors and the session token; the server selects durable-actors.
                 A session socket carries method calls as {"$call", "method", "args"} frames, answered by {"$call", "outcome"}, and renewals as {"$auth": token} frames for the same subject, answered by {"$auth": {"expiresAtMs"}}.
-                It closes with code 4101 when its session expires without a renewal, 4102 when a renewal changes the session's metadata, 4003 when a renewal is rejected, and 4004 when its session is revoked.
+                It closes with code 4101 when its session expires without a renewal, 4102 when a renewal changes the session's metadata, 4003 when a renewal is rejected, and 4004 when its sessions are revoked.
                 Organization suspensions reject new connections and stop further actor events on existing sockets.
             servers:
                 - url: https://{actorHost}

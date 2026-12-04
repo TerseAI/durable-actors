@@ -357,48 +357,32 @@ async fn sessions_cannot_use_the_reserved_invoke_key_subject() -> Result<()> {
 }
 
 #[tokio::test]
-async fn revoked_sessions_are_refused_and_later_sessions_work() -> Result<()> {
-    let (service, admin, expiry, _verifier) = fixture(Some("admin-secret")).await?;
+async fn revoking_sessions_needs_the_admin_secret() -> Result<()> {
+    let (service, admin, _expiry, _verifier) = fixture(Some("admin-secret")).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let origin = format!("http://{}", listener.local_addr()?);
+    let url = format!(
+        "http://{}/v1/projects/default/actors/ChatRoom/room/revoke-sessions",
+        listener.local_addr()?
+    );
     let router = super::super::super::public_api::router(service, admin);
     let server = tokio::spawn(async { axum::serve(listener, router).await });
     let client = reqwest::Client::new();
-    let post = async |path: &str, token: &str, body: Value| -> Result<reqwest::Response> {
-        let url = format!("{origin}/v1/projects/default{path}");
-        Ok(client
-            .post(url)
+    let revoke = async |token: &str| {
+        let body = json!({"subject": "alice"});
+        client
+            .post(&url)
             .bearer_auth(token)
             .json(&body)
             .send()
-            .await?)
+            .await
     };
-    let issue = async |subject: &str| -> Result<String> {
-        let body = json!({"subject": subject, "expiresAtMs": expiry * 1000});
-        let session: Value = post("/sessions", "admin-secret", body)
-            .await?
-            .json()
-            .await?;
-        Ok(session["token"].as_str().unwrap().to_owned())
-    };
-    let find = "/actors/ChatRoom/room/find-actor";
-    let (alice, bob) = (issue("alice").await?, issue("bob").await?);
-    let revoke = json!({"subject": "alice"});
-    let revoked = post(
-        "/actors/ChatRoom/room/revoke-sessions",
-        "admin-secret",
-        revoke,
-    )
-    .await?;
-    assert_eq!(revoked.status(), 200);
-
-    let refused = post(find, &alice, json!({})).await?;
-    assert_eq!(refused.status(), 401);
-    let body: Value = refused.json().await?;
-    assert_eq!(body["error"]["code"], "session_revoked");
-    assert_eq!(post(find, &bob, json!({})).await?.status(), 200);
-    let renewed = issue("alice").await?;
-    assert_eq!(post(find, &renewed, json!({})).await?.status(), 200);
+    assert_eq!(revoke("invalid").await?.status(), 401);
+    let reply: Value = revoke("admin-secret")
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(reply["revokedBeforeMs"].as_i64().unwrap() <= unix_seconds()? * 1000 + 1000);
     server.abort();
     Ok(())
 }

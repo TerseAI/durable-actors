@@ -483,11 +483,6 @@ async fn local_routes(
             options.sdk_host.clone(),
         )),
     )));
-    if let Some(database) = &storage.database {
-        service = service.with_session_revocations(Arc::new(
-            super::session_revocations::PostgresSessionRevocations::new(database.clone()),
-        ));
-    }
     service.lifecycle = service.lifecycle.with_events(platform_events.clone());
     if let Some(admission) = admission {
         service.lifecycle = service.lifecycle.with_observer(admission);

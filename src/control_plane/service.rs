@@ -61,8 +61,7 @@ pub struct ControlPlaneService {
     provisioner: Arc<dyn HostProvisioner>,
     alarms: Arc<dyn super::alarms::AlarmStore>,
     deployments: Arc<dyn PlatformEvents<DeploymentEvent>>,
-    pub(super) session_revocations: Arc<dyn super::session_revocations::SessionRevocations>,
-    pub(super) session_events: Arc<dyn PlatformEvents<SessionRevocation>>,
+    session_events: Arc<dyn PlatformEvents<SessionRevocation>>,
     local_builds: Option<Arc<super::local_build::LocalBuilds>>,
     hosts: reqwest::Client,
 }
@@ -114,9 +113,6 @@ impl ControlPlaneService {
             provisioner,
             alarms: Arc::new(super::alarms::MemoryAlarmStore::default()),
             deployments: Arc::new(NoPlatformEvents),
-            session_revocations: Arc::new(
-                super::session_revocations::MemorySessionRevocations::default(),
-            ),
             session_events: Arc::new(NoPlatformEvents),
             local_builds: None,
             hosts: reqwest::Client::builder()
@@ -147,14 +143,6 @@ impl ControlPlaneService {
         self
     }
 
-    pub(super) fn with_session_revocations(
-        mut self,
-        revocations: Arc<dyn super::session_revocations::SessionRevocations>,
-    ) -> Self {
-        self.session_revocations = revocations;
-        self
-    }
-
     pub(super) fn with_session_events(
         mut self,
         events: Arc<dyn PlatformEvents<SessionRevocation>>,
@@ -177,6 +165,28 @@ impl ControlPlaneService {
             });
         }
         Ok(())
+    }
+
+    /// Closes the actor's sockets opened with the subject's sessions, or every subject's, issued
+    /// before the returned Unix milliseconds.
+    pub(super) async fn revoke_sessions(
+        &self,
+        actor: &ActorKey,
+        subject: Option<&str>,
+    ) -> Result<i64> {
+        let at_ms = SystemClock.now_ms()?;
+        let revoked_before_ms = i64::try_from(at_ms)?;
+        if let Some(gateway) = &self.gateway {
+            let bus = &gateway.connections.bus;
+            bus.close_sessions(actor, subject, revoked_before_ms)
+                .await?;
+        }
+        self.session_events.record(SessionRevocation {
+            actor: actor.clone(),
+            subject: subject.map(str::to_owned),
+            at_ms,
+        });
+        Ok(revoked_before_ms)
     }
 
     pub(crate) fn start_alarm_scheduler(

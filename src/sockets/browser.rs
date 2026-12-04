@@ -13,14 +13,10 @@ use crate::actor::{
     ActorArgs, ActorInvocation, ActorKey, ActorSocketConnection, ActorSocketEffect,
     ActorSocketEvent, ActorSocketInvocation, ActorSocketMessage, validate_socket_effects,
 };
-use crate::control_plane::{
-    session::{SessionRevoked, SessionVerifier},
-    socket_ticket::SocketTicket,
-};
+use crate::control_plane::{session::SessionVerifier, socket_ticket::SocketTicket};
 use crate::platform_events::sockets::{SocketClose, SocketEvent};
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -31,14 +27,6 @@ pub(crate) struct SocketAdmission {
     pub actor: ActorKey,
     pub home_region: Option<String>,
     pub metadata: Value,
-    pub session: Option<AdmittedSession>,
-}
-
-/// Who a session socket is for and when its session was issued.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct AdmittedSession {
-    pub subject: String,
-    pub issued_at: i64,
 }
 
 impl From<SocketTicket> for SocketAdmission {
@@ -47,7 +35,6 @@ impl From<SocketTicket> for SocketAdmission {
             actor: ticket.actor,
             home_region: ticket.home_region,
             metadata: ticket.metadata,
-            session: None,
         }
     }
 }
@@ -57,6 +44,7 @@ impl From<SocketTicket> for SocketAdmission {
 pub(crate) struct SocketSession {
     pub token: String,
     pub subject: String,
+    pub issued_at: i64,
     pub expires_at_ms: i64,
     pub verifier: SessionVerifier,
 }
@@ -143,11 +131,12 @@ pub(crate) async fn run(
         .await;
         return;
     }
-    let revocation = match admission.session.clone() {
+    let revocation = match &session {
         Some(session) => {
+            let (subject, issued_at) = (session.subject.clone(), session.issued_at);
             state
                 .registry
-                .admit_session(&admission.actor, &connection.id, session)
+                .admit_session(&admission.actor, &connection.id, subject, issued_at)
                 .await
         }
         None => CancellationToken::new(),
@@ -169,7 +158,6 @@ pub(crate) async fn run(
         traffic: Traffic::default(),
         opened: Instant::now(),
         revocation,
-        refused: false,
     };
     session.start(ActorSocketEvent::Connect {
         connection: session.connection.clone(),
@@ -193,8 +181,6 @@ struct Session {
     traffic: Traffic,
     opened: Instant,
     revocation: CancellationToken,
-    /// The control plane refused the session at connect, so the actor never saw the socket.
-    refused: bool,
 }
 
 /// Messages and method calls run one at a time, in the order the socket received them.
@@ -209,7 +195,6 @@ enum Work {
 enum Handled {
     Done,
     Failed,
-    Revoked,
     Reply(Bytes),
 }
 
@@ -235,10 +220,6 @@ impl Session {
                     self.handler.take();
                     match result.unwrap_or(Handled::Failed) {
                         Handled::Failed => return Err(Closed::new(4400, "actor socket handler failed")),
-                        Handled::Revoked => {
-                            self.refused = true;
-                            return Err(Closed::new(SESSION_REVOKED, "session revoked"));
-                        }
                         Handled::Reply(reply) => self.send_text(socket, reply).await?,
                         Handled::Done => {}
                     }
@@ -366,7 +347,6 @@ impl Session {
         self.handler = Some(tokio::spawn(async move {
             match dispatch(&state, &admission, event).await {
                 Ok(()) => Handled::Done,
-                Err(error) if error.is::<SessionRevoked>() => Handled::Revoked,
                 Err(_) => Handled::Failed,
             }
         }));
@@ -435,14 +415,8 @@ impl Session {
             },
             at_ms: now_ms(),
         });
-        if let Some(handler) = self.handler.take()
-            && let Ok(Ok(Handled::Revoked)) =
-                tokio::time::timeout(Duration::from_secs(5), handler).await
-        {
-            self.refused = true;
-        }
-        if self.refused {
-            return;
+        if let Some(handler) = self.handler.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), handler).await;
         }
         let event = ActorSocketEvent::Disconnect {
             connection,

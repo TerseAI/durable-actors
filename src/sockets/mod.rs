@@ -85,7 +85,8 @@ struct RegisteredSocket {
     outbound: SocketSender,
     open: bool,
     state_ready: bool,
-    session: Option<(browser::AdmittedSession, CancellationToken)>,
+    /// A session socket's subject, its session's issue time in seconds, and its revocation.
+    session: Option<(String, i64, CancellationToken)>,
 }
 
 /// Serialized once and shared: every recipient of a broadcast holds the same bytes.
@@ -183,9 +184,9 @@ impl SocketRegistry {
         }
     }
 
-    /// Revokes the actor's session sockets held here whose session was issued before
+    /// Closes the actor's session sockets held here whose session was issued before
     /// `revoked_before_ms`: the subject's, or every subject's.
-    pub(crate) async fn revoke_sessions(
+    pub(crate) async fn close_sessions(
         &self,
         actor: &ActorKey,
         subject: Option<&str>,
@@ -197,9 +198,8 @@ impl SocketRegistry {
             .into_iter()
             .flat_map(|sockets| sockets.values())
             .filter_map(|entry| entry.session.as_ref());
-        for (session, revoked) in sessions {
-            if subject.is_none_or(|subject| subject == session.subject)
-                && session.issued_at * 1000 < revoked_before_ms
+        for (held, issued_at, revoked) in sessions {
+            if subject.is_none_or(|subject| subject == held) && issued_at * 1000 < revoked_before_ms
             {
                 revoked.cancel();
             }
@@ -211,7 +211,8 @@ impl SocketRegistry {
         &self,
         actor: &ActorKey,
         connection_id: &str,
-        session: browser::AdmittedSession,
+        subject: String,
+        issued_at: i64,
     ) -> CancellationToken {
         let revoked = CancellationToken::new();
         if let Some(entry) = self
@@ -221,7 +222,7 @@ impl SocketRegistry {
             .get_mut(actor)
             .and_then(|sockets| sockets.get_mut(connection_id))
         {
-            entry.session = Some((session, revoked.clone()));
+            entry.session = Some((subject, issued_at, revoked.clone()));
         }
         revoked
     }

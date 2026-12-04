@@ -138,9 +138,8 @@ class SocketProxy<Actors extends Record<string, ProxyActor>> {
     }
 
     /**
-     * Ends a user's access to one actor, or every user's when `subject` is omitted. Needs the
-     * administrative secret. Their sockets close with code 4004 and earlier sessions are refused;
-     * sessions issued after this resolves work.
+     * Closes a user's open sockets on one actor with code 4004, or every user's when `subject` is
+     * omitted. Needs the administrative secret. Sessions already issued stay valid until they expire.
      */
     async revokeSessions(revocation: {
         actorName: keyof Actors & string
