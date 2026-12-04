@@ -33,7 +33,7 @@ Browsers open WebSockets, and can call actors with [sessions](reference/typescri
 
 | Variable | Default in `compose.yaml` | Description |
 | --- | --- | --- |
-| `DURABLE_ACTORS_SECRET` | Required | Shared secret for your backend. The server refuses to listen beyond loopback without one. |
+| `DURABLE_ACTORS_SECRET` | Required | Shared secret for your backend. The server refuses to listen beyond loopback without one, and its observe routes, which read actor data, require it. |
 | `DURABLE_ACTORS_PUBLIC_URL` | `http://localhost:7100` | Origin browsers use for WebSockets and sessions. |
 | `DURABLE_ACTORS_PROJECT_ID` | `default` | Actor project ID your backend uses. |
 | `DURABLE_ACTORS_LISTEN_ADDRESS` | `0.0.0.0` | Listening address inside the container. |

@@ -503,15 +503,23 @@ async fn local_routes(
         )?,
     )
     .await?;
+    let exports = Arc::new(super::data::Exports::Local {
+        directory: directory.canonicalize()?.join("exports"),
+        origin: public_origin.to_owned(),
+    });
+    let observe = super::inspection::local_router(inspector).merge(super::data::local_router(
+        service.clone(),
+        Some(exports.clone()),
+    ));
+    // Observing reads actor data, so beyond loopback it needs the secret like the admin API.
+    let observe = if options.listen_address.is_loopback() {
+        observe
+    } else {
+        public_api::admin_only(observe, admin.clone())
+    };
     let public = public_api::router(service.clone(), admin.clone())
-        .merge(super::inspection::local_router(inspector))
-        .merge(super::data::local_router(
-            service.clone(),
-            Some(Arc::new(super::data::Exports::Local {
-                directory: directory.canonicalize()?.join("exports"),
-                origin: public_origin.to_owned(),
-            })),
-        ))
+        .merge(observe)
+        .merge(super::data::local_export_router(Some(&exports)))
         .nest("/node-cache", node_cache);
     let public = public
         .clone()

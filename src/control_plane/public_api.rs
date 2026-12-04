@@ -577,6 +577,11 @@ pub(super) async fn require_admin(
     Ok(next.run(request).await)
 }
 
+/// Requires the admin secret on every route of `router`.
+pub(super) fn admin_only(router: Router, admin: AdminService) -> Router {
+    router.route_layer(axum::middleware::from_fn_with_state(admin, require_admin))
+}
+
 pub(super) fn authorized_admin(admin: &AdminService, headers: &HeaderMap) -> Result<(), ApiError> {
     let authorization = headers
         .get(header::AUTHORIZATION)

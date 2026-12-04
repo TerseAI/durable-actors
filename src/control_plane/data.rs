@@ -31,15 +31,6 @@ pub(super) fn router(
 }
 
 pub(super) fn local_router(service: ControlPlaneService, exports: Option<Arc<Exports>>) -> Router {
-    let files = match exports.as_deref() {
-        Some(Exports::Local { directory, .. }) => Router::new()
-            .route(
-                "/local-exports/{name}",
-                axum::routing::put(store_local_export).get(read_local_export),
-            )
-            .with_state(directory.clone()),
-        _ => Router::new(),
-    };
     Router::new()
         .route("/v1/projects/{project_id}/observe/data/query", get(query))
         .route(
@@ -51,7 +42,19 @@ pub(super) fn local_router(service: ControlPlaneService, exports: Option<Arc<Exp
             service,
             exports,
         })
-        .merge(files)
+}
+
+/// Where local hosts upload exports and browsers download them.
+pub(super) fn local_export_router(exports: Option<&Exports>) -> Router {
+    match exports {
+        Some(Exports::Local { directory, .. }) => Router::new()
+            .route(
+                "/local-exports/{name}",
+                axum::routing::put(store_local_export).get(read_local_export),
+            )
+            .with_state(directory.clone()),
+        _ => Router::new(),
+    }
 }
 
 /// Where exports go: Cloud Storage through signed links, or a local directory in development.
