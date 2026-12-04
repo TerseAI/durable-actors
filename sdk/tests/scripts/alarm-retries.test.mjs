@@ -10,7 +10,7 @@ import { startLocalActors } from "../../dist/localRuntime.js"
 
 const sdk = fileURLToPath(new URL("../..", import.meta.url))
 
-test("a throwing onAlarm runs once and is not retried", { timeout: 120_000 }, async t => {
+test("a throwing onAlarm is retried with its retry count until it succeeds", { timeout: 120_000 }, async t => {
     for (const name of ["DURABLE_ACTORS_PROJECT_ID", "DURABLE_ACTORS_SECRET", "DURABLE_ACTORS_API_KEY"]) delete process.env[name]
     const root = await mkdtemp(path.join(os.tmpdir(), "alarm-retries-e2e-"))
     let runtime
@@ -42,20 +42,24 @@ test("a throwing onAlarm runs once and is not retried", { timeout: 120_000 }, as
     })
     const { projectId, controlPlaneUrl, apiKey } = runtime.connection
     const transport = createActorTransport({ projectId, controlPlaneUrl, apiKey })
+    const started = Date.now()
 
     await transport.invoke("Flaky", "one", "schedule", [])
-    await eventually(async () => (await transport.invoke("Flaky", "one", "read", [])).length > 0)
-    // The first retry would come 2 seconds after a failure.
-    await new Promise(resolve => setTimeout(resolve, 5_000))
+    const attempts = await eventually(async () => {
+        const attempts = await transport.invoke("Flaky", "one", "read", [])
+        return attempts.length === 3 ? attempts : null
+    })
 
-    assert.deepEqual(await transport.invoke("Flaky", "one", "read", []), [0])
+    assert.deepEqual(attempts, [0, 1, 2])
+    assert.ok(Date.now() - started >= 6_000, "retries wait 2 s, then 4 s")
 })
 
-async function eventually(check) {
+async function eventually(read) {
     const deadline = Date.now() + 60_000
     while (Date.now() < deadline) {
-        if (await check()) return
+        const value = await read()
+        if (value !== null) return value
         await new Promise(resolve => setTimeout(resolve, 200))
     }
-    throw new Error("onAlarm did not run")
+    throw new Error("onAlarm was not retried to success")
 }

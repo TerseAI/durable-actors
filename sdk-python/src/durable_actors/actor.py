@@ -94,8 +94,8 @@ class Actor(ActorBase[Metadata, Incoming, Outgoing, Tag]):
         def on_alarm(self, alarm=None):
             """Handle a due alarm. It is cleared afterward unless this hook sets a new one.
 
-            A delivery that fails before the hook completes is retried up to 6 times with exponential
-            backoff, starting 2 seconds after the first failure. A hook that raises is not retried.
+            A raising hook is retried up to 6 times with exponential backoff, starting 2 seconds
+            after the first failure.
             """
             pass
 

@@ -253,10 +253,9 @@ class Reminder(Actor):
 ```
 
 - `on_alarm` may run for up to 15 minutes. It may also take no argument.
-- If `on_alarm` raises, the alarm is cleared and not retried. Catch errors and set a new alarm to try again.
-- If the alarm cannot be delivered, for example because the actor's host is unavailable or the run does not finish within 15 minutes, the runtime retries it up to 6 times with exponential backoff, starting 2 seconds after the first failure. `alarm.is_retry` and `alarm.retry_count` describe the attempt. After the last retry, the alarm is cleared.
+- If `on_alarm` raises or does not finish, the runtime retries it up to 6 times with exponential backoff, starting 2 seconds after the first failure. `alarm.is_retry` and `alarm.retry_count` describe the attempt. After the last retry, the alarm is cleared.
 - Setting a new alarm cancels the retries of the previous one.
-- An alarm can run more than once, for example when a delivery fails after its writes were saved. Make `on_alarm` safe to repeat.
+- An alarm can run more than once, for example when an attempt times out after its writes were saved. Make `on_alarm` safe to repeat.
 
 ## Interleaving calls
 
