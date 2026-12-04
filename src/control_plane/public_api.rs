@@ -506,20 +506,23 @@ pub(super) async fn resolve_actor_target(
         timings.client_authenticated_at_ms = Some(timings.elapsed_ms());
         let grant = match grant {
             Some(grant) => {
-                let (contract, current) = tokio::join!(
-                    state.admin.deployment_contract(&actor.project_id),
-                    state
-                        .invocations
-                        .ensure_session_current(actor, &grant.subject, grant.iat)
-                );
-                current.map_err(ApiError::session)?;
-                let contract = contract.map_err(ApiError::internal)?.ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::NOT_FOUND,
-                        "not_found",
-                        "actor contract not found",
-                    )
-                })?;
+                state
+                    .invocations
+                    .ensure_session_current(actor, &grant.subject, grant.iat)
+                    .await
+                    .map_err(ApiError::session)?;
+                let contract = state
+                    .admin
+                    .deployment_contract(&actor.project_id)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .ok_or_else(|| {
+                        ApiError::new(
+                            StatusCode::NOT_FOUND,
+                            "not_found",
+                            "actor contract not found",
+                        )
+                    })?;
                 Some(
                     grant
                         .invocation(
