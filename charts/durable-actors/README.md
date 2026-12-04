@@ -89,7 +89,7 @@ helm upgrade --install actors "https://github.com/TerseAI/durable-actors/release
   --values actors-values.yaml
 ```
 
-Label and taint the actor nodes `terse.ai/sandbox-runtime=gvisor`, and create their RuntimeClass. A class not named `gvisor` makes sandbox pods carry gVisor's volume annotations:
+EKS node images do not include gVisor: install `runsc` and `containerd-shim-runsc-v1` on the actor nodes and register the `runsc` runtime handler in containerd. Label and taint the actor nodes `terse.ai/sandbox-runtime=gvisor`, and create their RuntimeClass. A class not named `gvisor` makes sandbox pods carry gVisor's volume annotations:
 
 ```yaml
 apiVersion: node.k8s.io/v1
