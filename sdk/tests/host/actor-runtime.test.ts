@@ -28,6 +28,10 @@ export class Counter extends Actor {
         return this.id
     }
 
+    async getCaller(): Promise<string> {
+        return this.caller === undefined ? "none" : `${this.caller.subject}:${JSON.stringify(this.caller.metadata)}`
+    }
+
     async explode(): Promise<never> {
         return this.db.transaction(async () => {
             this.count = 999
@@ -439,6 +443,27 @@ test("keeps a successful actor instance resident and restores it after atomic fa
             args: []
         }),
         { type: "invoked", result: "counter-1" }
+    )
+    assertReply(
+        await runtime.handle({
+            type: "invoke",
+            request_id: "request-caller",
+            actor: actorIdentity,
+            method: "getCaller",
+            args: [],
+            caller: { subject: "user-7", metadata: { role: "editor" } }
+        }),
+        { type: "invoked", result: 'user-7:{"role":"editor"}' }
+    )
+    assertReply(
+        await runtime.handle({
+            type: "invoke",
+            request_id: "request-anonymous",
+            actor: actorIdentity,
+            method: "getCaller",
+            args: []
+        }),
+        { type: "invoked", result: "none" }
     )
 
     assert.deepEqual(

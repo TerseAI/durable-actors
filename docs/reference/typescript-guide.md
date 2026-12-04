@@ -178,21 +178,67 @@ type Outgoing = { type: "balance"; balance: number }
 type Socket = ActorSocket<Metadata, Outgoing>
 ```
 
-To connect, your backend prepares a WebSocket grant for the actor, and the client opens its `websocketUrl`. A real backend checks the user's access before issuing a grant; the [chatroom example](../../examples/chat/README.md) shows a browser doing this.
+Clients connect with an actor session; see [Calling actors from a browser](#calling-actors-from-a-browser). A backend can instead hand a client a raw socket URL from `prepareWebsocket({ actorId, metadata })`; the client opens its `websocketUrl` before `connectByMs`, and that socket stays authorized until it closes.
 
-Open the connection before the grant's `connectByMs` deadline. Authorization is checked on connection; an accepted socket remains authorized until it closes, including while the actor sleeps. Reconnects require a valid grant. To revoke an existing connection, explicitly close it.
+## Calling actors from a browser
+
+A browser talks to one actor directly with a short-lived session. Your backend checks the user's access, then issues a session that covers only that actor:
 
 ```typescript
 import { actors } from "./generated/index.js"
 
-const { websocketUrl } = await actors.BankAccount.prepareWebsocket({ actorId: "demo", metadata: { userId: "ada" } })
-const socket = new WebSocket(websocketUrl)
-socket.addEventListener("message", event => {
-    const message = JSON.parse(event.data)
-    if (message.type === "state") console.log(message.state.balance)
-    else if (message.type === "state_update") console.log(message.changes.balance)
-    else console.log(message)
+const session = await actors.BankAccount.prepareSession({
+    actorId: "demo",
+    subject: "ada",
+    metadata: { role: "viewer" }
 })
+```
+
+Issuing a session needs `DURABLE_ACTORS_SECRET`. A session lasts at most five minutes. Return it to the browser, which opens one connection to the actor for both method calls and messages:
+
+```typescript
+import { actors, connectActor } from "./generated/index.js"
+
+const connection = connectActor({
+    actorName: "BankAccount",
+    actorId: "demo",
+    getSession: async () => (await fetch("/api/actor-session?account=demo")).json()
+})
+connection.addEventListener("message", event => console.log(event.data))
+const account = actors.BankAccount.get("demo", connection)
+console.log(await account.getBalance())
+```
+
+The connection is the SDK's `ActorConnection`, which follows the WebSocket API: `readyState`, `send`, `close`, and `addEventListener` for `open`, `message`, `close` and `error`. It also carries method calls. The token travels in the `Sec-WebSocket-Protocol` header, not the URL. The actor handles calls and messages in the order the browser sends them, and sees the session's `metadata` as the socket's metadata.
+
+- **Renewal.** 30 seconds before a session expires, the connection gets a new one from `getSession` and sends it on the open socket. A renewal must be for the same subject; one with different metadata closes the socket with code 4102, and the connection reconnects with it.
+- **Expiry.** A socket whose session expires without a renewal closes with code 4101, and the connection reconnects with a new session. To cut off a user, stop issuing their sessions; their access ends within one session lifetime. Throw `ActorSessionRejectedError` from `getSession` to stop reconnecting.
+- **Drops.** The connection reconnects after a drop, except after a close code from 4000 to 4099. Calls in flight fail with `outcome_unknown` and are not resent.
+
+To call without a socket, `createActorSessionTransport({ projectId, getSession })` sends each call over HTTPS with the same session.
+
+### Calling an actor over HTTP
+
+A session also works without the SDK, for example in a link an agent or tool follows. Give the caller the session's `controlPlaneUrl`, `projectId` and `token`, then each call is one POST:
+
+```bash
+curl -X POST "$CONTROL_PLANE_URL/v1/projects/$PROJECT_ID/actors/Document/doc-42/invoke" \
+  -H "Authorization: Bearer $SESSION_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"method": "saveHtml", "args": ["<h1>Hello</h1>"]}'
+```
+
+The reply is `{"outcome": {"type": "completed", "result": ...}}`, or an outcome such as `{"type": "failed", "code": "actor_error", "message": ...}`. `requestId` is optional and labels the call in request history; the server generates one when it is missing. Browsers can make the same call from any origin.
+
+A method reads the session's `subject` and `metadata` from `this.caller`, which is `undefined` for calls from your backend:
+
+```typescript
+@Persisted private lastReader = ""
+
+async getBalance(): Promise<number> {
+    this.lastReader = this.caller?.subject ?? "backend"
+    return this.balance
+}
 ```
 
 ## Using @Resource

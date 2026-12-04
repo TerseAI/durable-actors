@@ -40,7 +40,7 @@ opentelemetry = { version = "0.33", default-features = false, features = ["trace
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "trace", "logs", "tls-aws-lc", "tls-webpki-roots"] }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "trace", "logs"] }
-tower-http = { version = "0.6", features = ["trace"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
 tonic = { version = "0.14", features = ["tls-aws-lc", "tls-webpki-roots"] }
 tonic-prost = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "hickory-dns", "stream"] }

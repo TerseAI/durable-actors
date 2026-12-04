@@ -66,6 +66,7 @@ async fn edge_sends_events_to_the_control_plane_until_one_runs_them() -> Result<
     )?;
     let dispatcher = EdgeSocketDispatcher {
         backend: ControlPlaneBackend {
+            origin: String::new(),
             http: reqwest::Client::new(),
             url: format!("{url}/internal/socket-events"),
             api_key: Some("secret".into()),

@@ -206,6 +206,7 @@ async fn delegated_permissions_are_enforced_before_retryable_admission() -> Resu
             subject: "caller".into(),
             grant_id: "session".into(),
             expires_at: i64::MAX,
+            metadata: None,
             methods: if allowed {
                 vec!["increment".into()]
             } else {

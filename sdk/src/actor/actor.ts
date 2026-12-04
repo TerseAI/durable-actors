@@ -3,6 +3,8 @@ import { ActorDefinitionError } from "../errors.js"
 import type { JsonObject, JsonValue } from "../json.js"
 
 import type { ActorAlarm, ActorAlarmInfo } from "./alarm.js"
+import type { ActorCaller } from "./caller.js"
+import { currentActorCaller } from "./caller.js"
 import type { ActorContext } from "./context.js"
 import { RuntimeActorContext } from "./context.js"
 import type { ActorDatabase } from "./database.js"
@@ -85,6 +87,13 @@ abstract class Actor<Metadata = JsonValue, Incoming = JsonValue, Outgoing = Inco
     /** The bound actor ID, available from field initializers. */
     protected get id(): string {
         return this.#context.actorId
+    }
+
+    /**
+     * Who the running method was called for, when the call came with a scoped actor session; otherwise `undefined`.
+     */
+    protected get caller(): ActorCaller | undefined {
+        return currentActorCaller()
     }
 
     /**
