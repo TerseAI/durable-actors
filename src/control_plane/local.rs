@@ -70,7 +70,8 @@ pub struct DevOptions {
         default_value = "local"
     )]
     pub storage: DevStorage,
-    /// Keeps actor ownership and alarms in PostgreSQL instead of the bucket and a local file.
+    /// Keeps actor ownership, alarms and session revocations in PostgreSQL instead of the bucket
+    /// and local files.
     #[arg(long, env = "DURABLE_ACTORS_POSTGRES_URL")]
     pub postgres_url: Option<String>,
     #[arg(long, env = "DURABLE_ACTORS_LOCAL_HOST_BINARY")]
@@ -474,7 +475,9 @@ async fn local_routes(
     )
     .with_runtime_access(storage.access.clone())
     .with_deployment_events(platform_events.clone())
+    .with_session_events(platform_events.clone())
     .with_alarm_store(alarm_store(storage, directory).await?)
+    .with_session_revocations(session_revocations(storage, directory).await?)
     .with_local_builds(Arc::new(super::local_build::LocalBuilds::new(
         project.to_owned(),
         directory.canonicalize()?.join("code"),
@@ -567,6 +570,19 @@ async fn alarm_store(
         None => {
             Arc::new(super::alarms::SqliteAlarmStore::open(directory.join("alarms.sqlite3")).await?)
         }
+    })
+}
+
+async fn session_revocations(
+    storage: &LocalState,
+    directory: &Path,
+) -> Result<Arc<dyn super::session_revocations::SessionRevocations>> {
+    use super::session_revocations::{PostgresSessionRevocations, SqliteSessionRevocations};
+    Ok(match &storage.database {
+        Some(database) => Arc::new(PostgresSessionRevocations::new(database.clone())),
+        None => Arc::new(
+            SqliteSessionRevocations::open(directory.join("session_revocations.sqlite3")).await?,
+        ),
     })
 }
 

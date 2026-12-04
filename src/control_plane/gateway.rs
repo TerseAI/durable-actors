@@ -19,7 +19,10 @@ use crate::{
     actor::ActorKey,
     control_plane::socket_gateway::GatewaySocketDispatcher,
     sockets::{
-        browser::{SocketAdmission, SocketDispatcher, SocketServerState, SocketSession, run},
+        browser::{
+            AdmittedSession, SocketAdmission, SocketDispatcher, SocketServerState, SocketSession,
+            run,
+        },
         socket_options,
     },
 };
@@ -187,6 +190,10 @@ fn session_admission(
         actor,
         home_region: None,
         metadata: session.metadata.clone().unwrap_or(serde_json::Value::Null),
+        session: Some(AdmittedSession {
+            subject: session.subject.clone(),
+            issued_at: session.iat,
+        }),
     };
     Ok((
         admission,

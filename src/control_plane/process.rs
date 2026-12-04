@@ -343,7 +343,12 @@ async fn control_plane_routes(
     )
     .with_runtime_access(runtime_access)
     .with_log_manifests(manifests)
-    .with_alarm_store(Arc::new(super::alarms::PostgresAlarmStore::new(database)));
+    .with_alarm_store(Arc::new(super::alarms::PostgresAlarmStore::new(
+        database.clone(),
+    )))
+    .with_session_revocations(Arc::new(
+        super::session_revocations::PostgresSessionRevocations::new(database),
+    ));
     if let Some(redis) = redis {
         service.routes = Arc::new(super::routes::RedisRoutes::new(
             redis,
@@ -355,7 +360,9 @@ async fn control_plane_routes(
     service.region = config.region;
     service.max_invoke_bytes = config.max_invoke_bytes;
     if let Some(events) = platform_events {
-        service = service.with_deployment_events(events);
+        service = service
+            .with_deployment_events(events.clone())
+            .with_session_events(events);
         republish_deployments(service.clone());
     }
     service.lifecycle.start_reconciliation(stop.clone());

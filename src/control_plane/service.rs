@@ -21,7 +21,9 @@ use crate::{
     host_leases::HostLease,
     ownership::{ActorClaim, Claim, OwnershipHint, Ownerships},
     placement::{ObjectPlacement, ObjectPlacementStore},
-    platform_events::{NoPlatformEvents, PlatformEvents, deployments::DeploymentEvent},
+    platform_events::{
+        NoPlatformEvents, PlatformEvents, deployments::DeploymentEvent, sessions::SessionRevocation,
+    },
     sandbox::{
         EnsureHostRequest, HostSandboxRuntimeConfig, HostTermination, SandboxProvider,
         TerminateHostsRequest,
@@ -59,6 +61,8 @@ pub struct ControlPlaneService {
     provisioner: Arc<dyn HostProvisioner>,
     alarms: Arc<dyn super::alarms::AlarmStore>,
     deployments: Arc<dyn PlatformEvents<DeploymentEvent>>,
+    pub(super) session_revocations: Arc<dyn super::session_revocations::SessionRevocations>,
+    pub(super) session_events: Arc<dyn PlatformEvents<SessionRevocation>>,
     local_builds: Option<Arc<super::local_build::LocalBuilds>>,
     hosts: reqwest::Client,
 }
@@ -110,6 +114,10 @@ impl ControlPlaneService {
             provisioner,
             alarms: Arc::new(super::alarms::MemoryAlarmStore::default()),
             deployments: Arc::new(NoPlatformEvents),
+            session_revocations: Arc::new(
+                super::session_revocations::MemorySessionRevocations::default(),
+            ),
+            session_events: Arc::new(NoPlatformEvents),
             local_builds: None,
             hosts: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -136,6 +144,22 @@ impl ControlPlaneService {
         deployments: Arc<dyn PlatformEvents<DeploymentEvent>>,
     ) -> Self {
         self.deployments = deployments;
+        self
+    }
+
+    pub(super) fn with_session_revocations(
+        mut self,
+        revocations: Arc<dyn super::session_revocations::SessionRevocations>,
+    ) -> Self {
+        self.session_revocations = revocations;
+        self
+    }
+
+    pub(super) fn with_session_events(
+        mut self,
+        events: Arc<dyn PlatformEvents<SessionRevocation>>,
+    ) -> Self {
+        self.session_events = events;
         self
     }
 

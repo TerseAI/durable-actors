@@ -8,7 +8,9 @@ export { ActorInvocationError } from "./errors.js"
 export { SocketProxy } from "./proxy.js"
 export type {
     ProxyActor,
+    RevokedSessions,
     SessionAuthorization,
+    SessionRevocation,
     SocketGrant,
     SocketProxyDependencies,
     SocketProxyOptions

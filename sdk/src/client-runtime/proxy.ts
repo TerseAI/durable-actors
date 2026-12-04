@@ -50,6 +50,20 @@ type SessionAuthorization<Actors extends Record<string, ProxyActor>> = {
     }
 }[keyof Actors & string]
 
+/** Sessions to refuse on one actor: one user's, or every user's when `subject` is omitted. */
+type SessionRevocation<Actors extends Record<string, ProxyActor>> = {
+    [Name in keyof Actors & string]: {
+        readonly actorName: Name
+        readonly actorId: string
+        readonly subject?: string
+    }
+}[keyof Actors & string]
+
+/** Sessions issued before this time, in Unix milliseconds, are refused. */
+interface RevokedSessions {
+    revokedBeforeMs: number
+}
+
 /** Browser connection URL and admission deadline in Unix milliseconds. Treat the URL as a credential. */
 interface SocketGrant {
     websocketUrl: string
@@ -136,6 +150,29 @@ class SocketProxy<Actors extends Record<string, ProxyActor>> {
         if (!response.ok) throw new Error(`Actor session could not be issued (HTTP ${response.status})`)
         return actorSession(await response.json(), this.projectId, this.origin)
     }
+
+    /**
+     * Ends a user's access to one actor before their sessions expire. Needs the administrative secret.
+     * Their open sockets close with code 4004 and their earlier sessions are refused. Sessions
+     * issued after this resolves work, so a backend can revoke and then issue a new session.
+     */
+    async revokeSessions(revocation: SessionRevocation<Actors>): Promise<RevokedSessions> {
+        const actorName = validateActorComponent("actor name", revocation.actorName)
+        if (!Object.hasOwn(this.actors, actorName)) throw new Error(`Unknown actor name: ${actorName}`)
+        const actorId = validateActorComponent("actor ID", revocation.actorId)
+        const response = await this.fetchRequest(
+            `${this.origin}${projectActorPath(this.projectId, actorName, actorId)}/revoke-sessions`,
+            {
+                method: "POST",
+                redirect: "manual",
+                headers: { ...authorizationHeaders(this.apiKey), "content-type": "application/json" },
+                body: JSON.stringify({ subject: revocation.subject }),
+                signal: AbortSignal.timeout(this.setupTimeoutMs)
+            }
+        )
+        if (!response.ok) throw new Error(`Actor sessions could not be revoked (HTTP ${response.status})`)
+        return revokedSessions(await response.json())
+    }
 }
 
 function proxySettings(options: SocketProxyOptions) {
@@ -152,7 +189,9 @@ function proxySettings(options: SocketProxyOptions) {
 export { SocketProxy }
 export type {
     ProxyActor,
+    RevokedSessions,
     SessionAuthorization,
+    SessionRevocation,
     SocketAuthorization,
     SocketGrant,
     SocketProxyDependencies,
@@ -183,6 +222,12 @@ function actorSession(value: unknown, projectId: string, controlPlaneUrl: string
     // The runtime's public URL, which browsers reach even when this backend uses an internal address.
     const publicUrl = typeof value.controlPlaneUrl === "string" ? value.controlPlaneUrl : controlPlaneUrl
     return { projectId, controlPlaneUrl: publicUrl, token: value.token, expiresAtMs: value.expiresAtMs as number }
+}
+
+function revokedSessions(value: unknown): RevokedSessions {
+    if (!isRecord(value) || !Number.isSafeInteger(value.revokedBeforeMs))
+        throw new ActorProtocolError("invalid session revocation response")
+    return { revokedBeforeMs: value.revokedBeforeMs as number }
 }
 
 function socketMetadata(value: unknown): unknown {

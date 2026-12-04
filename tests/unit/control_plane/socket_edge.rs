@@ -87,6 +87,7 @@ async fn edge_sends_events_to_the_control_plane_until_one_runs_them() -> Result<
     let effects = dispatcher
         .send(&EdgeSocketEvent {
             home_region: Some("north-america-west".into()),
+            session: None,
             invocation: ActorSocketInvocation {
                 request_id: "r1".into(),
                 actor,

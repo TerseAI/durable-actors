@@ -163,7 +163,7 @@ paths:
             tags: [Sessions]
             summary: Issue a scoped RPC session
             security: [{ ApiKey: [] }]
-            description: Requires the configured administrative secret and an active deployment. The trusted backend must authenticate its caller and check project ACLs first. Sessions authorize published RPC methods in exactly one project, covering all actor types and actor IDs unless `actorName` and `actorId` narrow them. A browser can call `invoke` and `find-actor` with a session; both answer CORS preflights from any origin. A session that covers the actor also opens a session socket at `/v1/socket`, which carries method calls and renewals. An invoked method reads the session's `subject` and `metadata` as its caller. Expiry is capped by the requested absolute deadline, five minutes, and the runtime maximum JWT lifetime. Session credentials cannot issue sessions or access administrative APIs.
+            description: Requires the configured administrative secret and an active deployment. The trusted backend must authenticate its caller and check project ACLs first. Sessions authorize published RPC methods in exactly one project, covering all actor types and actor IDs unless `actorName` and `actorId` narrow them. A browser can call `invoke` and `find-actor` with a session; both answer CORS preflights from any origin. A session that covers the actor also opens a session socket at `/v1/socket`, which carries method calls and renewals. An invoked method reads the session's `subject` and `metadata` as its caller. Expiry is capped by the requested absolute deadline, five minutes, and the runtime maximum JWT lifetime. `revoke-sessions` ends a subject's sessions on one actor before they expire. Session credentials cannot issue sessions or access administrative APIs.
             requestBody:
                 required: true
                 content:
@@ -188,6 +188,39 @@ paths:
                 "403": { $ref: "#/components/responses/AccessDisabled" }
                 "404": { $ref: "#/components/responses/NotFound" }
                 "413": { $ref: "#/components/responses/PayloadTooLarge" }
+                "500": { $ref: "#/components/responses/Internal" }
+    /v1/projects/{project_id}/actors/{actor_name}/{actor_id}/revoke-sessions:
+        parameters:
+            - { $ref: "#/components/parameters/ProjectId" }
+            - { $ref: "#/components/parameters/ActorName" }
+            - { $ref: "#/components/parameters/ActorId" }
+        post:
+            operationId: revokeActorSessions
+            tags: [Sessions]
+            summary: Revoke a subject's sessions on an actor
+            security: [{ ApiKey: [] }]
+            description: Requires the administrative secret. Refuses the subject's sessions on this actor, or every subject's when `subject` is omitted, that were issued before `revokedBeforeMs`, whatever actor the session was scoped to. `invoke`, `find-actor` and socket method calls with such a session fail with 401 and code `session_revoked`, and a new session socket closes with code 4004. The subject's open session sockets on the actor close with code 4004. Sessions issued after the reply are accepted, so the call waits up to about 1.5 seconds before replying. Calls already in progress finish, and ticket sockets are not affected.
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            type: object
+                            additionalProperties: false
+                            properties:
+                                subject: { type: string, minLength: 1, maxLength: 128, description: "The user whose sessions to revoke. Omit to revoke every session on the actor." }
+            responses:
+                "200":
+                    description: Sessions issued before `revokedBeforeMs` are refused on the actor.
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                required: [revokedBeforeMs]
+                                properties:
+                                    revokedBeforeMs: { type: integer, format: int64, description: "Unix milliseconds. Sessions issued earlier are refused." }
+                "400": { $ref: "#/components/responses/InvalidRequest" }
+                "401": { $ref: "#/components/responses/Unauthenticated" }
                 "500": { $ref: "#/components/responses/Internal" }
     /v1/projects/{project_id}/actors/{actor_name}/{actor_id}/find-actor:
         parameters:
@@ -905,7 +938,7 @@ paths:
                 With a ticket, pass websocketUrl from the find-websocket response directly to new WebSocket() before connectByMs; the socket remains authorized until it closes, including while the actor hibernates.
                 With a session, name the actor in the project, actorName and actorId query parameters, and offer the subprotocols durable-actors and the session token; the server selects durable-actors.
                 A session socket carries method calls as {"$call", "method", "args"} frames, answered by {"$call", "outcome"}, and renewals as {"$auth": token} frames for the same subject, answered by {"$auth": {"expiresAtMs"}}.
-                It closes with code 4101 when its session expires without a renewal, 4102 when a renewal changes the session's metadata, and 4003 when a renewal is rejected.
+                It closes with code 4101 when its session expires without a renewal, 4102 when a renewal changes the session's metadata, 4003 when a renewal is rejected, and 4004 when its session is revoked.
                 Organization suspensions reject new connections and stop further actor events on existing sockets.
             servers:
                 - url: https://{actorHost}

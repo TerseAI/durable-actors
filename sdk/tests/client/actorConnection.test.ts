@@ -69,6 +69,21 @@ test("rejected sessions and 4000-range closes stop reconnecting", async () => {
     assert.equal(rejected.sockets.length, 0)
 })
 
+test("a revoked session closes with 4004 and does not reconnect", async () => {
+    const f = fixture()
+    const connection = f.connect()
+    const socket = await f.opened()
+    const call = connection.invoke("Room", "one", "addStroke", [])
+    const closes: number[] = []
+    connection.addEventListener("close", close => closes.push(close.code))
+    socket.close(4004, "session revoked")
+    await assert.rejects(call, invocationError("outcome_unknown"))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(connection.readyState, 3)
+    assert.deepEqual(closes, [4004])
+    assert.equal(f.sockets.length, 1)
+})
+
 test("closing or reconnecting ignores session requests that finish later", async () => {
     let fail: (error: Error) => void = () => {}
     const sockets: FakeSocket[] = []

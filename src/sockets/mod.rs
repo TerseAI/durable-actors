@@ -81,6 +81,8 @@ impl std::ops::DerefMut for RoomSockets {
 #[derive(Clone)]
 struct RegisteredSocket {
     connection: ActorSocketConnection,
+    /// Who the socket's session is for; ticket sockets have none.
+    subject: Option<String>,
     outbound: SocketSender,
     open: bool,
     state_ready: bool,
@@ -181,6 +183,30 @@ impl SocketRegistry {
         }
     }
 
+    /// Closes the actor's session sockets held here: the subject's, or every subject's.
+    pub(crate) async fn close_sessions(
+        &self,
+        actor: &ActorKey,
+        subject: Option<&str>,
+        code: u16,
+        reason: &str,
+    ) {
+        if let Some(sockets) = self.entries.read().await.get(actor) {
+            for entry in sockets.values() {
+                if entry
+                    .subject
+                    .as_deref()
+                    .is_some_and(|held| subject.is_none_or(|subject| subject == held))
+                {
+                    let _ = entry.outbound.send(OutboundMessage::Close {
+                        code,
+                        reason: reason.into(),
+                    });
+                }
+            }
+        }
+    }
+
     pub(crate) async fn holds_any(
         &self,
         actor: &ActorKey,
@@ -197,6 +223,7 @@ impl SocketRegistry {
         &self,
         actor: &ActorKey,
         connection: ActorSocketConnection,
+        subject: Option<String>,
         outbound: SocketSender,
     ) -> bool {
         let mut entries = self.entries.write().await;
@@ -208,6 +235,7 @@ impl SocketRegistry {
             connection.id.clone(),
             RegisteredSocket {
                 connection,
+                subject,
                 outbound,
                 open: false,
                 state_ready: false,

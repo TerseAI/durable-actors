@@ -38,6 +38,7 @@ mod request_outcome;
 mod routes;
 mod service;
 pub(crate) mod session;
+mod session_revocations;
 mod socket_edge;
 pub(crate) mod socket_ticket;
 #[cfg(test)]

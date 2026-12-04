@@ -222,3 +222,37 @@ test("local backend socket grants need no project or secret", async t => {
     )
     await proxy.handle({ actorName: "Room", actorId: "one", metadata: {} })
 })
+
+test("proxy revokes one subject's sessions or every session on an actor", async () => {
+    const requests: { url: string; authorization: string | null; body: unknown }[] = []
+    const proxy = new SocketProxy(
+        actors,
+        { projectId: "default", controlPlaneUrl: "https://actors.example.com", apiKey: "backend-secret" },
+        {
+            fetch: async (url, init) => {
+                requests.push({
+                    url: String(url),
+                    authorization: new Headers(init?.headers).get("authorization"),
+                    body: JSON.parse(init!.body as string)
+                })
+                return Response.json({ revokedBeforeMs: 2000 })
+            }
+        }
+    )
+    assert.deepEqual(await proxy.revokeSessions({ actorName: "Room", actorId: "lobby", subject: "alice" }), {
+        revokedBeforeMs: 2000
+    })
+    await proxy.revokeSessions({ actorName: "Room", actorId: "lobby" })
+    assert.deepEqual(requests, [
+        {
+            url: "https://actors.example.com/v1/projects/default/actors/Room/lobby/revoke-sessions",
+            authorization: "Bearer backend-secret",
+            body: { subject: "alice" }
+        },
+        {
+            url: "https://actors.example.com/v1/projects/default/actors/Room/lobby/revoke-sessions",
+            authorization: "Bearer backend-secret",
+            body: {}
+        }
+    ])
+})

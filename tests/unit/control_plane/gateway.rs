@@ -452,6 +452,92 @@ async fn session_sockets_run_calls_renew_and_close_when_the_session_expires() ->
     Ok(())
 }
 
+#[tokio::test]
+async fn revoked_session_sockets_close_with_4004_without_reaching_the_actor() -> Result<()> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let issuer = super::super::service::tests::test_issuer()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64;
+    let token = issuer
+        .issue_session(
+            "test".into(),
+            "ada".into(),
+            now + 300_000,
+            Default::default(),
+        )?
+        .token;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let hub = super::super::socket_bus::MemorySocketHub::default();
+    let gateway = test_gateway(&issuer, format!("http://{address}"), &hub)?;
+    let backend = Arc::new(RevokingBackend::default());
+    let router = gateway.clone().router(backend.clone());
+    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, router).await
+    }));
+    let mut request = format!("ws://{address}/v1/socket?project=test&actorName=Room&actorId=one")
+        .into_client_request()?;
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        format!("durable-actors, {token}").parse()?,
+    );
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
+        assert!(matches!(
+            socket.next().await.transpose()?,
+            Some(UpstreamMessage::Close(Some(frame))) if u16::from(frame.code) == 4004
+        ));
+        while socket.next().await.is_some() {}
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        anyhow::Ok(())
+    })
+    .await;
+    let sessions = backend.sessions.lock().unwrap().clone();
+    gateway.connections.stop.cancel();
+    result??;
+    assert_eq!(
+        sessions,
+        [Some(crate::sockets::browser::AdmittedSession {
+            subject: "ada".into(),
+            issued_at: now / 1000,
+        })]
+    );
+    Ok(())
+}
+
+/// Refuses every connect as the control plane refuses a revoked session, recording each event.
+#[derive(Default)]
+struct RevokingBackend {
+    sessions: Arc<std::sync::Mutex<Vec<Option<crate::sockets::browser::AdmittedSession>>>>,
+}
+
+impl SocketBackend for RevokingBackend {
+    fn dispatcher(&self, _: Arc<SocketGateway>, _: u64) -> Arc<dyn SocketDispatcher> {
+        Arc::new(RevokingDispatcher(self.sessions.clone()))
+    }
+}
+
+struct RevokingDispatcher(
+    Arc<std::sync::Mutex<Vec<Option<crate::sockets::browser::AdmittedSession>>>>,
+);
+
+#[async_trait::async_trait]
+impl SocketDispatcher for RevokingDispatcher {
+    fn ensure_authority(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn dispatch(
+        &self,
+        admission: &crate::sockets::browser::SocketAdmission,
+        _: crate::actor::ActorSocketInvocation,
+    ) -> Result<Vec<crate::actor::ActorSocketEffect>> {
+        self.0.lock().unwrap().push(admission.session.clone());
+        Err(super::super::session::SessionRevoked.into())
+    }
+}
+
 #[derive(Default)]
 struct CallBackend {
     tokens: Arc<std::sync::Mutex<Vec<String>>>,

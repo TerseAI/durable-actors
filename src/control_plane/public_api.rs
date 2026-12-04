@@ -50,6 +50,10 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
         )
         .route("/v1/projects/{project_id}/sessions", post(issue_session))
         .route(
+            "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/revoke-sessions",
+            post(revoke_sessions),
+        )
+        .route(
             "/v1/projects/{project_id}/deployment",
             put(register_deployment)
                 .get(get_deployment)
@@ -207,6 +211,45 @@ struct IssueSessionRequest {
     metadata: Option<serde_json::Value>,
 }
 
+async fn revoke_sessions(
+    State(state): State<PublicApiState>,
+    Path(path): Path<ActorPath>,
+    headers: HeaderMap,
+    request: Result<Json<RevokeSessionsRequest>, JsonRejection>,
+) -> Result<Json<RevokeSessionsReply>, ApiError> {
+    authorized_admin(&state.admin, &headers)?;
+    let actor = path.into_actor();
+    actor.validate().map_err(ApiError::bad_request)?;
+    let Json(request) = request.map_err(ApiError::json)?;
+    if request
+        .subject
+        .as_ref()
+        .is_some_and(|subject| subject.is_empty() || subject.len() > 128)
+    {
+        return Err(ApiError::bad_request(
+            "subject must be between 1 and 128 bytes",
+        ));
+    }
+    let revoked_before_ms = state
+        .invocations
+        .revoke_sessions(&actor, request.subject.as_deref())
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(RevokeSessionsReply { revoked_before_ms }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RevokeSessionsRequest {
+    subject: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RevokeSessionsReply {
+    revoked_before_ms: i64,
+}
+
 async fn find_websocket(
     State(state): State<PublicApiState>,
     Path(path): Path<ActorPath>,
@@ -249,6 +292,7 @@ async fn edge_socket_event(
     authorized_admin(&state.admin, &headers)?;
     let Json(EdgeSocketEvent {
         home_region,
+        session,
         invocation,
     }) = request.map_err(ApiError::json)?;
     invocation.actor.validate().map_err(ApiError::bad_request)?;
@@ -263,7 +307,12 @@ async fn edge_socket_event(
     let (actor, event) = (invocation.actor.clone(), invocation.event.clone());
     let dispatched = gateway
         .connections
-        .dispatch(&state.invocations, home_region.as_deref(), invocation)
+        .dispatch(
+            &state.invocations,
+            home_region.as_deref(),
+            session.as_ref(),
+            invocation,
+        )
         .await;
     Ok(Json(match dispatched {
         Ok(effects) => {
@@ -272,6 +321,7 @@ async fn edge_socket_event(
                 .log_committed_socket_message(&actor, &event);
             SocketEventReply::Completed { effects }
         }
+        Err(error) if error.is::<super::session::SessionRevoked>() => SocketEventReply::Revoked,
         Err(error) => SocketEventReply::Failed {
             message: format!("{error:#}"),
         },
@@ -462,18 +512,20 @@ pub(super) async fn resolve_actor_target(
         timings.client_authenticated_at_ms = Some(timings.elapsed_ms());
         let grant = match grant {
             Some(grant) => {
-                let contract = state
-                    .admin
-                    .deployment_contract(&actor.project_id)
-                    .await
-                    .map_err(ApiError::internal)?
-                    .ok_or_else(|| {
-                        ApiError::new(
-                            StatusCode::NOT_FOUND,
-                            "not_found",
-                            "actor contract not found",
-                        )
-                    })?;
+                let (contract, current) = tokio::join!(
+                    state.admin.deployment_contract(&actor.project_id),
+                    state
+                        .invocations
+                        .ensure_session_current(actor, &grant.subject, grant.iat)
+                );
+                current.map_err(ApiError::session)?;
+                let contract = contract.map_err(ApiError::internal)?.ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        "actor contract not found",
+                    )
+                })?;
                 Some(
                     grant
                         .invocation(
@@ -738,6 +790,18 @@ impl ApiError {
             "invalid_request",
             error.to_string(),
         )
+    }
+
+    fn session(error: anyhow::Error) -> Self {
+        if error.is::<super::session::SessionRevoked>() {
+            Self::new(
+                StatusCode::UNAUTHORIZED,
+                "session_revoked",
+                error.to_string(),
+            )
+        } else {
+            Self::internal(error)
+        }
     }
 
     pub(super) fn unauthorized(message: impl Into<String>) -> Self {

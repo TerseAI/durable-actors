@@ -61,6 +61,17 @@ function actorDescriptor(actorName: string, rpc: string): string {
         dependencies: import("./runtime/index.js").SocketProxyDependencies = {}
     ): Promise<import("./runtime/index.js").ActorSession> {
         return new ActorProxy(options, dependencies).prepareSession({ ...authorization, actorName: ${JSON.stringify(actorName)} })
+    },
+    ${usageComment("End a user's access to an actor before their sessions expire.", `await actors.${actorName}.revokeSessions({ actorId: "actor-id", subject: "user-id" })`)}
+    revokeSessions(
+        revocation: {
+            actorId: string
+            subject?: string
+        },
+        options: import("./runtime/index.js").SocketProxyOptions = {},
+        dependencies: import("./runtime/index.js").SocketProxyDependencies = {}
+    ): Promise<import("./runtime/index.js").RevokedSessions> {
+        return new ActorProxy(options, dependencies).revokeSessions({ ...revocation, actorName: ${JSON.stringify(actorName)} })
     }
 }`
 }

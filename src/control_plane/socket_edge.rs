@@ -15,6 +15,7 @@ use super::{
         DEFAULT_JWT_TTL_SECONDS, SOCKET_BUS_NAMESPACE, platform_events, platform_telemetry_config,
         redis_config, required, validated_http_url,
     },
+    session::SessionRevoked,
     socket_bus::RedisSocketBus,
     socket_gateway::{EdgeSocketEvent, SocketEventReply, SocketGateway},
 };
@@ -201,10 +202,13 @@ impl SocketDispatcher for EdgeSocketDispatcher {
     ) -> Result<Vec<ActorSocketEffect>> {
         let event = EdgeSocketEvent {
             home_region: admission.home_region.clone(),
+            session: admission.session.clone(),
             invocation,
         };
         let result = self.send(&event).await;
-        if let Err(error) = &result {
+        if let Err(error) = &result
+            && !error.is::<SessionRevoked>()
+        {
             tracing::warn!(actor = %admission.actor.storage_key().as_str(), error = %format!("{error:#}"), "socket event delivery failed");
         }
         result
@@ -296,6 +300,7 @@ impl EdgeSocketDispatcher {
                 Ok(reply) => match reply.error_for_status()?.json().await? {
                     SocketEventReply::Completed { effects } => return Ok(effects),
                     SocketEventReply::NotExecuted => {}
+                    SocketEventReply::Revoked => return Err(SessionRevoked.into()),
                     SocketEventReply::Failed { message } => anyhow::bail!("{message}"),
                 },
             }

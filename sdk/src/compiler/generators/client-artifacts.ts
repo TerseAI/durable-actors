@@ -20,7 +20,7 @@ import { createActorStub as $createActorStub, SocketProxy as $SocketProxy } from
 import type { ActorTypes as $ActorTypes } from "./types.js"
 export { createActorTransport, createActorSessionTransport, connectActor, ActorSessionRejectedError, ActorInvocationError } from "./runtime/index.js"
 export type { ActorSession, ActorSessionTransportOptions, ActorSessionTransport, ActorConnection, ActorConnectionEventMap, ActorConnectionOptions } from "./runtime/index.js"
-export type { ActorRpcTransport, DurableActorsClientOptions, SocketGrant, SocketProxyDependencies, SocketProxyOptions } from "./runtime/index.js"
+export type { ActorRpcTransport, DurableActorsClientOptions, RevokedSessions, SocketGrant, SocketProxyDependencies, SocketProxyOptions } from "./runtime/index.js"
 
 ${usageComment("Types for actor state and socket messages.", exampleActor && `type State = actors.${exampleActor}.State`)}
 export declare namespace actors {
