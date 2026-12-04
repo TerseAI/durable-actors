@@ -213,6 +213,7 @@ The connection is the SDK's `ActorConnection`, which follows the WebSocket API: 
 
 - **Renewal.** 30 seconds before a session expires, the connection gets a new one from `getSession` and sends it on the open socket. A renewal must be for the same subject; one with different metadata closes the socket with code 4102, and the connection reconnects with it.
 - **Expiry.** A socket whose session expires without a renewal closes with code 4101, and the connection reconnects with a new session. To cut off a user, stop issuing their sessions; their access ends within one session lifetime. Throw `ActorSessionRejectedError` from `getSession` to stop reconnecting.
+- **Revocation.** `await actors.Document.revokeSessions({ actorId: "doc-42", subject: "user-7" })` closes the user's open sockets on the actor at once with code 4004, or every user's when `subject` is omitted, and the connections do not reconnect. A session already issued stays valid until it expires, so stop renewing it; mint shorter sessions for a shorter window.
 - **Drops.** The connection reconnects after a drop, except after a close code from 4000 to 4099. Calls in flight fail with `outcome_unknown` and are not resent.
 
 To call without a socket, `createActorSessionTransport({ projectId, getSession })` sends each call over HTTPS with the same session.

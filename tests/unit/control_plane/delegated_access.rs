@@ -355,3 +355,34 @@ async fn sessions_cannot_use_the_reserved_invoke_key_subject() -> Result<()> {
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn revoking_sessions_needs_the_admin_secret() -> Result<()> {
+    let (service, admin, _expiry, _verifier) = fixture(Some("admin-secret")).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!(
+        "http://{}/v1/projects/default/actors/ChatRoom/room/revoke-sessions",
+        listener.local_addr()?
+    );
+    let router = super::super::super::public_api::router(service, admin);
+    let server = tokio::spawn(async { axum::serve(listener, router).await });
+    let client = reqwest::Client::new();
+    let revoke = async |token: &str| {
+        let body = json!({"subject": "alice"});
+        client
+            .post(&url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+    };
+    assert_eq!(revoke("invalid").await?.status(), 401);
+    let reply: Value = revoke("admin-secret")
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(reply["revokedBeforeMs"].as_i64().unwrap() <= unix_seconds()? * 1000 + 1000);
+    server.abort();
+    Ok(())
+}
