@@ -26,8 +26,9 @@ futures-util = "0.3"
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 clap = { version = "4", features = ["derive", "env"] }
 tempfile = "3"
-axum = { version = "0.8", features = ["ws", "http2"] }
+axum = { version = "0.8", features = ["http2"] }
 bytes = "1"
+yawc = { version = "0.5", default-features = false, features = ["axum"] }
 crc32c = "0.6"
 http-body = "1"
 http-body-util = "0.1"

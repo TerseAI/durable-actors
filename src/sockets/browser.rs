@@ -3,9 +3,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use bytes::Bytes;
 use futures_util::SinkExt;
 use tokio::task::JoinHandle;
+use yawc::{Frame, HttpWebSocket as WebSocket, WebSocketError, frame::OpCode};
 
 use super::{OutboundMessage, SocketReceiver, SocketRegistry, socket_channel};
 use crate::actor::{
@@ -142,7 +143,7 @@ impl Session {
                         self.start_message(message);
                     }
                 }
-                inbound = socket.recv() => self.receive(socket, inbound).await?,
+                inbound = socket.next_frame() => self.receive(socket, inbound).await?,
                 outbound = self.outbound.recv() => self.send_outbound(socket, outbound.ok_or_else(|| Closed::new(1006, "socket closed"))?).await?,
             }
         }
@@ -151,41 +152,50 @@ impl Session {
     async fn receive(
         &mut self,
         socket: &mut WebSocket,
-        inbound: Option<Result<Message, axum::Error>>,
+        inbound: Result<Frame, WebSocketError>,
     ) -> Result<(), Closed> {
-        match inbound {
-            Some(Ok(Message::Text(text))) => {
-                self.traffic.messages_in += 1;
-                self.traffic.bytes_in += text.len() as u64;
-                if let Some(response) = self
-                    .state
-                    .registry
-                    .auto_response(&self.ticket.actor, &text)
-                    .await
-                {
-                    self.send_frame(socket, Message::Text(response.into()))
-                        .await
-                } else {
-                    self.enqueue(ActorSocketMessage::Text {
-                        data: text.to_string(),
-                    })
-                }
+        let frame = match inbound {
+            Ok(frame) => frame,
+            Err(WebSocketError::FrameTooLarge) => {
+                // yawc has already queued its own 1009 close frame.
+                return Err(Closed {
+                    received: true,
+                    ..Closed::new(1009, "message exceeds 32 MiB")
+                });
             }
-            Some(Ok(Message::Ping(data))) => self.send_frame(socket, Message::Pong(data)).await,
-            Some(Ok(Message::Pong(_))) => Ok(()),
-            Some(Ok(Message::Close(frame))) => Err(Closed {
-                code: frame.as_ref().map_or(1005, |frame| frame.code),
-                reason: frame.map_or_else(String::new, |frame| frame.reason.to_string()),
+            Err(_) => return Err(Closed::new(1006, "transport closed")),
+        };
+        match frame.opcode() {
+            OpCode::Text => self.receive_text(socket, frame.as_str()).await,
+            OpCode::Close => Err(Closed {
+                code: frame.close_code().map_or(1005, u16::from),
+                reason: frame
+                    .close_reason()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+                    .to_owned(),
                 received: true,
             }),
-            Some(Ok(Message::Binary(_))) => {
-                Err(Closed::new(4400, "socket messages must be JSON text"))
-            }
-            Some(Err(error)) if super::message_too_large(&error) => {
-                Err(Closed::new(1009, "message exceeds 32 MiB"))
-            }
-            Some(Err(_)) | None => Err(Closed::new(1006, "transport closed")),
+            OpCode::Binary => Err(Closed::new(4400, "socket messages must be JSON text")),
+            _ => Ok(()),
         }
+    }
+
+    async fn receive_text(&mut self, socket: &mut WebSocket, text: &str) -> Result<(), Closed> {
+        self.traffic.messages_in += 1;
+        self.traffic.bytes_in += text.len() as u64;
+        if let Some(response) = self
+            .state
+            .registry
+            .auto_response(&self.ticket.actor, text)
+            .await
+        {
+            return self.send_text(socket, Bytes::from(response)).await;
+        }
+        self.enqueue(ActorSocketMessage::Text {
+            data: text.to_owned(),
+        })
     }
 
     fn enqueue(&mut self, message: ActorSocketMessage) -> Result<(), Closed> {
@@ -218,25 +228,14 @@ impl Session {
         outbound: OutboundMessage,
     ) -> Result<(), Closed> {
         match outbound {
-            OutboundMessage::Control(value) => {
-                self.send_frame(socket, Message::Text(value.to_string().into()))
-                    .await
-            }
-            OutboundMessage::Message(ActorSocketMessage::Text { data }) => {
-                self.send_frame(socket, Message::Text(data.into())).await
-            }
-            OutboundMessage::Message(_) => {
-                Err(Closed::new(4400, "actor produced a binary message"))
-            }
+            OutboundMessage::Text(text) => self.send_text(socket, text).await,
             OutboundMessage::Close { code, reason } => Err(Closed::new(code, reason)),
         }
     }
 
-    async fn send_frame(&mut self, socket: &mut WebSocket, frame: Message) -> Result<(), Closed> {
-        if let Message::Text(text) = &frame {
-            self.traffic.messages_out += 1;
-            self.traffic.bytes_out += text.len() as u64;
-        }
+    async fn send_text(&mut self, socket: &mut WebSocket, text: Bytes) -> Result<(), Closed> {
+        self.traffic.messages_out += 1;
+        self.traffic.bytes_out += text.len() as u64;
         self.state
             .dispatcher
             .ensure_authority()
@@ -244,7 +243,7 @@ impl Session {
         tokio::select! {
             biased;
             _ = self.state.stop.cancelled() => Err(Closed::new(1012, "socket gateway stopping")),
-            result = socket.send(frame) => result.map_err(|_| Closed::new(1006, "transport closed")),
+            result = socket.send(Frame::text(text)) => result.map_err(|_| Closed::new(1006, "transport closed")),
         }
     }
 
@@ -299,20 +298,21 @@ async fn close(socket: &mut WebSocket, closed: &Closed) -> bool {
     }
     tokio::time::timeout(Duration::from_secs(1), async {
         if closed.received {
-            return socket.flush().await.is_ok();
+            // yawc queues its close reply and sends it on the next read, which then ends.
+            return matches!(
+                socket.next_frame().await,
+                Err(WebSocketError::ConnectionClosed)
+            );
         }
         if socket
-            .send(Message::Close(Some(CloseFrame {
-                code: closed.code,
-                reason: closed.reason.clone().into(),
-            })))
+            .send(Frame::close(closed.code.into(), &closed.reason))
             .await
             .is_err()
         {
             return false;
         }
-        while let Some(Ok(message)) = socket.recv().await {
-            if matches!(message, Message::Close(_)) {
+        while let Ok(frame) = socket.next_frame().await {
+            if frame.opcode() == OpCode::Close {
                 return socket.flush().await.is_ok();
             }
         }

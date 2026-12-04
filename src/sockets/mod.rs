@@ -2,18 +2,17 @@ use crate::actor::{
     ActorKey, ActorSocketConnection, ActorSocketEffect, ActorSocketEvent, ActorSocketMessage,
     ActorSocketTagMatch,
 };
+use bytes::Bytes;
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use tokio::sync::{RwLock, mpsc};
 
 pub(crate) mod browser;
 pub(crate) mod operations;
 pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 32768;
-pub(crate) const READ_BUFFER_BYTES: usize = 8 * 1024;
-pub(crate) const WRITE_BUFFER_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) fn max_connections(
@@ -30,14 +29,27 @@ pub(crate) fn max_connections(
     Ok(value)
 }
 
-pub(crate) fn message_too_large(error: &axum::Error) -> bool {
-    use std::error::Error;
-    matches!(
-        error
-            .source()
-            .and_then(|source| source.downcast_ref::<tokio_tungstenite::tungstenite::Error>()),
-        Some(tokio_tungstenite::tungstenite::Error::Capacity(_))
-    )
+const COMPRESSION_THRESHOLD_BYTES: usize = 1024;
+const BUFFER_BYTES: usize = 8 * 1024;
+
+/// Browser socket settings: permessage-deflate without context takeover, so deflate state is
+/// borrowed from one pool per process while compressing instead of held by every socket.
+pub(crate) fn socket_options() -> yawc::Options {
+    static POOL: OnceLock<yawc::DeflatePool> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        yawc::DeflatePool::new(std::thread::available_parallelism().map_or(4, usize::from))
+    });
+    yawc::Options::default()
+        .with_utf8()
+        // yawc rejects a payload equal to its limit.
+        .with_max_payload_read(MAX_MESSAGE_BYTES + 1)
+        .with_read_buffer_capacity(BUFFER_BYTES)
+        .with_write_buffer_capacity(BUFFER_BYTES)
+        .with_low_latency_compression()
+        .server_no_context_takeover()
+        .client_no_context_takeover()
+        .with_deflate_pool(pool.clone())
+        .with_compression_threshold(COMPRESSION_THRESHOLD_BYTES)
 }
 
 #[derive(Clone)]
@@ -74,10 +86,29 @@ struct RegisteredSocket {
     state_ready: bool,
 }
 
+/// Serialized once and shared: every recipient of a broadcast holds the same bytes.
+#[derive(Clone)]
 pub(crate) enum OutboundMessage {
-    Message(ActorSocketMessage),
-    Control(Value),
+    Text(Bytes),
     Close { code: u16, reason: String },
+}
+
+impl OutboundMessage {
+    fn json(value: &Value) -> Self {
+        Self::Text(Bytes::from(value.to_string()))
+    }
+}
+
+impl From<ActorSocketMessage> for OutboundMessage {
+    fn from(message: ActorSocketMessage) -> Self {
+        match message {
+            ActorSocketMessage::Text { data } => Self::Text(Bytes::from(data)),
+            ActorSocketMessage::Binary { .. } => Self::Close {
+                code: 4400,
+                reason: "actor produced a binary message".into(),
+            },
+        }
+    }
 }
 
 impl Default for SocketRegistry {
@@ -337,8 +368,8 @@ impl SocketRegistry {
                     .and_then(|connections| connections.get_mut(&connection_id))
                 {
                     entry.state_ready = true;
-                    let _ = entry.outbound.send(OutboundMessage::Control(
-                        serde_json::json!({ "type":"state", "state":state, "version":version }),
+                    let _ = entry.outbound.send(OutboundMessage::json(
+                        &serde_json::json!({ "type":"state", "state":state, "version":version }),
                     ));
                 }
             }
@@ -354,11 +385,13 @@ impl SocketRegistry {
                 let except_connection_ids: HashSet<_> = except_connection_ids.into_iter().collect();
                 let entries = self.entries.read().await;
                 if let Some(connections) = entries.get(actor) {
-                    let value = serde_json::json!({ "type":"state_update", "changes":changes, "removed":removed, "version":version });
+                    let message = OutboundMessage::json(
+                        &serde_json::json!({ "type":"state_update", "changes":changes, "removed":removed, "version":version }),
+                    );
                     for entry in connections.values().filter(|entry| {
                         entry.state_ready && !except_connection_ids.contains(&entry.connection.id)
                     }) {
-                        let _ = entry.outbound.send(OutboundMessage::Control(value.clone()));
+                        let _ = entry.outbound.send(message.clone());
                     }
                 }
             }
@@ -394,8 +427,9 @@ impl SocketRegistry {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
+                let message = OutboundMessage::from(message);
                 for sender in recipients {
-                    let _ = sender.send(OutboundMessage::Message(message.clone()));
+                    let _ = sender.send(message.clone());
                 }
             }
             ActorSocketEffect::SetMetadata {
@@ -431,7 +465,7 @@ impl SocketRegistry {
                 message,
             } => {
                 if let Some(sender) = self.sender(actor, &connection_id).await {
-                    let _ = sender.send(OutboundMessage::Message(message));
+                    let _ = sender.send(OutboundMessage::from(message));
                 }
             }
             ActorSocketEffect::Close {

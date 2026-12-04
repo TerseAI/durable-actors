@@ -173,9 +173,7 @@ async fn broadcast_matches_all_or_any_tags_and_preserves_exclusions() {
                 "mode={mode:?}, socket={id}"
             );
             if let Some(message) = delivered {
-                assert!(
-                    matches!(message, OutboundMessage::Message(ActorSocketMessage::Text { data }) if data == "ready")
-                );
+                assert!(matches!(message, OutboundMessage::Text(data) if data == "ready"));
             }
             assert!(receiver.try_recv().is_err(), "duplicate delivery to {id}");
         }
@@ -300,11 +298,11 @@ async fn registry_retains_metadata_tags_and_outbound_messages() {
     );
     assert!(matches!(
         messages.recv().await,
-        Some(OutboundMessage::Message(ActorSocketMessage::Text { data })) if data == "hello"
+        Some(OutboundMessage::Text(data)) if data == "hello"
     ));
     assert!(matches!(
         messages.recv().await,
-        Some(OutboundMessage::Message(ActorSocketMessage::Text { data })) if data == "everyone"
+        Some(OutboundMessage::Text(data)) if data == "everyone"
     ));
 }
 
