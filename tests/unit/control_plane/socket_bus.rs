@@ -24,7 +24,7 @@ async fn open(
         metadata: serde_json::json!({ "socket": id }),
         tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
     };
-    assert!(registry.insert(actor, connection, None, sender).await);
+    assert!(registry.insert(actor, connection, sender).await);
     registry.activate(actor, id).await;
     receiver
 }

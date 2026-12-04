@@ -213,18 +213,8 @@ The connection is the SDK's `ActorConnection`, which follows the WebSocket API: 
 
 - **Renewal.** 30 seconds before a session expires, the connection gets a new one from `getSession` and sends it on the open socket. A renewal must be for the same subject; one with different metadata closes the socket with code 4102, and the connection reconnects with it.
 - **Expiry.** A socket whose session expires without a renewal closes with code 4101, and the connection reconnects with a new session. Throw `ActorSessionRejectedError` from `getSession` to stop reconnecting. To cut off a user at once, revoke their sessions.
-- **Drops.** The connection reconnects after a drop, except after a close code from 4000 to 4099, such as 4004 when the user's sessions are revoked. Calls in flight fail with `outcome_unknown` and are not resent.
-
-#### Revoking sessions
-
-Your backend ends a user's access to one actor before their sessions expire:
-
-```typescript
-await actors.Document.revokeSessions({ actorId: "doc-42", subject: "user-7" })
-await actors.Document.revokeSessions({ actorId: "doc-42" }) // every user's sessions on this actor
-```
-
-It needs `DURABLE_ACTORS_SECRET`, like `prepareSession`. The user's open sockets on the actor close with code 4004, and the connection does not reconnect; the actor's `onDisconnect` receives the code. Sessions issued before the call are refused on that actor, whatever actor they were scoped to: HTTP calls get `401` with code `session_revoked`, and new sockets close with 4004. Sessions issued after the call resolves work, so a backend can revoke and then issue a new session, for example after a role change. The call takes up to about 1.5 seconds. Calls that already started finish, and sockets from `prepareWebsocket` are not affected.
+- **Revocation.** `await actors.Document.revokeSessions({ actorId: "doc-42", subject: "user-7" })` ends the user's access to the actor, or every user's when `subject` is omitted. Their sockets close with code 4004, and their earlier sessions get `401` with code `session_revoked`. Sessions issued after it resolves, within about 1.5 seconds, work.
+- **Drops.** The connection reconnects after a drop, except after a close code from 4000 to 4099. Calls in flight fail with `outcome_unknown` and are not resent.
 
 To call without a socket, `createActorSessionTransport({ projectId, getSession })` sends each call over HTTPS with the same session.
 

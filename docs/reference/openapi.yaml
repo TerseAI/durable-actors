@@ -199,7 +199,7 @@ paths:
             tags: [Sessions]
             summary: Revoke a subject's sessions on an actor
             security: [{ ApiKey: [] }]
-            description: Requires the administrative secret. Refuses the subject's sessions on this actor, or every subject's when `subject` is omitted, that were issued before `revokedBeforeMs`, whatever actor the session was scoped to. `invoke`, `find-actor` and socket method calls with such a session fail with 401 and code `session_revoked`, and a new session socket closes with code 4004. The subject's open session sockets on the actor close with code 4004. Sessions issued after the reply are accepted, so the call waits up to about 1.5 seconds before replying. Calls already in progress finish, and ticket sockets are not affected.
+            description: Requires the administrative secret. Refuses the subject's sessions on this actor, or every subject's when `subject` is omitted, issued before `revokedBeforeMs`. Calls with them fail with 401 and code `session_revoked`, and their session sockets close with code 4004. Sessions issued after the reply, which takes up to about 1.5 seconds, work.
             requestBody:
                 required: true
                 content:
@@ -208,7 +208,7 @@ paths:
                             type: object
                             additionalProperties: false
                             properties:
-                                subject: { type: string, minLength: 1, maxLength: 128, description: "The user whose sessions to revoke. Omit to revoke every session on the actor." }
+                                subject: { type: string, minLength: 1 }
             responses:
                 "200":
                     description: Sessions issued before `revokedBeforeMs` are refused on the actor.
@@ -218,7 +218,7 @@ paths:
                                 type: object
                                 required: [revokedBeforeMs]
                                 properties:
-                                    revokedBeforeMs: { type: integer, format: int64, description: "Unix milliseconds. Sessions issued earlier are refused." }
+                                    revokedBeforeMs: { type: integer, format: int64 }
                 "400": { $ref: "#/components/responses/InvalidRequest" }
                 "401": { $ref: "#/components/responses/Unauthenticated" }
                 "500": { $ref: "#/components/responses/Internal" }

@@ -42,7 +42,6 @@ pub(crate) const DURATION_MS: &str = "durable_actors.duration_ms";
 pub(crate) const SANDBOX_ID: &str = "durable_actors.sandbox_id";
 pub(crate) const KILL_REASON: &str = "durable_actors.kill_reason";
 pub(crate) const SUBJECT: &str = "durable_actors.subject";
-pub(crate) const REVOKED_BEFORE_MS: &str = "durable_actors.revoked_before_ms";
 
 const TENANT_PREFIX: &str = "durable_actors.";
 

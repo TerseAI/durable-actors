@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 use tokio::sync::{RwLock, mpsc};
+use tokio_util::sync::CancellationToken;
 
 pub(crate) mod browser;
 pub(crate) mod operations;
@@ -81,11 +82,10 @@ impl std::ops::DerefMut for RoomSockets {
 #[derive(Clone)]
 struct RegisteredSocket {
     connection: ActorSocketConnection,
-    /// Who the socket's session is for; ticket sockets have none.
-    subject: Option<String>,
     outbound: SocketSender,
     open: bool,
     state_ready: bool,
+    session: Option<(browser::AdmittedSession, CancellationToken)>,
 }
 
 /// Serialized once and shared: every recipient of a broadcast holds the same bytes.
@@ -183,28 +183,47 @@ impl SocketRegistry {
         }
     }
 
-    /// Closes the actor's session sockets held here: the subject's, or every subject's.
-    pub(crate) async fn close_sessions(
+    /// Revokes the actor's session sockets held here whose session was issued before
+    /// `revoked_before_ms`: the subject's, or every subject's.
+    pub(crate) async fn revoke_sessions(
         &self,
         actor: &ActorKey,
         subject: Option<&str>,
-        code: u16,
-        reason: &str,
+        revoked_before_ms: i64,
     ) {
-        if let Some(sockets) = self.entries.read().await.get(actor) {
-            for entry in sockets.values() {
-                if entry
-                    .subject
-                    .as_deref()
-                    .is_some_and(|held| subject.is_none_or(|subject| subject == held))
-                {
-                    let _ = entry.outbound.send(OutboundMessage::Close {
-                        code,
-                        reason: reason.into(),
-                    });
-                }
+        let entries = self.entries.read().await;
+        let sessions = entries
+            .get(actor)
+            .into_iter()
+            .flat_map(|sockets| sockets.values())
+            .filter_map(|entry| entry.session.as_ref());
+        for (session, revoked) in sessions {
+            if subject.is_none_or(|subject| subject == session.subject)
+                && session.issued_at * 1000 < revoked_before_ms
+            {
+                revoked.cancel();
             }
         }
+    }
+
+    /// Records the session a socket opened with; the token is cancelled when it is revoked.
+    pub(crate) async fn admit_session(
+        &self,
+        actor: &ActorKey,
+        connection_id: &str,
+        session: browser::AdmittedSession,
+    ) -> CancellationToken {
+        let revoked = CancellationToken::new();
+        if let Some(entry) = self
+            .entries
+            .write()
+            .await
+            .get_mut(actor)
+            .and_then(|sockets| sockets.get_mut(connection_id))
+        {
+            entry.session = Some((session, revoked.clone()));
+        }
+        revoked
     }
 
     pub(crate) async fn holds_any(
@@ -223,7 +242,6 @@ impl SocketRegistry {
         &self,
         actor: &ActorKey,
         connection: ActorSocketConnection,
-        subject: Option<String>,
         outbound: SocketSender,
     ) -> bool {
         let mut entries = self.entries.write().await;
@@ -235,10 +253,10 @@ impl SocketRegistry {
             connection.id.clone(),
             RegisteredSocket {
                 connection,
-                subject,
                 outbound,
                 open: false,
                 state_ready: false,
+                session: None,
             },
         );
         true

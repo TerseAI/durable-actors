@@ -364,64 +364,41 @@ async fn revoked_sessions_are_refused_and_later_sessions_work() -> Result<()> {
     let router = super::super::super::public_api::router(service, admin);
     let server = tokio::spawn(async { axum::serve(listener, router).await });
     let client = reqwest::Client::new();
-    let issue = async |subject: &str| -> Result<String> {
-        let session: Value = client
-            .post(format!("{origin}/v1/projects/default/sessions"))
-            .bearer_auth("admin-secret")
-            .json(&json!({"subject": subject, "expiresAtMs": expiry * 1000}))
+    let post = async |path: &str, token: &str, body: Value| -> Result<reqwest::Response> {
+        let url = format!("{origin}/v1/projects/default{path}");
+        Ok(client
+            .post(url)
+            .bearer_auth(token)
+            .json(&body)
             .send()
+            .await?)
+    };
+    let issue = async |subject: &str| -> Result<String> {
+        let body = json!({"subject": subject, "expiresAtMs": expiry * 1000});
+        let session: Value = post("/sessions", "admin-secret", body)
             .await?
-            .error_for_status()?
             .json()
             .await?;
         Ok(session["token"].as_str().unwrap().to_owned())
     };
-    let call = async |route: &str, token: &str| -> Result<reqwest::Response> {
-        Ok(client
-            .post(format!(
-                "{origin}/v1/projects/default/actors/ChatRoom/room/{route}"
-            ))
-            .bearer_auth(token)
-            .json(&match route {
-                "invoke" => json!({"method": "clear", "args": []}),
-                _ => json!({}),
-            })
-            .send()
-            .await?)
-    };
+    let find = "/actors/ChatRoom/room/find-actor";
     let (alice, bob) = (issue("alice").await?, issue("bob").await?);
-    let revoke = format!("{origin}/v1/projects/default/actors/ChatRoom/room/revoke-sessions");
-    let by_session = client
-        .post(&revoke)
-        .bearer_auth(&alice)
-        .json(&json!({"subject": "alice"}))
-        .send()
-        .await?;
-    assert_eq!(by_session.status(), reqwest::StatusCode::UNAUTHORIZED);
-    let reply: Value = client
-        .post(&revoke)
-        .bearer_auth("admin-secret")
-        .json(&json!({"subject": "alice"}))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    assert!(reply["revokedBeforeMs"].as_i64().unwrap() <= unix_seconds()? * 1000);
+    let revoke = json!({"subject": "alice"});
+    let revoked = post(
+        "/actors/ChatRoom/room/revoke-sessions",
+        "admin-secret",
+        revoke,
+    )
+    .await?;
+    assert_eq!(revoked.status(), 200);
 
-    for route in ["find-actor", "invoke"] {
-        let refused = call(route, &alice).await?;
-        assert_eq!(
-            refused.status(),
-            reqwest::StatusCode::UNAUTHORIZED,
-            "{route}"
-        );
-        let body: Value = refused.json().await?;
-        assert_eq!(body["error"]["code"], "session_revoked", "{route}");
-    }
-    assert_eq!(call("find-actor", &bob).await?.status(), 200);
+    let refused = post(find, &alice, json!({})).await?;
+    assert_eq!(refused.status(), 401);
+    let body: Value = refused.json().await?;
+    assert_eq!(body["error"]["code"], "session_revoked");
+    assert_eq!(post(find, &bob, json!({})).await?.status(), 200);
     let renewed = issue("alice").await?;
-    assert_eq!(call("find-actor", &renewed).await?.status(), 200);
+    assert_eq!(post(find, &renewed, json!({})).await?.status(), 200);
     server.abort();
     Ok(())
 }

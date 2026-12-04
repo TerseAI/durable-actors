@@ -1,6 +1,6 @@
 use crate::{
     actor::{ActorKey, ActorSocketConnection, ActorSocketEffect},
-    sockets::{SocketRegistry, browser::SESSION_REVOKED},
+    sockets::SocketRegistry,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
@@ -25,8 +25,14 @@ pub(super) trait SocketBus: Send + Sync {
     async fn watch(&self, actor: &ActorKey) -> Result<()>;
     async fn unwatch(&self, actor: &ActorKey);
     async fn publish(&self, actor: &ActorKey, effects: Vec<ActorSocketEffect>) -> Result<()>;
-    /// Closes the actor's session sockets on every gateway: the subject's, or every subject's.
-    async fn close_sessions(&self, actor: &ActorKey, subject: Option<&str>) -> Result<()>;
+    /// Closes the subject's session sockets on every gateway, or every subject's, whose session
+    /// was issued before `revoked_before_ms`.
+    async fn revoke_sessions(
+        &self,
+        actor: &ActorKey,
+        subject: Option<&str>,
+        revoked_before_ms: i64,
+    ) -> Result<()>;
     async fn connections(
         &self,
         actor: &ActorKey,
@@ -83,9 +89,16 @@ impl SocketBus for MemorySocketBus {
         Ok(())
     }
 
-    async fn close_sessions(&self, actor: &ActorKey, subject: Option<&str>) -> Result<()> {
+    async fn revoke_sessions(
+        &self,
+        actor: &ActorKey,
+        subject: Option<&str>,
+        revoked_before_ms: i64,
+    ) -> Result<()> {
         for gateway in self.hub.gateways() {
-            close_sessions(&gateway, actor, subject).await;
+            gateway
+                .revoke_sessions(actor, subject, revoked_before_ms)
+                .await;
         }
         Ok(())
     }
@@ -162,9 +175,10 @@ enum Envelope {
         /// The sockets the effects are for; `None` when they concern every socket of the actor.
         connection_ids: Option<BTreeSet<String>>,
     },
-    CloseSessions {
+    RevokeSessions {
         actor: ActorKey,
         subject: Option<String>,
+        revoked_before_ms: i64,
     },
     Question {
         id: String,
@@ -439,8 +453,14 @@ impl Shared {
                 key,
                 connection_ids,
             } => self.receive_stored(&actor, &key, connection_ids).await,
-            Envelope::CloseSessions { actor, subject } => {
-                close_sessions(&self.registry, &actor, subject.as_deref()).await
+            Envelope::RevokeSessions {
+                actor,
+                subject,
+                revoked_before_ms,
+            } => {
+                self.registry
+                    .revoke_sessions(&actor, subject.as_deref(), revoked_before_ms)
+                    .await
             }
             Envelope::Question {
                 id,
@@ -575,12 +595,6 @@ impl StoredEffects {
     }
 }
 
-async fn close_sessions(registry: &SocketRegistry, actor: &ActorKey, subject: Option<&str>) {
-    registry
-        .close_sessions(actor, subject, SESSION_REVOKED, "session revoked")
-        .await;
-}
-
 fn connection_ids(effects: &[ActorSocketEffect]) -> Option<BTreeSet<String>> {
     effects
         .iter()
@@ -680,10 +694,16 @@ impl SocketBus for RedisSocketBus {
         self.shared.publish_effects(actor, effects).await
     }
 
-    async fn close_sessions(&self, actor: &ActorKey, subject: Option<&str>) -> Result<()> {
-        let envelope = Envelope::CloseSessions {
+    async fn revoke_sessions(
+        &self,
+        actor: &ActorKey,
+        subject: Option<&str>,
+        revoked_before_ms: i64,
+    ) -> Result<()> {
+        let envelope = Envelope::RevokeSessions {
             actor: actor.clone(),
             subject: subject.map(str::to_owned),
+            revoked_before_ms,
         };
         self.shared
             .publish(&self.shared.actor_channel(actor), &envelope)

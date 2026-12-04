@@ -70,7 +70,7 @@ function actorDescriptor(actorName: string, rpc: string): string {
         },
         options: import("./runtime/index.js").SocketProxyOptions = {},
         dependencies: import("./runtime/index.js").SocketProxyDependencies = {}
-    ): Promise<import("./runtime/index.js").RevokedSessions> {
+    ): Promise<{ revokedBeforeMs: number }> {
         return new ActorProxy(options, dependencies).revokeSessions({ ...revocation, actorName: ${JSON.stringify(actorName)} })
     }
 }`

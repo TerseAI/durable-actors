@@ -221,14 +221,8 @@ async fn revoke_sessions(
     let actor = path.into_actor();
     actor.validate().map_err(ApiError::bad_request)?;
     let Json(request) = request.map_err(ApiError::json)?;
-    if request
-        .subject
-        .as_ref()
-        .is_some_and(|subject| subject.is_empty() || subject.len() > 128)
-    {
-        return Err(ApiError::bad_request(
-            "subject must be between 1 and 128 bytes",
-        ));
+    if request.subject.as_deref() == Some("") {
+        return Err(ApiError::bad_request("subject must not be empty"));
     }
     let revoked_before_ms = state
         .invocations

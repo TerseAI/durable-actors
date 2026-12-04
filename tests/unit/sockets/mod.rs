@@ -22,7 +22,6 @@ async fn admission_enforces_connection_limit_and_reopens_after_disconnect() {
                         metadata: Value::Null,
                         tags: vec![]
                     },
-                    None,
                     sender.clone(),
                 )
                 .await,
@@ -36,11 +35,11 @@ async fn admission_enforces_connection_limit_and_reopens_after_disconnect() {
     };
     assert!(
         !registry
-            .insert(&actor, connection.clone(), None, sender.clone())
+            .insert(&actor, connection.clone(), sender.clone())
             .await
     );
     registry.remove(&actor, "0").await;
-    assert!(registry.insert(&actor, connection, None, sender).await);
+    assert!(registry.insert(&actor, connection, sender).await);
 }
 
 #[test]
@@ -77,7 +76,6 @@ async fn message_preparation_copies_only_the_originating_connection() {
                         metadata: json!({"id":id}),
                         tags: vec![]
                     },
-                    None,
                     outbound,
                 )
                 .await
@@ -127,7 +125,6 @@ async fn broadcast_matches_all_or_any_tags_and_preserves_exclusions() {
                         metadata: json!({}),
                         tags: Vec::new(),
                     },
-                    None,
                     outbound,
                 )
                 .await
@@ -255,7 +252,6 @@ async fn registry_retains_metadata_tags_and_outbound_messages() {
                     metadata: json!({ "userId": "user-1" }),
                     tags: Vec::new(),
                 },
-                None,
                 outbound,
             )
             .await
@@ -329,7 +325,6 @@ async fn connection_queries_count_active_sockets_and_filter_tags() {
                         metadata: Value::Null,
                         tags
                     },
-                    None,
                     sender.clone(),
                 )
                 .await
@@ -394,52 +389,29 @@ async fn automatic_responses_are_scoped_to_the_actor_and_can_be_cleared() {
 }
 
 #[tokio::test]
-async fn closing_sessions_reaches_only_the_subjects_session_sockets() {
+async fn revoking_sessions_reaches_only_older_sessions_of_the_subject() {
     let registry = SocketRegistry::default();
     let actor = ActorKey {
         project_id: "p".into(),
         actor_name: "Document".into(),
         actor_id: "doc".into(),
     };
-    let mut sockets = Vec::new();
-    for (id, subject) in [
-        ("alice", Some("alice")),
-        ("bob", Some("bob")),
-        ("ticket", None),
-    ] {
-        let (sender, receiver) = socket_channel();
+    let mut tokens = Vec::new();
+    for (id, subject, issued_at) in [("old", "alice", 1), ("new", "alice", 3), ("bob", "bob", 1)] {
+        let (sender, _receiver) = socket_channel();
         let connection = ActorSocketConnection {
             id: id.into(),
             metadata: Value::Null,
             tags: vec![],
         };
-        assert!(
-            registry
-                .insert(&actor, connection, subject.map(str::to_owned), sender)
-                .await
-        );
-        sockets.push(receiver);
+        assert!(registry.insert(&actor, connection, sender).await);
+        let session = browser::AdmittedSession {
+            subject: subject.into(),
+            issued_at,
+        };
+        tokens.push(registry.admit_session(&actor, id, session).await);
     }
-    let closed = |receiver: &mut SocketReceiver| {
-        matches!(
-            receiver.try_recv(),
-            Ok(OutboundMessage::Close { code: 4004, .. })
-        )
-    };
-
-    registry
-        .close_sessions(&actor, Some("alice"), 4004, "session revoked")
-        .await;
-    assert_eq!(
-        sockets.iter_mut().map(closed).collect::<Vec<_>>(),
-        [true, false, false]
-    );
-
-    registry
-        .close_sessions(&actor, None, 4004, "session revoked")
-        .await;
-    assert_eq!(
-        sockets.iter_mut().map(closed).collect::<Vec<_>>(),
-        [true, true, false]
-    );
+    registry.revoke_sessions(&actor, Some("alice"), 2_000).await;
+    let revoked = tokens.iter().map(|token| token.is_cancelled());
+    assert_eq!(revoked.collect::<Vec<_>>(), [true, false, false]);
 }

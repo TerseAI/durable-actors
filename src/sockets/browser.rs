@@ -31,13 +31,11 @@ pub(crate) struct SocketAdmission {
     pub actor: ActorKey,
     pub home_region: Option<String>,
     pub metadata: Value,
-    /// The session the socket opened with; ticket sockets have none.
     pub session: Option<AdmittedSession>,
 }
 
-/// Who a session socket is for, and when its session was issued, so the control plane can refuse
-/// a revoked session when the socket connects.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Who a session socket is for and when its session was issued.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AdmittedSession {
     pub subject: String,
     pub issued_at: i64,
@@ -133,13 +131,9 @@ pub(crate) async fn run(
         tags: vec![],
     };
     let (sender, receiver) = socket_channel();
-    let subject = admission
-        .session
-        .as_ref()
-        .map(|session| session.subject.clone());
     if !state
         .registry
-        .insert(&admission.actor, connection.clone(), subject, sender)
+        .insert(&admission.actor, connection.clone(), sender)
         .await
     {
         close(
@@ -149,6 +143,15 @@ pub(crate) async fn run(
         .await;
         return;
     }
+    let revocation = match admission.session.clone() {
+        Some(session) => {
+            state
+                .registry
+                .admit_session(&admission.actor, &connection.id, session)
+                .await
+        }
+        None => CancellationToken::new(),
+    };
     state.events.record(SocketEvent::Opened {
         actor: admission.actor.clone(),
         connection_id: connection.id.clone(),
@@ -165,7 +168,8 @@ pub(crate) async fn run(
         handler: None,
         traffic: Traffic::default(),
         opened: Instant::now(),
-        revoked: false,
+        revocation,
+        refused: false,
     };
     session.start(ActorSocketEvent::Connect {
         connection: session.connection.clone(),
@@ -188,8 +192,9 @@ struct Session {
     handler: Option<JoinHandle<Handled>>,
     traffic: Traffic,
     opened: Instant,
+    revocation: CancellationToken,
     /// The control plane refused the session at connect, so the actor never saw the socket.
-    revoked: bool,
+    refused: bool,
 }
 
 /// Messages and method calls run one at a time, in the order the socket received them.
@@ -224,13 +229,14 @@ impl Session {
             tokio::select! {
                 biased;
                 _ = self.state.stop.cancelled() => return Err(Closed::new(1012, "socket gateway stopping")),
+                _ = self.revocation.cancelled() => return Err(Closed::new(SESSION_REVOKED, "session revoked")),
                 _ = expiry(expires_at_ms) => return Err(Closed::new(SESSION_EXPIRED, "session expired")),
                 result = async { self.handler.as_mut().unwrap().await }, if self.handler.is_some() => {
                     self.handler.take();
                     match result.unwrap_or(Handled::Failed) {
                         Handled::Failed => return Err(Closed::new(4400, "actor socket handler failed")),
                         Handled::Revoked => {
-                            self.revoked = true;
+                            self.refused = true;
                             return Err(Closed::new(SESSION_REVOKED, "session revoked"));
                         }
                         Handled::Reply(reply) => self.send_text(socket, reply).await?,
@@ -429,10 +435,13 @@ impl Session {
             },
             at_ms: now_ms(),
         });
-        if let Some(handler) = self.handler.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), handler).await;
+        if let Some(handler) = self.handler.take()
+            && let Ok(Ok(Handled::Revoked)) =
+                tokio::time::timeout(Duration::from_secs(5), handler).await
+        {
+            self.refused = true;
         }
-        if self.revoked {
+        if self.refused {
             return;
         }
         let event = ActorSocketEvent::Disconnect {
