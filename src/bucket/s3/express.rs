@@ -222,28 +222,20 @@ impl LogZone for ExpressZone {
     }
 
     async fn read(&self, replica: &Replica, fence: bool) -> Result<Payload> {
-        let chunks = bounded(self.chunks(&replica.object, fence)).await?;
-        let parts = chunks
-            .into_iter()
-            .map(|chunk| (chunk.download, None, chunk.size));
-        self.download(parts).await
+        self.read_parts(&replica.object, fence, |chunks| {
+            Ok(chunks
+                .into_iter()
+                .map(|chunk| (chunk.download, None, chunk.size))
+                .collect())
+        })
+        .await
     }
 
     async fn read_range(&self, replica: &Replica, start: u64, length: u64) -> Result<Payload> {
-        let chunks = bounded(self.chunks(&replica.object, false)).await?;
-        let end = start + length;
-        let mut parts = Vec::new();
-        let mut offset = 0;
-        for chunk in chunks {
-            let (first, last) = (start.max(offset), end.min(offset + chunk.size));
-            if first < last {
-                let range = (first - offset, last - offset - 1);
-                parts.push((chunk.download, Some(range), last - first));
-            }
-            offset += chunk.size;
-        }
-        ensure!(offset >= end, "incomplete Express range");
-        self.download(parts).await
+        self.read_parts(&replica.object, false, |chunks| {
+            range_parts(chunks, start, length)
+        })
+        .await
     }
 
     /// Opening a segment writes nothing, so an unused one has no objects; its URLs expire.
@@ -253,6 +245,24 @@ impl LogZone for ExpressZone {
 }
 
 impl ExpressZone {
+    /// A URL dies with the control plane's Express session, so a read whose fetch fails lists and
+    /// signs again once. Listing again with a fence finds the same end.
+    async fn read_parts(
+        &self,
+        segment: &str,
+        fence: bool,
+        parts: impl Fn(Vec<Chunk>) -> Result<Vec<Part>> + Send + Sync,
+    ) -> Result<Payload> {
+        let mut retried = false;
+        loop {
+            let chunks = bounded(self.chunks(segment, fence)).await?;
+            match self.download(parts(chunks)?).await {
+                Err(error) if !retried && fetch_failed(&error) => retried = true,
+                result => return result,
+            }
+        }
+    }
+
     async fn chunks(&self, segment: &str, fence: bool) -> Result<Vec<Chunk>> {
         let request = ExpressLogRequest::Chunks {
             bucket: self.bucket.clone(),
@@ -266,10 +276,7 @@ impl ExpressZone {
     }
 
     /// Fetches a few chunks at a time, each within its own deadline, and joins them in order.
-    async fn download(
-        &self,
-        parts: impl IntoIterator<Item = (Signed, Option<(u64, u64)>, u64)>,
-    ) -> Result<Payload> {
+    async fn download(&self, parts: Vec<Part>) -> Result<Payload> {
         let mut fetches = futures_util::stream::iter(parts)
             .map(|(signed, range, bytes)| bounded_transfer(bytes, self.fetch(signed, range)))
             .buffered(REQUESTS_IN_FLIGHT);
@@ -287,6 +294,29 @@ impl ExpressZone {
         }
         Ok(request.send().await?.error_for_status()?.bytes().await?)
     }
+}
+
+/// A chunk's URL, the byte range to fetch from it (whole when absent) and the bytes expected.
+type Part = (Signed, Option<(u64, u64)>, u64);
+
+fn range_parts(chunks: Vec<Chunk>, start: u64, length: u64) -> Result<Vec<Part>> {
+    let end = start + length;
+    let mut parts = Vec::new();
+    let mut offset = 0;
+    for chunk in chunks {
+        let (first, last) = (start.max(offset), end.min(offset + chunk.size));
+        if first < last {
+            let range = (first - offset, last - offset - 1);
+            parts.push((chunk.download, Some(range), last - first));
+        }
+        offset += chunk.size;
+    }
+    ensure!(offset >= end, "incomplete Express range");
+    Ok(parts)
+}
+
+fn fetch_failed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<reqwest::Error>())
 }
 
 /// Writes one chunk object per flush through create-only URLs issued ahead of time, fetching

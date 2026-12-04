@@ -139,6 +139,52 @@ async fn a_fence_counts_an_upload_that_lands_after_its_listing() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_read_signs_again_after_a_fetch_fails() -> Result<()> {
+    let s3 = FakeS3::start().await?;
+    let logs = Arc::new(ExpiringOnce {
+        inner: S3ExpressLogs(s3.client()),
+        expired: std::sync::atomic::AtomicBool::new(false),
+    });
+    let zone = ExpressZone {
+        bucket: "bucket".into(),
+        logs: logs.clone(),
+        http: reqwest::Client::new(),
+    };
+    let (replica, mut writer) = zone.open("segment").await?;
+    writer
+        .append_and_flush(Bytes::from_static(b"ab"), Payload::default())
+        .await?;
+
+    assert_eq!(zone.read(&replica, true).await?.to_bytes()?, "ab");
+    logs.expired
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(zone.read_range(&replica, 1, 1).await?.to_bytes()?, "b");
+    Ok(())
+}
+
+/// Hands out dead download URLs on the first listing after each reset, as an expired session does.
+struct ExpiringOnce {
+    inner: S3ExpressLogs,
+    expired: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl ExpressLogs for ExpiringOnce {
+    async fn handle(&self, request: ExpressLogRequest) -> Result<ExpressLogReply> {
+        let reply = self.inner.handle(request).await?;
+        let ExpressLogReply::Chunks { mut chunks } = reply else {
+            return Ok(reply);
+        };
+        if !self.expired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            for chunk in &mut chunks {
+                chunk.download.url = "http://127.0.0.1:1/expired".into();
+            }
+        }
+        Ok(ExpressLogReply::Chunks { chunks })
+    }
+}
+
 fn zone(s3: &FakeS3) -> ExpressZone {
     ExpressZone {
         bucket: "bucket".into(),
