@@ -142,6 +142,22 @@ async fn combined_invocation_resolves_and_dispatches_with_a_scoped_host_token() 
 }
 
 #[tokio::test]
+async fn invocations_without_a_request_id_get_one() -> Result<()> {
+    let fixture = Fixture::start(vec![(
+        StatusCode::OK,
+        json!({"type":"completed", "result":null}),
+    )])
+    .await?;
+    let response = fixture
+        .call("api-key", json!({"method":"sendMessage", "args":["hello"]}))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let requests = fixture.host.requests.lock().unwrap();
+    assert!(uuid::Uuid::parse_str(requests[0].1["requestId"].as_str().unwrap()).is_ok());
+    Ok(())
+}
+
+#[tokio::test]
 async fn large_completed_replies_pass_through_with_their_length() -> Result<()> {
     let host_reply = json!({"type":"completed", "result":{"rows":"x".repeat(2 * crate::payload::ARRIVING_BYTES)}});
     let host_length = serde_json::to_vec(&host_reply)?.len();

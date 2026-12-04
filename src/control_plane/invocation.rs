@@ -481,9 +481,14 @@ fn outcome_unknown() -> ApiError {
     )
 }
 
+fn generated_request_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct InvokeRequest {
+    #[serde(default = "generated_request_id")]
     request_id: String,
     method: String,
     #[serde(deserialize_with = "ActorArgs::deserialize_text")]

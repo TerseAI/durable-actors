@@ -217,6 +217,19 @@ The token travels in the `Sec-WebSocket-Protocol` header, not the URL. The actor
 
 To call without a socket, `createActorSessionTransport({ projectId, getSession })` sends each call over HTTPS with the same session.
 
+### Calling an actor over HTTP
+
+A session also works without the SDK, for example in a link an agent or tool follows. Give the caller the session's `controlPlaneUrl`, `projectId` and `token`, then each call is one POST:
+
+```bash
+curl -X POST "$CONTROL_PLANE_URL/v1/projects/$PROJECT_ID/actors/Document/doc-42/invoke" \
+  -H "Authorization: Bearer $SESSION_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"method": "saveHtml", "args": ["<h1>Hello</h1>"]}'
+```
+
+The reply is `{"outcome": {"type": "completed", "result": ...}}`, or an outcome such as `{"type": "failed", "code": "actor_error", "message": ...}`. `requestId` is optional and labels the call in request history; the server generates one when it is missing. Browsers can make the same call from any origin.
+
 A method reads the session's `subject` and `metadata` from `this.caller`, which is `undefined` for calls from your backend:
 
 ```typescript
