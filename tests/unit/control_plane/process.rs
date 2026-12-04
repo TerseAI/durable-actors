@@ -1,4 +1,4 @@
-use axum::{Router, extract::WebSocketUpgrade, response::Response, routing::get};
+use axum::{Router, body::Body, response::Response, routing::get};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::oneshot;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -515,12 +515,15 @@ fn compute_region_accepts_multiple_zones_and_rejects_empty_or_mismatched_sets() 
     Ok(())
 }
 
-async fn echo_websocket(upgrade: WebSocketUpgrade) -> Response {
-    upgrade.on_upgrade(async |mut socket| {
-        if let Some(Ok(message)) = socket.recv().await {
-            let _ = socket.send(message).await;
+async fn echo_websocket(upgrade: yawc::IncomingUpgrade) -> Response {
+    let (response, socket) = upgrade.upgrade(yawc::Options::default()).unwrap();
+    tokio::spawn(async move {
+        let mut socket = socket.await.unwrap();
+        if let Ok(frame) = socket.next_frame().await {
+            let _ = socket.send(frame).await;
         }
-    })
+    });
+    response.map(Body::new)
 }
 
 fn process_environment() -> HashMap<&'static str, &'static str> {

@@ -1,14 +1,13 @@
 use anyhow::{Result, ensure};
 use axum::{
     Router,
-    extract::{
-        Query, State, WebSocketUpgrade,
-        ws::{CloseFrame, Message},
-    },
+    body::Body,
+    extract::{Query, State},
     http::StatusCode,
     response::Response,
     routing::get,
 };
+use futures_util::SinkExt;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -19,8 +18,8 @@ use super::{
 use crate::{
     control_plane::socket_gateway::GatewaySocketDispatcher,
     sockets::{
-        MAX_MESSAGE_BYTES, READ_BUFFER_BYTES, WRITE_BUFFER_BYTES,
         browser::{SocketDispatcher, SocketServerState, run},
+        socket_options,
     },
 };
 
@@ -94,7 +93,7 @@ struct SocketQuery {
 async fn connect(
     State((gateway, backend)): State<(Gateway, Arc<dyn SocketBackend>)>,
     Query(query): Query<SocketQuery>,
-    upgrade: WebSocketUpgrade,
+    upgrade: yawc::IncomingUpgrade,
 ) -> Result<Response, StatusCode> {
     let key = query.key.ok_or(StatusCode::UNAUTHORIZED)?;
     let ticket = gateway
@@ -114,25 +113,27 @@ async fn connect(
         events: connections.events.clone(),
         stop: connections.stop.clone(),
     };
-    Ok(upgrade
-        .read_buffer_size(READ_BUFFER_BYTES)
-        .write_buffer_size(WRITE_BUFFER_BYTES)
-        .max_message_size(MAX_MESSAGE_BYTES)
-        .max_frame_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(move |mut socket| async move {
-            let actor = ticket.actor.clone();
-            if connections.bus.watch(&actor).await.is_err() {
-                let _ = socket
-                    .send(Message::Close(Some(CloseFrame {
-                        code: 1013,
-                        reason: "socket gateway unavailable".into(),
-                    })))
-                    .await;
-                return;
-            }
-            run(socket, state, ticket).await;
-            connections.bus.unwatch(&actor).await;
-        }))
+    let (response, socket) = upgrade
+        .upgrade(socket_options())
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    tokio::spawn(async move {
+        let Ok(mut socket) = socket.await else {
+            return;
+        };
+        let actor = ticket.actor.clone();
+        if connections.bus.watch(&actor).await.is_err() {
+            let _ = socket
+                .send(yawc::Frame::close(
+                    1013.into(),
+                    "socket gateway unavailable",
+                ))
+                .await;
+            return;
+        }
+        run(socket, state, ticket).await;
+        connections.bus.unwatch(&actor).await;
+    });
+    Ok(response.map(Body::new))
 }
 
 #[cfg(test)]

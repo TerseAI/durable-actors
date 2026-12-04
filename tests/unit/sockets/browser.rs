@@ -1,9 +1,19 @@
 use super::*;
-use axum::{Router, extract::WebSocketUpgrade, routing::get};
+use axum::{Router, body::Body, routing::get};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::{
     Message as ClientMessage, protocol::CloseFrame as ClientClose,
 };
+
+fn serve(
+    upgrade: yawc::IncomingUpgrade,
+    state: SocketServerState,
+    ticket: SocketTicket,
+) -> axum::response::Response {
+    let (response, socket) = upgrade.upgrade(crate::sockets::socket_options()).unwrap();
+    tokio::spawn(async move { run(socket.await.unwrap(), state, ticket).await });
+    response.map(Body::new)
+}
 
 struct Dispatcher(tokio::sync::mpsc::UnboundedSender<ActorSocketEvent>);
 
@@ -42,10 +52,10 @@ async fn accepted_socket_outlives_its_ticket_without_waking_the_actor() -> Resul
     let admitted = ticket.clone();
     let router = Router::new().route(
         "/",
-        get(move |upgrade: WebSocketUpgrade| {
+        get(move |upgrade: yawc::IncomingUpgrade| {
             let state = server_state.clone();
             let ticket = admitted.clone();
-            async move { upgrade.on_upgrade(|socket| run(socket, state, ticket)) }
+            async move { serve(upgrade, state, ticket) }
         }),
     );
     let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
@@ -179,10 +189,10 @@ async fn joining_broadcasts_and_close_handshakes_reach_the_actor() -> Result<()>
         let address = listener.local_addr()?;
         let router = Router::new().route(
             "/",
-            get(move |upgrade: WebSocketUpgrade| {
+            get(move |upgrade: yawc::IncomingUpgrade| {
                 let state = state.clone();
                 let ticket = ticket.clone();
-                async move { upgrade.on_upgrade(|socket| run(socket, state, ticket)) }
+                async move { serve(upgrade, state, ticket) }
             }),
         );
         let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
@@ -254,15 +264,10 @@ async fn sockets_accept_32_mib_and_close_oversize_with_1009() -> Result<()> {
     let address = listener.local_addr()?;
     let router = Router::new().route(
         "/",
-        get(move |upgrade: WebSocketUpgrade| {
+        get(move |upgrade: yawc::IncomingUpgrade| {
             let state = state.clone();
             let ticket = ticket.clone();
-            async move {
-                upgrade
-                    .max_message_size(crate::sockets::MAX_MESSAGE_BYTES)
-                    .max_frame_size(crate::sockets::MAX_MESSAGE_BYTES)
-                    .on_upgrade(|socket| run(socket, state, ticket))
-            }
+            async move { serve(upgrade, state, ticket) }
         }),
     );
     let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
@@ -299,4 +304,100 @@ async fn sockets_accept_32_mib_and_close_oversize_with_1009() -> Result<()> {
     })
     .await??;
     Ok(())
+}
+
+#[tokio::test]
+async fn large_messages_are_compressed_for_clients_that_offer_deflate() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (events, _received) = tokio::sync::mpsc::unbounded_channel();
+    let state = SocketServerState {
+        registry: SocketRegistry::default(),
+        dispatcher: Arc::new(Dispatcher(events)),
+        events: Arc::new(crate::platform_events::NoPlatformEvents),
+        stop: CancellationToken::new(),
+    };
+    let now = now_ms();
+    let ticket = SocketTicket {
+        iss: "issuer".into(),
+        aud: "socket".into(),
+        scope: "actor:socket".into(),
+        iat: 0,
+        nbf: 0,
+        exp: i64::MAX,
+        actor: crate::actor::ActorKey {
+            project_id: "test".into(),
+            actor_name: "Room".into(),
+            actor_id: "deflate".into(),
+        },
+        region: "us-west".into(),
+        home_region: None,
+        metadata: serde_json::json!({}),
+        connect_by_ms: now + 60_000,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (server_state, admitted) = (state.clone(), ticket.clone());
+    let router = Router::new().route(
+        "/",
+        get(move |upgrade: yawc::IncomingUpgrade| {
+            let (state, ticket) = (server_state.clone(), admitted.clone());
+            async move { serve(upgrade, state, ticket) }
+        }),
+    );
+    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, router).await
+    }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = tokio::net::TcpStream::connect(address).await?;
+        stream
+            .write_all(
+                format!(
+                    "GET / HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                     Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await?);
+        }
+        let head = String::from_utf8(head)?.to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 101") && head.contains("permessage-deflate"), "{head}");
+        let (first, ready) = read_frame(&mut stream).await?;
+        assert_eq!((first & 0x40, ready.as_slice()), (0, b"ready".as_slice()), "small messages stay uncompressed");
+        let large = "frame ".repeat(200_000);
+        state
+            .registry
+            .apply(
+                &ticket.actor,
+                vec![ActorSocketEffect::Broadcast {
+                    message: ActorSocketMessage::Text { data: large.clone() },
+                    except_connection_ids: vec![],
+                    tags: vec![],
+                    tag_match: Default::default(),
+                }],
+            )
+            .await;
+        let (first, payload) = read_frame(&mut stream).await?;
+        assert_eq!(first, 0x80 | 0x40 | 0x1, "final compressed text frame");
+        assert!(payload.len() < large.len() / 10, "{} compressed bytes", payload.len());
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+async fn read_frame(stream: &mut tokio::net::TcpStream) -> Result<(u8, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+    let first = stream.read_u8().await?;
+    let length = match stream.read_u8().await? & 0x7f {
+        126 => u64::from(stream.read_u16().await?),
+        127 => stream.read_u64().await?,
+        short => u64::from(short),
+    };
+    let mut payload = vec![0; usize::try_from(length)?];
+    stream.read_exact(&mut payload).await?;
+    Ok((first, payload))
 }
