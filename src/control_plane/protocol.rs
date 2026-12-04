@@ -18,6 +18,12 @@ pub(crate) enum ControlPlaneCommand {
     UpdateAlarm {
         timestamp_ms: Option<i64>,
     },
+    RunTask {
+        task: crate::actor::BackgroundTask,
+    },
+    CancelTask {
+        id: String,
+    },
     InvokeActor {
         call: crate::actor::ActorCall,
     },

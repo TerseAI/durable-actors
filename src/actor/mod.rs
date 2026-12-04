@@ -14,7 +14,7 @@ pub use self::{
     },
     protocol::{
         ActorArgs, ActorCall, ActorExecutionResult, ActorInvocation, ActorInvocationFailure,
-        ActorKey,
+        ActorKey, BackgroundTask,
     },
 };
 pub(crate) use executor_connection::{

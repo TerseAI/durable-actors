@@ -28,11 +28,6 @@ pub(super) async fn invoke_alarm(
     client: &reqwest::Client,
     alarm: &super::alarms::ClaimedAlarm,
 ) -> anyhow::Result<()> {
-    let started = Instant::now();
-    let target = service
-        .resolve_actor_route(&alarm.actor, None, None, None, None)
-        .await
-        .context("could not route alarm")?;
     let invocation = ActorInvocation {
         actor: alarm.actor.clone(),
         // Each attempt has its own ID, or the host would replay the failed attempt's stored result.
@@ -43,22 +38,51 @@ pub(super) async fn invoke_alarm(
             "retryCount": alarm.retry_count,
         })]),
     };
+    invoke_scheduled(service, client, &invocation).await
+}
+
+pub(super) async fn invoke_task(
+    service: &super::ControlPlaneService,
+    client: &reqwest::Client,
+    task: &super::tasks::ClaimedTask,
+) -> anyhow::Result<()> {
+    let invocation = ActorInvocation {
+        actor: task.actor.clone(),
+        // Each attempt has its own ID, or the host would replay the failed attempt's stored result.
+        request_id: format!("task-{}-{}", task.id, task.retry_count),
+        method: task.method.clone(),
+        args: task.args.clone(),
+    };
+    invoke_scheduled(service, client, &invocation).await
+}
+
+async fn invoke_scheduled(
+    service: &super::ControlPlaneService,
+    client: &reqwest::Client,
+    invocation: &ActorInvocation,
+) -> anyhow::Result<()> {
+    let method = &invocation.method;
+    let started = Instant::now();
+    let target = service
+        .resolve_actor_route(&invocation.actor, None, None, None, None)
+        .await
+        .with_context(|| format!("could not route {method}"))?;
     let outcome = dispatch(
         service,
         client,
         &target,
-        &invocation,
+        invocation,
         target.host_state,
         started.elapsed().as_secs_f64() * 1000.0,
     )
     .await
-    .map_err(|_| anyhow::anyhow!("alarm outcome could not be confirmed"))?;
+    .map_err(|_| anyhow::anyhow!("{method} outcome could not be confirmed"))?;
     if !outcome.ran {
         let reply = outcome.text.into_text().await?;
-        anyhow::bail!("alarm was not executed: {}", reply.get());
+        anyhow::bail!("{method} was not executed: {}", reply.get());
     }
     if let Some(code) = outcome.failure {
-        anyhow::bail!("onAlarm failed: {code}");
+        anyhow::bail!("{method} failed: {code}");
     }
     Ok(())
 }

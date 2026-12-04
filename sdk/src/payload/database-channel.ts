@@ -167,6 +167,8 @@ function carried(call: DatabaseCall): readonly CarriedValue[] {
             return bindable(call.bindings)
         case "persist_field":
             return [call.value]
+        case "run_task":
+            return [call.args]
         case "initialize_fields":
             return [...call.fields.values()]
         default:
@@ -205,6 +207,10 @@ function head(call: DatabaseCall): object {
         case "persist_field": {
             const { value: _, ...field } = call
             return field
+        }
+        case "run_task": {
+            const { args: _, ...task } = call
+            return task
         }
         case "initialize_fields":
             return { op: call.op, names: [...call.fields.keys()] }

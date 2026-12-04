@@ -343,7 +343,10 @@ async fn control_plane_routes(
     )
     .with_runtime_access(runtime_access)
     .with_log_manifests(manifests)
-    .with_alarm_store(Arc::new(super::alarms::PostgresAlarmStore::new(database)));
+    .with_alarm_store(Arc::new(super::alarms::PostgresAlarmStore::new(
+        database.clone(),
+    )))
+    .with_task_store(Arc::new(super::tasks::PostgresTaskStore::new(database)));
     if let Some(redis) = redis {
         service.routes = Arc::new(super::routes::RedisRoutes::new(
             redis,
@@ -360,7 +363,8 @@ async fn control_plane_routes(
     }
     service.lifecycle.start_reconciliation(stop.clone());
     service.start_access_reconciliation(stop.clone());
-    service.start_alarm_scheduler(config.alarm_poll_interval, stop);
+    service.start_alarm_scheduler(config.alarm_poll_interval, stop.clone());
+    service.start_task_scheduler(config.alarm_poll_interval, stop);
     let inventory = Arc::new(super::socket_inventory::ConnectionInventoryReader::new(
         Arc::new(service.lifecycle.clone()),
         traces.clone(),
@@ -910,7 +914,7 @@ fn alarm_poll_interval(get: &mut impl FnMut(&str) -> Option<String>) -> Result<D
         .map(|value| value.parse())
         .transpose()
         .context("DURABLE_ACTORS_ALARM_POLL_INTERVAL_MS must be an integer")?
-        .unwrap_or(super::alarms::DEFAULT_POLL_INTERVAL.as_millis() as u64);
+        .unwrap_or(super::scheduler::DEFAULT_POLL_INTERVAL.as_millis() as u64);
     ensure!(
         milliseconds > 0,
         "DURABLE_ACTORS_ALARM_POLL_INTERVAL_MS must be positive"

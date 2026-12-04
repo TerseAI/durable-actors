@@ -96,11 +96,11 @@ jobs:
             - name: Check the npm package and packaged actors on Bun
               run: bun run --bun --cwd sdk package:check
             - run: cargo build --locked
-            - name: Run the alarm retry end-to-end test
+            - name: Run the alarm retry and background task end-to-end tests
               working-directory: sdk
               env:
                   DURABLE_ACTORS_BINARY: ${{ github.workspace }}/target/debug/durable-actors
-              run: bun test --timeout 120000 tests/scripts/alarm-retries.test.mjs
+              run: bun test --timeout 120000 tests/scripts/alarm-retries.test.mjs tests/scripts/background-tasks.test.mjs
             - name: Run WebSocket and restart integration tests
               if: github.event_name == 'push'
               run: cargo test --locked -- --ignored

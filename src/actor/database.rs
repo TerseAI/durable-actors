@@ -59,6 +59,12 @@ pub enum DatabaseCall {
     DeleteAlarm {
         immediate: bool,
     },
+    RunTask {
+        task: super::BackgroundTask,
+    },
+    CancelTask {
+        id: String,
+    },
     Commit,
     Rollback,
 }

@@ -1633,6 +1633,14 @@ impl ActorStorage for FakeAuthority {
         Ok(())
     }
 
+    async fn run_task(&self, _task: &crate::actor::BackgroundTask) -> Result<()> {
+        Ok(())
+    }
+
+    async fn cancel_task(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
+
     async fn acquire_actor(&self) -> Result<ActorActivation> {
         let state = self.activation_state.clone().map(verified).transpose()?;
         Ok(ActorActivation {

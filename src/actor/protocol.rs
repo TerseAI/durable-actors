@@ -11,6 +11,7 @@ use crate::{
 const MAX_ACTOR_NAME_BYTES: usize = 48;
 const MAX_ACTOR_ID_BYTES: usize = 128;
 const MAX_METHOD_BYTES: usize = 128;
+const MAX_TASK_ARGS_BYTES: usize = 64 * 1024;
 
 /// The identity of one actor instance.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -99,6 +100,28 @@ impl From<Vec<Value>> for ActorArgs {
 impl<'de> Deserialize<'de> for ActorArgs {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Vec::<Value>::deserialize(deserializer).map(Self::from)
+    }
+}
+
+/// A method an actor asks to have invoked on itself later, as a request of its own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackgroundTask {
+    pub id: String,
+    pub method: String,
+    pub args: ActorArgs,
+    pub delay_ms: u64,
+}
+
+impl BackgroundTask {
+    pub fn validate(&self) -> Result<()> {
+        validate_component("task ID", &self.id, 64)?;
+        validate_component("actor method", &self.method, MAX_METHOD_BYTES)?;
+        ensure!(
+            self.args.text().get().len() <= MAX_TASK_ARGS_BYTES,
+            "background task arguments must be at most {MAX_TASK_ARGS_BYTES} bytes"
+        );
+        Ok(())
     }
 }
 

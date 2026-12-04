@@ -31,6 +31,7 @@ function createActorStub<Stub extends object>(
                 "broadcast",
                 "db",
                 "alarm",
+                "background",
                 "onConnect",
                 "onMessage",
                 "onDisconnect",

@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::control_plane::scheduler::{MAX_RETRIES, deliver, now_ms};
 
 fn actor() -> ActorKey {
     ActorKey {
@@ -240,7 +241,7 @@ async fn delivery_gives_up_and_clears_the_alarm_after_the_last_retry() -> Result
 async fn suspended_deliveries_preserve_the_alarm_without_retries() -> Result<()> {
     struct SuspendedDelivery(AtomicUsize);
     #[async_trait]
-    impl AlarmDelivery for SuspendedDelivery {
+    impl Delivery<ClaimedAlarm> for SuspendedDelivery {
         async fn attempt(&self, _: &ClaimedAlarm) -> Result<()> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Err(crate::control_plane::access::AccessDisabled.into())
@@ -280,7 +281,7 @@ impl FailingDelivery {
 }
 
 #[async_trait]
-impl AlarmDelivery for FailingDelivery {
+impl Delivery<ClaimedAlarm> for FailingDelivery {
     async fn attempt(&self, _alarm: &ClaimedAlarm) -> Result<()> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         anyhow::ensure!(attempt >= self.failures, "actor host is unavailable");

@@ -206,6 +206,18 @@ impl HostStorage {
         self.ensure_authority()
     }
 
+    pub(super) async fn run_task(&self, task: &crate::actor::BackgroundTask) -> Result<()> {
+        self.ensure_authority()?;
+        self.observer.run_task(task).await?;
+        self.ensure_authority()
+    }
+
+    pub(super) async fn cancel_task(&self, id: &str) -> Result<()> {
+        self.ensure_authority()?;
+        self.observer.cancel_task(id).await?;
+        self.ensure_authority()
+    }
+
     pub(super) async fn finish(&self, deadline: tokio::time::Instant) -> Result<()> {
         let started = Instant::now();
         let actor = &self.actor;
@@ -284,6 +296,14 @@ impl ActorStorage for HostStorage {
 
     async fn update_alarm(&self, timestamp_ms: Option<i64>) -> Result<()> {
         HostStorage::update_alarm(self, timestamp_ms).await
+    }
+
+    async fn run_task(&self, task: &crate::actor::BackgroundTask) -> Result<()> {
+        HostStorage::run_task(self, task).await
+    }
+
+    async fn cancel_task(&self, id: &str) -> Result<()> {
+        HostStorage::cancel_task(self, id).await
     }
 
     fn full_snapshots(&self) -> Option<Duration> {

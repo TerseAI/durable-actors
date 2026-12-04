@@ -31,7 +31,7 @@ Configuration uses environment variables. Precedence is to use exported variable
 | `DURABLE_ACTORS_LISTEN_ADDRESS` | `127.0.0.1` | Listening IP address. Any address beyond loopback, such as `0.0.0.0` in a container, requires `DURABLE_ACTORS_SECRET`. |
 | `DURABLE_ACTORS_PUBLIC_URL` | The listening origin | Origin clients reach the server at, used in WebSocket and export URLs. |
 | `DURABLE_ACTORS_STORAGE`    | `local`                            | `local` for file storage or `gcs` for a GCS bucket. GCS also requires `DURABLE_ACTORS_BUCKET` and Google credentials. |
-| `DURABLE_ACTORS_POSTGRES_URL` | Unset | PostgreSQL URL for actor ownership and alarms, which otherwise live in the storage and a local file. The user needs migration privileges. Point one server at each database. |
+| `DURABLE_ACTORS_POSTGRES_URL` | Unset | PostgreSQL URL for actor ownership, alarms and background tasks, which otherwise live in the storage and local files. The user needs migration privileges. Point one server at each database. |
 | `DURABLE_ACTORS_LOCAL_HOST_BINARY` | The runtime | Executable run for each actor host; it must not exit before the host does. |
 | `DURABLE_ACTORS_LOCAL_HOST_READY_TIMEOUT_MS` | `30000` | Time a new actor host has to become ready. |
 | `DURABLE_ACTORS_LOCAL_HOST_LEASE_MS` | Unset | Actor host lease, which may exceed 60000 ms for debugging. Leases of exited hosts are then released. |
@@ -130,7 +130,7 @@ Use the [self-hosting guide](../self-hosting.md) and [Helm chart](../../charts/d
 | --- | --- |
 | `DURABLE_ACTORS_PROCESS_ROLE` | `control_plane` serves the API; `pool_manager` fills, trims and cleans up the warm pool with the same settings and must run as exactly one replica. In Rapid mode the pool manager also deletes history that bases cover. `socket_edge` only holds browser WebSockets; see [Socket edges](#socket-edges). The provider assigns actor/spare roles. |
 | `DURABLE_ACTORS_CONTROL_PLANE_BIND` | Listen address, `0.0.0.0:7100` in the chart. |
-| `DURABLE_ACTORS_ALARM_POLL_INTERVAL_MS` | Interval for checking due alarms, default `100` milliseconds. The chart sets it from `alarms.pollIntervalMs`. Shorter intervals reduce polling delay and increase database load. |
+| `DURABLE_ACTORS_ALARM_POLL_INTERVAL_MS` | Interval for checking due alarms and background tasks, default `100` milliseconds. The chart sets it from `alarms.pollIntervalMs`. Shorter intervals reduce polling delay and increase database load. |
 | `DURABLE_ACTORS_MAX_INVOKE_BYTES` | Largest actor call, default `33554432` (32 MiB). Invoke request bodies over it get `413 payload_too_large`; actor-to-actor calls whose arguments exceed it fail with `payload_too_large`. |
 | `DURABLE_ACTORS_CONTROL_PLANE_URL` | Private Kubernetes Service origin reachable from sandboxes. |
 | `DURABLE_ACTORS_GATEWAY_ACCEPT_CONNECTIONS` | Whether this process accepts browser WebSockets; defaults to `true`. |

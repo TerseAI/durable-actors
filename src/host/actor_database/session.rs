@@ -189,6 +189,22 @@ impl DatabaseSession {
                     rows_written: 0,
                 });
             }
+            DatabaseCall::RunTask { task } => {
+                self.storage.run_task(task).await?;
+                return Ok(DatabaseReply::Executed {
+                    result: DatabaseResult::Done,
+                    committed: None,
+                    rows_written: 1,
+                });
+            }
+            DatabaseCall::CancelTask { id } => {
+                self.storage.cancel_task(id).await?;
+                return Ok(DatabaseReply::Executed {
+                    result: DatabaseResult::Done,
+                    committed: None,
+                    rows_written: 0,
+                });
+            }
             _ => {}
         }
         let immediate = call.immediate();

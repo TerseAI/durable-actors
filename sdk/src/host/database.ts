@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import { isDeepStrictEqual } from "node:util"
 
 import type { ActorAlarmState, ActorAlarmStorage } from "../actor/alarm.js"
+import type { ActorTask, ActorTaskStorage } from "../actor/background.js"
 import type { ActorQueryResult, RuntimeActorDatabase, SqliteValue } from "../actor/database.js"
 import { ActorSerializationError, errorMessage } from "../errors.js"
 import type { JsonObject, JsonValue } from "../json.js"
@@ -22,6 +23,14 @@ type DatabaseCall =
     | { readonly op: "alarm" }
     | { readonly op: "set_alarm"; readonly timestamp_ms: number; readonly immediate: boolean }
     | { readonly op: "delete_alarm"; readonly immediate: boolean }
+    | {
+          readonly op: "run_task"
+          readonly id: string
+          readonly method: string
+          readonly delay_ms: number
+          readonly args: JsonText
+      }
+    | { readonly op: "cancel_task"; readonly id: string }
     | { readonly op: "commit" }
     | { readonly op: "rollback" }
 
@@ -38,7 +47,7 @@ class DatabaseCommitError extends Error {}
 
 type FieldRestore = (value: JsonValue | undefined) => void
 
-class DatabaseProxy implements RuntimeActorDatabase, ActorAlarmStorage {
+class DatabaseProxy implements RuntimeActorDatabase, ActorAlarmStorage, ActorTaskStorage {
     private readonly transactionDepth = new AsyncLocalStorage<number>()
     private depth = 0
     private transactionsUnavailable: string | undefined
@@ -104,6 +113,14 @@ class DatabaseProxy implements RuntimeActorDatabase, ActorAlarmStorage {
 
     deleteAlarm(): void {
         this.transport({ op: "delete_alarm", immediate: true })
+    }
+
+    runTask(task: ActorTask): void {
+        this.transport({ op: "run_task", id: task.id, method: task.method, delay_ms: task.delayMs, args: task.args })
+    }
+
+    cancelTask(taskId: string): void {
+        this.transport({ op: "cancel_task", id: taskId })
     }
 
     /** Stores the fields the database does not hold yet. A value JSON leaves out stores nothing. */

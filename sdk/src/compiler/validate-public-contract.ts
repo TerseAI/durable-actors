@@ -49,6 +49,7 @@ function validateRpc(rpc: RpcContract): void {
                 "broadcast",
                 "db",
                 "alarm",
+                "background",
                 "onConnect",
                 "onMessage",
                 "onDisconnect",

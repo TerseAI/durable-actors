@@ -72,6 +72,23 @@ impl ControlPlaneClient {
         }
     }
 
+    pub(crate) async fn run_task(&self, task: &crate::actor::BackgroundTask) -> Result<()> {
+        self.unit(ControlPlaneCommand::RunTask { task: task.clone() })
+            .await
+    }
+
+    pub(crate) async fn cancel_task(&self, id: &str) -> Result<()> {
+        self.unit(ControlPlaneCommand::CancelTask { id: id.to_owned() })
+            .await
+    }
+
+    async fn unit(&self, command: ControlPlaneCommand) -> Result<()> {
+        match self.execute(command).await? {
+            ControlPlaneCommandReply::Unit => Ok(()),
+            _ => anyhow::bail!("unexpected control plane reply"),
+        }
+    }
+
     pub(crate) async fn renew_lease(
         &self,
         request: &crate::host_leases::HostLeaseRequest,

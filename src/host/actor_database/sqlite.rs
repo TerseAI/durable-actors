@@ -136,8 +136,10 @@ impl Engine {
             DatabaseCall::Fields { names } => self.fields(names.as_deref(), rows),
             DatabaseCall::Alarm
             | DatabaseCall::SetAlarm { .. }
-            | DatabaseCall::DeleteAlarm { .. } => {
-                unreachable!("alarm calls are handled by the control plane")
+            | DatabaseCall::DeleteAlarm { .. }
+            | DatabaseCall::RunTask { .. }
+            | DatabaseCall::CancelTask { .. } => {
+                unreachable!("alarm and task calls are handled by the control plane")
             }
             call => self.write(call, rows),
         };
@@ -175,6 +177,8 @@ impl Engine {
             | DatabaseCall::Alarm
             | DatabaseCall::SetAlarm { .. }
             | DatabaseCall::DeleteAlarm { .. }
+            | DatabaseCall::RunTask { .. }
+            | DatabaseCall::CancelTask { .. }
             | DatabaseCall::Commit
             | DatabaseCall::Rollback => {
                 unreachable!("read and lifecycle calls are not writes")

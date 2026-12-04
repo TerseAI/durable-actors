@@ -145,7 +145,7 @@ test("an undecorated failure on an opted-in actor cannot roll back a reentrant s
     const entered = deferred()
     class OrdinaryFailure extends Actor {
         count = 0
-        async background() {
+        async slow() {
             await entered.promise
             return ++this.count
         }
@@ -158,8 +158,8 @@ test("an undecorated failure on an opted-in actor cannot roll back a reentrant s
             return this.count
         }
     }
-    const { invoke } = await setup(OrdinaryFailure, ["background"])
-    const background = invoke("background")
+    const { invoke } = await setup(OrdinaryFailure, ["slow"])
+    const background = invoke("slow")
     const failed = invoke("fail")
     await background
     release.resolve()

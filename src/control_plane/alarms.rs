@@ -8,21 +8,14 @@ use std::{
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
-use tokio::{sync::Semaphore, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::{actor::ActorKey, clock::Clock, postgres::PostgresDatabase};
+use crate::{actor::ActorKey, postgres::PostgresDatabase};
 
-use super::ControlPlaneService;
-
-pub(super) const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
-pub(super) const MAX_IN_FLIGHT: usize = 100;
-pub(super) const MAX_RETRIES: u32 = 6;
-pub(super) const FIRST_RETRY_DELAY: Duration = Duration::from_secs(2);
-pub(super) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-// A live delivery must finish before its claim expires, or another poll delivers it concurrently.
-pub(super) const QUEUED_TIMEOUT: Duration = Duration::from_secs(20 * 60);
-pub(super) const ALARM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+use super::{
+    ControlPlaneService,
+    scheduler::{Claim, Delivery, DueStore},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ClaimedAlarm {
@@ -32,24 +25,22 @@ pub(super) struct ClaimedAlarm {
     pub retry_count: u32,
 }
 
-#[async_trait]
-pub(super) trait AlarmStore: Send + Sync {
-    async fn get(&self, actor: &ActorKey) -> Result<Option<i64>>;
-    async fn update(&self, actor: &ActorKey, timestamp_ms: Option<i64>) -> Result<()>;
-    async fn claim_due(
-        &self,
-        now_ms: i64,
-        expired_before_ms: i64,
-        limit: usize,
-    ) -> Result<Vec<ClaimedAlarm>>;
-    async fn finish(&self, alarm: &ClaimedAlarm) -> Result<()>;
-    /// Releases the claim and makes the alarm due again at `at_ms`, unless the actor replaced it.
-    async fn retry(&self, alarm: &ClaimedAlarm, at_ms: i64) -> Result<()>;
+impl Claim for ClaimedAlarm {
+    const KIND: &'static str = "alarm";
+
+    fn actor(&self) -> &ActorKey {
+        &self.actor
+    }
+
+    fn retry_count(&self) -> u32 {
+        self.retry_count
+    }
 }
 
 #[async_trait]
-pub(super) trait AlarmDelivery: Send + Sync {
-    async fn attempt(&self, alarm: &ClaimedAlarm) -> Result<()>;
+pub(super) trait AlarmStore: DueStore<ClaimedAlarm> {
+    async fn get(&self, actor: &ActorKey) -> Result<Option<i64>>;
+    async fn update(&self, actor: &ActorKey, timestamp_ms: Option<i64>) -> Result<()>;
 }
 
 pub(super) fn start(
@@ -58,97 +49,9 @@ pub(super) fn start(
     poll_interval: Duration,
     stop: CancellationToken,
 ) {
-    let client = reqwest::Client::builder()
-        .connect_timeout(ALARM_CONNECT_TIMEOUT)
-        .timeout(ATTEMPT_TIMEOUT)
-        .build()
-        .expect("alarm invocation HTTP client");
+    let client = super::scheduler::invocation_client();
     let delivery = Arc::new(InvocationDelivery { service, client });
-    tokio::spawn(run(store, delivery, poll_interval, stop));
-}
-
-async fn run(
-    store: Arc<dyn AlarmStore>,
-    delivery: Arc<dyn AlarmDelivery>,
-    poll_interval: Duration,
-    stop: CancellationToken,
-) {
-    let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
-    let mut tasks = JoinSet::new();
-    loop {
-        tokio::select! {
-            _ = stop.cancelled() => return,
-            _ = tokio::time::sleep(poll_interval) => {}
-        }
-        while tasks.try_join_next().is_some() {}
-        for alarm in claim(&*store, slots.available_permits()).await {
-            let slot = slots
-                .clone()
-                .try_acquire_owned()
-                .expect("alarm claims stay within free slots");
-            let (store, delivery) = (store.clone(), delivery.clone());
-            tasks.spawn(async move {
-                deliver(&*store, &*delivery, &alarm).await;
-                drop(slot);
-            });
-        }
-    }
-}
-
-async fn claim(store: &dyn AlarmStore, limit: usize) -> Vec<ClaimedAlarm> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    match claim_due(store, limit).await {
-        Ok(alarms) => alarms,
-        Err(error) => {
-            tracing::warn!(error = %format!("{error:#}"), "could not claim due alarms");
-            Vec::new()
-        }
-    }
-}
-
-async fn claim_due(store: &dyn AlarmStore, limit: usize) -> Result<Vec<ClaimedAlarm>> {
-    let now_ms = now_ms()?;
-    let queued_timeout_ms = i64::try_from(QUEUED_TIMEOUT.as_millis())?;
-    store
-        .claim_due(now_ms, now_ms.saturating_sub(queued_timeout_ms), limit)
-        .await
-}
-
-async fn deliver(store: &dyn AlarmStore, delivery: &dyn AlarmDelivery, alarm: &ClaimedAlarm) {
-    let actor = alarm.actor.storage_key();
-    let settled = match attempt(delivery, alarm).await {
-        Ok(()) => store.finish(alarm).await,
-        Err(error) if error.is::<super::access::AccessDisabled>() => return,
-        Err(error) if alarm.retry_count < MAX_RETRIES => {
-            tracing::warn!(error = %format!("{error:#}"), %actor, retry_count = alarm.retry_count, "alarm attempt failed; retrying");
-            retry(store, alarm).await
-        }
-        Err(error) => {
-            tracing::warn!(error = %format!("{error:#}"), %actor, "alarm abandoned after retries");
-            store.finish(alarm).await
-        }
-    };
-    if let Err(error) = settled {
-        tracing::warn!(error = %format!("{error:#}"), %actor, "could not settle alarm");
-    }
-}
-
-async fn attempt(delivery: &dyn AlarmDelivery, alarm: &ClaimedAlarm) -> Result<()> {
-    tokio::time::timeout(ATTEMPT_TIMEOUT, delivery.attempt(alarm))
-        .await
-        .context("alarm attempt timed out")?
-}
-
-async fn retry(store: &dyn AlarmStore, alarm: &ClaimedAlarm) -> Result<()> {
-    let delay = FIRST_RETRY_DELAY * 2_u32.pow(alarm.retry_count);
-    let delay_ms = i64::try_from(delay.as_millis())?;
-    store.retry(alarm, now_ms()? + delay_ms).await
-}
-
-fn now_ms() -> Result<i64> {
-    i64::try_from(crate::clock::SystemClock.now_ms()?).context("alarm clock overflow")
+    super::scheduler::start(store, delivery, poll_interval, stop);
 }
 
 struct InvocationDelivery {
@@ -157,7 +60,7 @@ struct InvocationDelivery {
 }
 
 #[async_trait]
-impl AlarmDelivery for InvocationDelivery {
+impl Delivery<ClaimedAlarm> for InvocationDelivery {
     async fn attempt(&self, alarm: &ClaimedAlarm) -> Result<()> {
         super::invocation::invoke_alarm(&self.service, &self.client, alarm).await
     }
@@ -209,7 +112,10 @@ impl AlarmStore for PostgresAlarmStore {
             .await?;
         Ok(())
     }
+}
 
+#[async_trait]
+impl DueStore<ClaimedAlarm> for PostgresAlarmStore {
     async fn claim_due(
         &self,
         now_ms: i64,
@@ -391,7 +297,10 @@ impl AlarmStore for SqliteAlarmStore {
         })
         .await
     }
+}
 
+#[async_trait]
+impl DueStore<ClaimedAlarm> for SqliteAlarmStore {
     async fn claim_due(
         &self,
         now_ms: i64,
@@ -517,7 +426,10 @@ impl AlarmStore for MemoryAlarmStore {
         );
         Ok(())
     }
+}
 
+#[async_trait]
+impl DueStore<ClaimedAlarm> for MemoryAlarmStore {
     async fn claim_due(
         &self,
         now_ms: i64,
