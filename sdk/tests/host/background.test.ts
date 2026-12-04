@@ -11,12 +11,16 @@ class BackgroundProbe extends Actor {
         return this.background.run("reindex", documentId, { full: true })
     }
     async saveLater(delayMs: number): Promise<string> {
-        return this.background.runAfter(delayMs, "reindex", "later")
+        return this.background.runAfter(delayMs, "reindex", "later", undefined)
     }
     async forget(taskId: string): Promise<void> {
         this.background.cancel(taskId)
     }
-    async reindex(_documentId: string): Promise<void> {}
+    async hook(): Promise<void> {
+        this.background.run("onAlarm")
+    }
+    async reindex(_documentId: string, _options?: object): Promise<void> {}
+    async onAlarm(): Promise<void> {}
 }
 
 const definition = registerActorClass(BackgroundProbe, { actorName: "BackgroundProbe", fields: [] })
@@ -55,4 +59,15 @@ test("an actor queues its own methods as background tasks and cancels them by ID
         ]
     )
     assert.deepEqual(host.calls.at(-2), { op: "cancel_task", id: tasks[0]!.id })
+})
+
+test("a task names a method a call can invoke", async context => {
+    const { runtime, host, invoke } = createRuntime()
+    context.after(async () => {
+        await runtime.close(true)
+        host.close()
+    })
+
+    assert.equal((await invoke("hook")).type, "failed")
+    assert.equal(host.calls.filter(call => call.op === "run_task").length, 0)
 })

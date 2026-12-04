@@ -10,7 +10,7 @@ interface ActorBackground<Instance = Record<string, unknown>> {
     run(method: keyof Instance & string, ...args: unknown[]): string
     /** Queues `method` to run with `args` once `delayMs` milliseconds have passed. Returns the task ID. */
     runAfter(delayMs: number, method: keyof Instance & string, ...args: unknown[]): string
-    /** Drops a task that has not finished. A task already running is not interrupted or retried. */
+    /** Drops a task that is not yet due. One already due may still run, and is not retried. */
     cancel(taskId: string): void
 }
 

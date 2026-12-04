@@ -97,7 +97,7 @@ function background(storage: ActorTaskStorage, actor: () => object | undefined):
     const runAfter = (delayMs: number, method: string, ...args: unknown[]): string => {
         if (!Number.isSafeInteger(delayMs) || delayMs < 0)
             throw new ActorValidationError("background task delay must be a non-negative safe integer")
-        if (typeof Reflect.get(actor() ?? {}, method) !== "function")
+        if (!isTaskMethod(actor(), method))
             throw new ActorValidationError(`background task method ${method} was not found`)
         const id = crypto.randomUUID()
         storage.runTask({ id, method, args: encodeArguments(args), delayMs })
@@ -110,15 +110,34 @@ function background(storage: ActorTaskStorage, actor: () => object | undefined):
     }
 }
 
+// The methods a call can invoke: the actor class's own, apart from its lifecycle hooks.
+function isTaskMethod(actor: object | undefined, method: string): boolean {
+    const methods: object = actor === undefined ? {} : Object.getPrototypeOf(actor)
+    return (
+        method !== "constructor" &&
+        !lifecycleMethods.has(method) &&
+        Object.hasOwn(methods, method) &&
+        typeof Reflect.get(methods, method) === "function"
+    )
+}
+
+// As for a remote call: trailing `undefined` arguments are left out, so the method's defaults apply.
 function encodeArguments(args: unknown[]) {
+    let end = args.length
+    while (end > 0 && args[end - 1] === undefined) end--
+    const supplied = args.slice(0, end)
+    if (supplied.includes(undefined))
+        throw new ActorSerializationError("undefined cannot precede a supplied background task argument")
     try {
-        return encodeJson(args.map(value => (value === undefined ? null : value)))!
+        return encodeJson(supplied)!
     } catch (error) {
         throw new ActorSerializationError("background task arguments must be JSON serializable", { cause: error })
     }
 }
 
+const lifecycleMethods = new Set(["onConnect", "onMessage", "onDisconnect", "onAlarm"])
+
 type ActorStorage = ActorDatabase & ActorAlarmStorage & ActorTaskStorage
 
-export { RuntimeActorContext }
+export { lifecycleMethods, RuntimeActorContext }
 export type { ActorContext }

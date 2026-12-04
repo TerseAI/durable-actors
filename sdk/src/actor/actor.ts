@@ -7,7 +7,7 @@ import type { ActorBackground } from "./background.js"
 import type { ActorCaller } from "./caller.js"
 import { currentActorCaller } from "./caller.js"
 import type { ActorContext } from "./context.js"
-import { RuntimeActorContext } from "./context.js"
+import { lifecycleMethods, RuntimeActorContext } from "./context.js"
 import type { ActorDatabase } from "./database.js"
 import { validateActorComponent } from "./identity.js"
 import type { ActorSchema } from "./schema.js"
@@ -248,7 +248,6 @@ function discoverMethods(actorClass: ActorClass, actorName: string): string[] {
 }
 
 const reservedMembers = new Set(["db", "alarm", "background"])
-const lifecycleMethods = new Set(["onConnect", "onMessage", "onDisconnect", "onAlarm"])
 
 function validateActorClass(actorClass: ActorClass, actorName: string): void {
     if (Object.getPrototypeOf(actorClass.prototype) !== Actor.prototype)

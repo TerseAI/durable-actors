@@ -339,7 +339,7 @@ export class Document extends Actor {
 }
 ```
 
-- `run` and `runAfter` return a task ID. `this.background.cancel(taskId)` drops a task that has not finished.
+- `run` and `runAfter` return a task ID. `this.background.cancel(taskId)` drops a task that is not yet due; one already due may still run.
 - A task survives the actor going idle, restarts and deploys. The runtime wakes the actor to run it.
 - A task may run for up to 15 minutes. If it throws or does not finish, the runtime retries it up to 6 times with exponential backoff, starting 2 seconds after the first failure, then drops it. Make task methods safe to repeat.
 - Arguments are JSON, up to 64 KB per task. An actor holds up to 1,000 pending tasks.

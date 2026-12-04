@@ -190,11 +190,23 @@ impl DatabaseSession {
                 });
             }
             DatabaseCall::RunTask { task } => {
-                self.storage.run_task(task).await?;
-                return Ok(DatabaseReply::Executed {
-                    result: DatabaseResult::Done,
-                    committed: None,
-                    rows_written: 1,
+                let stored = async {
+                    task.validate()?;
+                    self.storage.run_task(task).await
+                }
+                .await;
+                // A refused task, such as one over the pending limit, fails the call and not the actor.
+                self.storage.ensure_authority()?;
+                return Ok(match stored {
+                    Ok(()) => DatabaseReply::Executed {
+                        result: DatabaseResult::Done,
+                        committed: None,
+                        rows_written: 1,
+                    },
+                    Err(error) => DatabaseReply::Rejected {
+                        error,
+                        rows_written: 0,
+                    },
                 });
             }
             DatabaseCall::CancelTask { id } => {

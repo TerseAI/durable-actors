@@ -10,7 +10,7 @@ import { startLocalActors } from "../../dist/localRuntime.js"
 
 const sdk = fileURLToPath(new URL("../..", import.meta.url))
 
-test("background tasks run after the call, after a delay and again after a failure", { timeout: 120_000 }, async t => {
+test("background tasks run after the call, after a delay and again after a failure, and a refused one only fails its call", { timeout: 120_000 }, async t => {
     for (const name of ["DURABLE_ACTORS_PROJECT_ID", "DURABLE_ACTORS_SECRET", "DURABLE_ACTORS_API_KEY"]) delete process.env[name]
     const root = await mkdtemp(path.join(os.tmpdir(), "background-tasks-e2e-"))
     let runtime
@@ -46,10 +46,10 @@ test("background tasks run after the call, after a delay and again after a failu
     await transport.invoke("Worker", "one", "start", [])
     const log = await eventually(async () => {
         const log = await transport.invoke("Worker", "one", "read", [])
-        return log.length === 3 ? log : null
+        return log.length === 4 ? log : null
     })
 
-    assert.deepEqual(log.toSorted(), ["flaky", "later", "now"])
+    assert.deepEqual(log.toSorted(), ["flaky", "later", "now", "refused"])
 })
 
 async function eventually(read) {

@@ -5,6 +5,11 @@ export class Worker extends Actor {
     @Persisted failures = 0
 
     async start(): Promise<void> {
+        try {
+            this.background.run("record", "x".repeat(70_000))
+        } catch {
+            this.log = [...this.log, "refused"]
+        }
         this.background.run("record", "now")
         this.background.runAfter(1_000, "record", "later")
         this.background.run("flaky")
