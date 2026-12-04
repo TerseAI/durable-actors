@@ -123,8 +123,8 @@ def _describe_actor(actor: type[ActorBase[Any, Any, Any, Any]]) -> Definition:
             )
         if name in RESERVED:
             raise ValueError(f"reserved actor method: {name}")
-        if name == "on_alarm" and list(inspect.signature(value).parameters) != ["self"]:
-            raise ValueError(f"{actor.__name__}.on_alarm: alarm hooks take no arguments")
+        if name == "on_alarm" and len(inspect.signature(value).parameters) > 2:
+            raise ValueError(f"{actor.__name__}.on_alarm: alarm hooks take at most one argument")
         if getattr(value, "__actor_reentrant__", False):
             reentrant_methods.add(name)
         if name not in HOOKS:

@@ -11,7 +11,11 @@ fn actor() -> ActorKey {
 }
 
 fn claimed(actor: ActorKey, revision: u64) -> ClaimedAlarm {
-    ClaimedAlarm { actor, revision }
+    ClaimedAlarm {
+        actor,
+        revision,
+        retry_count: 0,
+    }
 }
 
 async fn with_each_store(test: impl AsyncFn(&dyn AlarmStore) -> Result<()>) -> Result<()> {
@@ -126,28 +130,108 @@ async fn sqlite_alarms_survive_a_restart_and_release_interrupted_claims() -> Res
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn delivery_retries_in_memory_until_an_attempt_succeeds() -> Result<()> {
+#[tokio::test]
+async fn retries_reschedule_the_same_revision_and_count_attempts() -> Result<()> {
+    with_each_store(async |store| {
+        store.update(&actor(), Some(100)).await?;
+        let alarm = store.claim_due(100, 0, 100).await?.remove(0);
+
+        store.retry(&alarm, 300).await?;
+
+        assert_eq!(store.get(&actor()).await?, Some(300));
+        assert!(store.claim_due(299, 0, 100).await?.is_empty());
+        let retried = store.claim_due(300, 0, 100).await?.remove(0);
+        assert_eq!((retried.revision, retried.retry_count), (1, 1));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_new_alarm_resets_retries_and_is_not_rescheduled_by_the_old_one() -> Result<()> {
+    with_each_store(async |store| {
+        store.update(&actor(), Some(100)).await?;
+        let alarm = store.claim_due(100, 0, 100).await?.remove(0);
+        store.retry(&alarm, 300).await?;
+        let retried = store.claim_due(300, 0, 100).await?.remove(0);
+
+        store.update(&actor(), Some(500)).await?;
+        store.retry(&retried, 400).await?;
+
+        assert_eq!(store.get(&actor()).await?, Some(500));
+        assert_eq!(
+            store.claim_due(500, 0, 100).await?,
+            vec![claimed(actor(), 2)]
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_alarms_written_before_retries_gain_a_retry_count() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("alarms.sqlite3");
+    Connection::open(&path)?.execute_batch(
+        "CREATE TABLE alarms (
+            project_id TEXT NOT NULL, actor_name TEXT NOT NULL, actor_id TEXT NOT NULL,
+            revision INTEGER NOT NULL, timestamp_ms INTEGER, queued_at_ms INTEGER,
+            PRIMARY KEY (project_id, actor_name, actor_id)
+        );
+        INSERT INTO alarms VALUES ('project', 'Counter', 'one', 4, 100, NULL);",
+    )?;
+
+    let store = SqliteAlarmStore::open(path).await?;
+
+    assert_eq!(
+        store.claim_due(100, 0, 100).await?,
+        vec![claimed(actor(), 4)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_successful_delivery_clears_the_alarm() -> Result<()> {
     let store = MemoryAlarmStore::default();
     let alarm = due_alarm(&store).await?;
-    let delivery = FailingDelivery::new(1);
 
-    deliver(&store, &delivery, &alarm).await;
+    deliver(&store, &FailingDelivery::new(0), &alarm).await;
 
-    assert_eq!(delivery.attempts(), 2);
     assert_eq!(store.get(&actor()).await?, None);
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn delivery_gives_up_and_finishes_after_max_attempts() -> Result<()> {
+#[tokio::test]
+async fn a_failed_delivery_is_retried_later_with_backoff() -> Result<()> {
     let store = MemoryAlarmStore::default();
     let alarm = due_alarm(&store).await?;
     let delivery = FailingDelivery::new(usize::MAX);
+    let before = now_ms()?;
 
     deliver(&store, &delivery, &alarm).await;
+    let first = store.get(&actor()).await?.unwrap();
+    let retried = store.claim_due(first, 0, 1).await?.remove(0);
+    deliver(&store, &delivery, &retried).await;
+    let second = store.get(&actor()).await?.unwrap();
 
-    assert_eq!(delivery.attempts(), MAX_ATTEMPTS);
+    assert_eq!(delivery.attempts(), 2);
+    assert!((before + 2_000..=now_ms()? + 2_000).contains(&first));
+    assert!(second >= before + 4_000);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delivery_gives_up_and_clears_the_alarm_after_the_last_retry() -> Result<()> {
+    let store = MemoryAlarmStore::default();
+    let mut alarm = due_alarm(&store).await?;
+    for _ in 0..MAX_RETRIES {
+        store.retry(&alarm, 100).await?;
+        alarm = store.claim_due(100, 0, 1).await?.remove(0);
+    }
+
+    deliver(&store, &FailingDelivery::new(usize::MAX), &alarm).await;
+
+    assert_eq!(alarm.retry_count, MAX_RETRIES);
     assert_eq!(store.get(&actor()).await?, None);
     Ok(())
 }

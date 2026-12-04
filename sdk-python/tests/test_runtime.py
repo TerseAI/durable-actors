@@ -9,7 +9,7 @@ from fixtures.host_database import HostDatabase
 from fixtures.runtime import ActorRuntime
 from pydantic import BaseModel
 
-from durable_actors import Actor, AsyncActor, ephemeral, interleave, persisted
+from durable_actors import Actor, ActorAlarmInfo, AsyncActor, ephemeral, interleave, persisted
 
 
 class Value(BaseModel):
@@ -134,6 +134,21 @@ async def test_async_actors_can_schedule_and_handle_alarms():
     await runtime.handle(command("schedule", [1_000]))
     await runtime.handle(command("onAlarm"))
     assert (await runtime.handle(command("fired_at")))["result"] == [True, None]
+
+
+async def test_alarm_hooks_can_read_their_delivery():
+    class Reminder(Actor):
+        last: int = persisted(-1)
+
+        def on_alarm(self, alarm: ActorAlarmInfo) -> None:
+            self.last = alarm.retry_count if alarm.is_retry else 0
+
+        def read(self) -> int:
+            return self.last
+
+    runtime = ActorRuntime(Reminder, Effects())
+    await runtime.handle(command("onAlarm", [{"isRetry": True, "retryCount": 3}]))
+    assert (await runtime.handle(command("read")))["result"] == 3
 
 
 async def test_replaced_and_evicted_instances_are_released():

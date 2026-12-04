@@ -54,9 +54,15 @@ class AsyncActor(ActorBase[Metadata, Incoming, Outgoing, Tag]):
     ) -> None:
         pass
 
-    async def on_alarm(self) -> None:
-        """Handle a due alarm. It is cleared afterward unless this hook sets a new one."""
-        pass
+    if not TYPE_CHECKING:
+        # Hidden from type checkers, so an override may take an ActorAlarmInfo or no argument.
+        async def on_alarm(self, alarm=None):
+            """Handle a due alarm. It is cleared afterward unless this hook sets a new one.
+
+            A raising hook is retried up to 6 times with exponential backoff, starting 2 seconds
+            after the first failure.
+            """
+            pass
 
     async def get_connections(
         self, tag: Tag | None = None

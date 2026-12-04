@@ -248,7 +248,7 @@ export class PiAgent extends Actor<null, string, Outgoing> {
 Each actor has one alarm. Setting it again replaces the previous timestamp. When the timestamp is due, the runtime wakes the actor and runs `onAlarm`.
 
 ```typescript
-import { Actor, Persisted } from "durable-actors"
+import { Actor, type ActorAlarmInfo, Persisted } from "durable-actors"
 
 export class Reminder extends Actor {
     @Persisted private sent = false
@@ -257,11 +257,17 @@ export class Reminder extends Actor {
         this.alarm.set(Date.now() + delayMs)
     }
 
-    async onAlarm(): Promise<void> {
+    async onAlarm(alarm: ActorAlarmInfo): Promise<void> {
+        if (alarm.retryCount > 3) console.warn("reminder keeps failing")
         this.sent = true
     }
 }
 ```
+
+- `onAlarm` may run for up to 15 minutes.
+- If `onAlarm` throws or does not finish, the runtime retries it up to 6 times with exponential backoff, starting 2 seconds after the first failure. `alarm.isRetry` and `alarm.retryCount` describe the attempt. After the last retry, the alarm is cleared.
+- Setting a new alarm cancels the retries of the previous one.
+- An alarm can run more than once, for example when an attempt times out after its writes were saved. Make `onAlarm` safe to repeat.
 
 ## Interleaving calls
 
