@@ -2,6 +2,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -58,6 +59,8 @@ pub(super) struct Departure {
     directory: PathBuf,
     record: CleanRecord,
     pub bytes: u64,
+    /// When the database was parked, which it keeps on the next node.
+    pub parked_at: SystemTime,
 }
 
 impl Departure {
@@ -115,8 +118,11 @@ impl SqliteSlots {
             lock: tokio::sync::Mutex::new(()),
         };
         let parked = slots.root.join(PARKED);
-        for (name, bytes) in blocking(move || keep_clean(&parked)).await? {
-            slots.store.track(&format!("{PARKED}/{name}"), bytes).await;
+        for (name, bytes, parked_at) in blocking(move || keep_clean(&parked)).await? {
+            slots
+                .store
+                .track(&format!("{PARKED}/{name}"), bytes, parked_at)
+                .await;
         }
         Ok(slots)
     }
@@ -175,7 +181,7 @@ impl SqliteSlots {
         let _moving = self.moving(actor, false).await;
         self.store.forget(&key).await;
         let file = blocking(move || park(&source, &parked, &record)).await?;
-        self.store.track(&key, file.bytes).await;
+        self.store.track(&key, file.bytes, SystemTime::now()).await;
         if base {
             self.uploads.start(actor, database, snapshot, txid).await;
         }
@@ -205,7 +211,7 @@ impl SqliteSlots {
     /// Parks a departed database again after its copy failed, unless the actor parked since.
     pub async fn stay(&self, actor: &ActorKey, departure: Departure) {
         let (key, parked) = (self.key(actor), self.parked(actor));
-        let bytes = departure.bytes;
+        let (bytes, parked_at) = (departure.bytes, departure.parked_at);
         let _moving = self.moving(actor, false).await;
         let stayed = blocking(move || {
             let stayed =
@@ -215,7 +221,7 @@ impl SqliteSlots {
         })
         .await;
         if stayed.unwrap_or(false) {
-            self.store.track(&key, bytes).await;
+            self.store.track(&key, bytes, parked_at).await;
         }
     }
 
@@ -225,11 +231,13 @@ impl SqliteSlots {
     }
 
     /// Parks a database another node handed over, replacing any older copy here: it comes from
-    /// the node the actor last ran on.
+    /// the node the actor last ran on. It keeps the time it was parked there, so it ages here as
+    /// it would have there.
     pub async fn arrive(
         &self,
         record: &[u8],
         database: tempfile::NamedTempFile,
+        parked_at: SystemTime,
     ) -> Result<SlotFile> {
         let record: CleanRecord = serde_json::from_slice(record)?;
         let actor = crate::storage_paths::actor_from_snapshot(&record.snapshot.object)?;
@@ -245,12 +253,15 @@ impl SqliteSlots {
         let _moving = self.moving(&actor, false).await;
         self.store.forget(&key).await;
         let file = blocking(move || {
-            let parked = park(&source, &parked, &record);
+            let file = park(&source, &parked, &record).and_then(|file| {
+                set_parked_at(&parked, parked_at)?;
+                Ok(file)
+            });
             let _ = std::fs::remove_dir_all(source.parent().context("handoff has no directory")?);
-            parked
+            file
         })
         .await?;
-        self.store.track(&key, file.bytes).await;
+        self.store.track(&key, file.bytes, parked_at).await;
         Ok(file)
     }
 
@@ -445,15 +456,18 @@ fn depart(parked: &Path, directory: PathBuf, actor: &str) -> Result<Option<Depar
     std::fs::create_dir_all(directory.parent().context("handoff has no parent")?)?;
     std::fs::rename(parked, &directory)?;
     let bytes = std::fs::metadata(directory.join(DATABASE).join(DATABASE_FILE))?.len();
+    let parked_at = parked_at(&directory)?;
     Ok(Some(Departure {
         directory,
         record,
         bytes,
+        parked_at,
     }))
 }
 
-/// Parked databases a previous process left, by name and size; it drops any without a record.
-fn keep_clean(parked: &Path) -> Result<Vec<(String, u64)>> {
+/// Parked databases a previous process left, by name, size and when parked; it drops any without
+/// a record.
+fn keep_clean(parked: &Path) -> Result<Vec<(String, u64, SystemTime)>> {
     std::fs::create_dir_all(parked)?;
     let mut kept = Vec::new();
     for entry in std::fs::read_dir(parked)? {
@@ -461,12 +475,25 @@ fn keep_clean(parked: &Path) -> Result<Vec<(String, u64)>> {
         let file =
             read_record(&path).and_then(|record| describe(&path.join(DATABASE), record.txid).ok());
         match (path.file_name().and_then(|name| name.to_str()), file) {
-            (Some(name), Some(file)) => kept.push((name.to_owned(), file.bytes)),
+            (Some(name), Some(file)) => kept.push((name.to_owned(), file.bytes, parked_at(&path)?)),
             _ if path.is_dir() => std::fs::remove_dir_all(&path)?,
             _ => std::fs::remove_file(&path)?,
         }
     }
     Ok(kept)
+}
+
+/// The record is written once, when the database is parked.
+fn parked_at(parked: &Path) -> Result<SystemTime> {
+    Ok(std::fs::metadata(parked.join(RECORD))?.modified()?)
+}
+
+fn set_parked_at(parked: &Path, at: SystemTime) -> Result<()> {
+    std::fs::File::options()
+        .write(true)
+        .open(parked.join(RECORD))?
+        .set_modified(at)?;
+    Ok(())
 }
 
 fn read_record(parked: &Path) -> Option<CleanRecord> {

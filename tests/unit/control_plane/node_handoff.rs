@@ -24,22 +24,15 @@ fn cordoned_or_autoscaler_marked_nodes_hand_off() {
 }
 
 #[test]
-fn retried_handoffs_add_up_until_nothing_fails() {
-    let mut total = Moves::default();
-    assert!(!total.add(Moves {
-        parked: 5,
-        moved: 3,
-        failed: 2,
-        bytes: 30,
-    }));
-    assert!(total.add(Moves {
-        parked: 2,
-        moved: 2,
-        failed: 0,
-        bytes: 20,
-    }));
-    assert_eq!(
-        (total.parked, total.moved, total.failed, total.bytes),
-        (5, 5, 0, 50)
-    );
+fn a_sweep_counts_moves_and_failures_but_not_skips() {
+    let mut moves = Moves::default();
+    for outcome in [
+        Outcome::Moved(30),
+        Outcome::Skipped,
+        Outcome::Failed,
+        Outcome::Moved(20),
+    ] {
+        moves.count(outcome);
+    }
+    assert_eq!((moves.moved, moves.failed, moves.bytes), (2, 1, 50));
 }

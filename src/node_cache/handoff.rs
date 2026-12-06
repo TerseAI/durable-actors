@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -19,6 +19,8 @@ use super::{FILE_CHUNK_BYTES, server::NodeCache, slots::Departure};
 use crate::actor::ActorKey;
 
 const RECORD_HEADER: &str = "x-handoff-record";
+/// When the sending node parked the database, in milliseconds since the Unix epoch.
+const PARKED_AT_HEADER: &str = "x-handoff-parked-at";
 /// Above the 10 GB database cap, with room for the WAL it may outgrow it by.
 const MAX_DATABASE_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 
@@ -127,6 +129,14 @@ async fn deliver(
         .header(header::AUTHORIZATION, authorization)
         .header(header::CONTENT_LENGTH, departure.bytes)
         .header(RECORD_HEADER, URL_SAFE_NO_PAD.encode(departure.record()?))
+        .header(
+            PARKED_AT_HEADER,
+            departure
+                .parked_at
+                .duration_since(SystemTime::UNIX_EPOCH)?
+                .as_millis()
+                .to_string(),
+        )
         .body(body)
         .send()
         .await?
@@ -165,7 +175,19 @@ async fn arrive(cache: &NodeCache, headers: &HeaderMap, body: Body) -> Result<()
     ensure!(received == expected, "handed-off database is truncated");
     file.sync_all().await?;
     drop(file);
-    let parked = cache.slots.arrive(&record, staged).await?;
+    let parked = cache
+        .slots
+        .arrive(&record, staged, parked_at(headers)?)
+        .await?;
     tracing::info!(event = "sqlite_handoff_received", bytes = parked.bytes);
     Ok(())
+}
+
+/// A sender from before the header parked it just now, as far as it says.
+fn parked_at(headers: &HeaderMap) -> Result<SystemTime> {
+    let Some(millis) = headers.get(PARKED_AT_HEADER) else {
+        return Ok(SystemTime::now());
+    };
+    let millis: u64 = millis.to_str()?.parse()?;
+    Ok(SystemTime::UNIX_EPOCH + Duration::from_millis(millis))
 }

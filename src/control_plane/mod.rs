@@ -31,6 +31,7 @@ pub(crate) use issuer::JWKS_PATH;
 pub(crate) use process::{
     DEFAULT_AUTHORITY_AUDIENCE, DEFAULT_JWT_ISSUER, DEFAULT_JWT_TTL_SECONDS, RuntimeImages,
 };
+pub(crate) use routes::NODE_HINT_RETENTION;
 mod organization_limits;
 mod protocol;
 mod public_api;

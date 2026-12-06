@@ -4,8 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
-use futures_util::{StreamExt, stream};
+use anyhow::{Result, ensure};
+use futures_util::{FutureExt, StreamExt, stream};
 use k8s_openapi::api::core::v1::{Node, Pod};
 use kube::{
     Api, Client, ResourceExt,
@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{ActorJwtIssuer, routes::RedisRoutes};
 use crate::{
+    actor::ActorKey,
     node_cache::{HandoffSend, ParkedDatabase},
     sandbox::pool::SparePool,
 };
@@ -31,8 +32,9 @@ const AUTOSCALER_DELETION: &str = "ToBeDeletedByClusterAutoscaler";
 const NODE_CACHE_PORT: u16 = 7103;
 /// Copies run node cache to node cache; a few at once keep both disks busy.
 const CONCURRENT_MOVES: usize = 4;
-const RETRY_EVERY: Duration = Duration::from_secs(5);
-const RETRY_FOR: Duration = Duration::from_secs(600);
+const SWEEP_EVERY: Duration = Duration::from_secs(5);
+/// GKE holds a draining node for its pods' grace periods up to an hour.
+const SWEEP_FOR: Duration = Duration::from_secs(3600);
 
 /// Retires a cordoned sandbox node's spares and hands its parked databases to the caches on
 /// schedulable nodes, then moves each actor's node hint there, so an upgrade or scale-down does
@@ -100,57 +102,57 @@ impl NodeHandoff {
         }
     }
 
+    /// Sweeps the node until it is gone or its cache stops: actors still awake on it at the cordon
+    /// park there when they idle or are drained, after the first sweep.
     async fn hand_off(self: Arc<Self>, node: String, nodes: Store<Node>) {
         let started = Instant::now();
-        let spares_retired = self.spares.retire_node(&node).await.unwrap_or_else(|error| {
+        let mut spares_retired = Some(self.spares.retire_node(&node).await.unwrap_or_else(|error| {
             tracing::warn!(error = %format!("{error:#}"), node, "cordoned node's spares were not retired");
             0
-        });
-        let mut moves = Moves::default();
-        let mut attempts = 0;
+        }));
+        let mut skipped = HashSet::new();
         loop {
-            attempts += 1;
-            let finished = match self.move_parked(&node, &nodes).await {
-                Ok(attempt) => moves.add(attempt),
-                Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), node, attempts, "node cache handoff attempt failed");
-                    false
+            let sweep = Instant::now();
+            match self.move_parked(&node, &nodes, &mut skipped).await {
+                Ok(Some(moves)) if moves.parked > 0 || spares_retired.is_some() => {
+                    moves.log(&node, spares_retired.take().unwrap_or(0), sweep, started);
                 }
-            };
-            if finished || !self.retry(&node, &nodes, started).await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), node, "node cache handoff sweep failed");
+                }
+            }
+            if !self.sweep_again(&node, &nodes, started).await {
                 break;
             }
         }
-        tracing::info!(
-            event = "node_cache_handoff",
-            node,
-            spares_retired,
-            attempts,
-            parked = moves.parked,
-            moved = moves.moved,
-            failed = moves.failed,
-            bytes = moves.bytes,
-            duration_ms = started.elapsed().as_secs_f64() * 1000.0
-        );
     }
 
-    /// Waits to try again while the node is still cordoned: a blue-green upgrade cordons the old
+    /// Waits to sweep again while the node is still cordoned: a blue-green upgrade cordons the old
     /// pool before the new nodes' caches are ready, and the old nodes stay up until drained.
-    async fn retry(&self, node: &str, nodes: &Store<Node>, started: Instant) -> bool {
-        if started.elapsed() >= RETRY_FOR {
+    async fn sweep_again(&self, node: &str, nodes: &Store<Node>, started: Instant) -> bool {
+        if started.elapsed() >= SWEEP_FOR {
             return false;
         }
-        tokio::time::sleep(RETRY_EVERY).await;
+        tokio::time::sleep(SWEEP_EVERY).await;
         nodes
             .get(&ObjectRef::new(node))
             .is_some_and(|node| cordoned(&node))
     }
 
-    async fn move_parked(&self, node: &str, nodes: &Store<Node>) -> Result<Moves> {
+    /// Moves what the node parked since the last sweep, leaving out actors whose hints already
+    /// named another node. None once the node has no ready cache left to send from.
+    async fn move_parked(
+        &self,
+        node: &str,
+        nodes: &Store<Node>,
+        skipped: &mut HashSet<ActorKey>,
+    ) -> Result<Option<Moves>> {
         let mut caches = self.caches_by_node().await?;
-        let source = caches
-            .remove(node)
-            .context("the cordoned node has no ready cache")?;
+        let Some(source) = caches.remove(node) else {
+            return Ok(None);
+        };
         let targets: Vec<(String, String)> = caches
             .into_iter()
             .filter(|(name, _)| {
@@ -170,6 +172,10 @@ impl NodeHandoff {
             .error_for_status()?
             .json()
             .await?;
+        let parked: Vec<ParkedDatabase> = parked
+            .into_iter()
+            .filter(|database| !skipped.contains(&database.actor))
+            .collect();
         let mut moves = Moves {
             parked: parked.len(),
             ..Moves::default()
@@ -177,15 +183,20 @@ impl NodeHandoff {
         let outcomes = stream::iter(parked.into_iter().enumerate())
             .map(|(index, database)| {
                 let target = &targets[index % targets.len()];
+                let actor = database.actor.clone();
                 self.move_one(node, &source, target, database, &ticket)
+                    .map(|outcome| (actor, outcome))
             })
             .buffer_unordered(CONCURRENT_MOVES)
             .collect::<Vec<_>>()
             .await;
-        for outcome in outcomes {
+        for (actor, outcome) in outcomes {
+            if matches!(outcome, Outcome::Skipped) {
+                skipped.insert(actor);
+            }
             moves.count(outcome);
         }
-        Ok(moves)
+        Ok(Some(moves))
     }
 
     /// Moves one database whose actor would wake on `node` next, then points its hints at the
@@ -263,14 +274,18 @@ enum Outcome {
 }
 
 impl Moves {
-    /// Adds a later attempt, which lists only what earlier attempts left behind; true once none
-    /// of its moves failed.
-    fn add(&mut self, attempt: Moves) -> bool {
-        self.parked = self.parked.max(attempt.parked);
-        self.moved += attempt.moved;
-        self.bytes += attempt.bytes;
-        self.failed = attempt.failed;
-        attempt.failed == 0
+    fn log(&self, node: &str, spares_retired: u64, sweep: Instant, cordoned: Instant) {
+        tracing::info!(
+            event = "node_cache_handoff",
+            node,
+            spares_retired,
+            parked = self.parked,
+            moved = self.moved,
+            failed = self.failed,
+            bytes = self.bytes,
+            duration_ms = sweep.elapsed().as_secs_f64() * 1000.0,
+            since_cordon_ms = cordoned.elapsed().as_secs_f64() * 1000.0
+        );
     }
 
     fn count(&mut self, outcome: Outcome) {

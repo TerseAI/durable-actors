@@ -251,8 +251,15 @@ async fn a_handed_off_database_is_checked_out_on_the_next_node() -> Result<()> {
     assert!(!from.slots.is_parked(&actor("one"), "d3").await);
     let mut staged = tempfile::NamedTempFile::new_in(to.root.path())?;
     std::io::copy(&mut std::fs::File::open(departure.database())?, &mut staged)?;
-    to.slots.arrive(&departure.record()?, staged).await?;
+    let parked_at = departure.parked_at;
+    to.slots
+        .arrive(&departure.record()?, staged, parked_at)
+        .await?;
     from.slots.left(departure).await;
+    let arrived = std::fs::read_dir(to.root.path().join("cache").join(PARKED))?
+        .next()
+        .unwrap()?;
+    assert_eq!(super::parked_at(&arrived.path())?, parked_at);
 
     let next = to.spare()?;
     let reused = to

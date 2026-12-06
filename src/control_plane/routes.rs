@@ -17,9 +17,12 @@ use crate::{
 const LIVENESS: Duration = Duration::from_secs(3 * HEARTBEAT_INTERVAL.as_secs());
 // Outlives any lease the host renewed while draining, so discovery never trusts that lease.
 const SHUTDOWN_RETENTION: Duration = Duration::from_millis(2 * MAX_HOST_LEASE_DURATION_MS);
+/// How long an actor's next wake prefers the node it parked on; node caches drop parked
+/// databases after the same time.
+pub(crate) const NODE_HINT_RETENTION: Duration = Duration::from_secs(72 * 60 * 60);
 // Only bounds the store: the ownership CAS rejects a sealed record that changed since.
-const SEALED_OWNER_RETENTION: Duration = Duration::from_secs(72 * 60 * 60);
-const LAST_NODE_RETENTION: Duration = Duration::from_secs(72 * 60 * 60);
+const SEALED_OWNER_RETENTION: Duration = NODE_HINT_RETENTION;
+const LAST_NODE_RETENTION: Duration = NODE_HINT_RETENTION;
 
 #[async_trait]
 pub(super) trait RouteStore: Send + Sync {
