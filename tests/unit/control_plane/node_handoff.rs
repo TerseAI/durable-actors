@@ -22,3 +22,24 @@ fn cordoned_or_autoscaler_marked_nodes_hand_off() {
         ..Default::default()
     })));
 }
+
+#[test]
+fn retried_handoffs_add_up_until_nothing_fails() {
+    let mut total = Moves::default();
+    assert!(!total.add(Moves {
+        parked: 5,
+        moved: 3,
+        failed: 2,
+        bytes: 30,
+    }));
+    assert!(total.add(Moves {
+        parked: 2,
+        moved: 2,
+        failed: 0,
+        bytes: 20,
+    }));
+    assert_eq!(
+        (total.parked, total.moved, total.failed, total.bytes),
+        (5, 5, 0, 50)
+    );
+}

@@ -31,6 +31,8 @@ const AUTOSCALER_DELETION: &str = "ToBeDeletedByClusterAutoscaler";
 const NODE_CACHE_PORT: u16 = 7103;
 /// Copies run node cache to node cache; a few at once keep both disks busy.
 const CONCURRENT_MOVES: usize = 4;
+const RETRY_EVERY: Duration = Duration::from_secs(5);
+const RETRY_FOR: Duration = Duration::from_secs(600);
 
 /// Retires a cordoned sandbox node's spares and hands its parked databases to the caches on
 /// schedulable nodes, then moves each actor's node hint there, so an upgrade or scale-down does
@@ -104,21 +106,44 @@ impl NodeHandoff {
             tracing::warn!(error = %format!("{error:#}"), node, "cordoned node's spares were not retired");
             0
         });
-        match self.move_parked(&node, &nodes).await {
-            Ok(moves) => tracing::info!(
-                event = "node_cache_handoff",
-                node,
-                spares_retired,
-                parked = moves.parked,
-                moved = moves.moved,
-                failed = moves.failed,
-                bytes = moves.bytes,
-                duration_ms = started.elapsed().as_secs_f64() * 1000.0
-            ),
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), node, "node cache handoff failed")
+        let mut moves = Moves::default();
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let finished = match self.move_parked(&node, &nodes).await {
+                Ok(attempt) => moves.add(attempt),
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), node, attempts, "node cache handoff attempt failed");
+                    false
+                }
+            };
+            if finished || !self.retry(&node, &nodes, started).await {
+                break;
             }
         }
+        tracing::info!(
+            event = "node_cache_handoff",
+            node,
+            spares_retired,
+            attempts,
+            parked = moves.parked,
+            moved = moves.moved,
+            failed = moves.failed,
+            bytes = moves.bytes,
+            duration_ms = started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    /// Waits to try again while the node is still cordoned: a blue-green upgrade cordons the old
+    /// pool before the new nodes' caches are ready, and the old nodes stay up until drained.
+    async fn retry(&self, node: &str, nodes: &Store<Node>, started: Instant) -> bool {
+        if started.elapsed() >= RETRY_FOR {
+            return false;
+        }
+        tokio::time::sleep(RETRY_EVERY).await;
+        nodes
+            .get(&ObjectRef::new(node))
+            .is_some_and(|node| cordoned(&node))
     }
 
     async fn move_parked(&self, node: &str, nodes: &Store<Node>) -> Result<Moves> {
@@ -238,6 +263,16 @@ enum Outcome {
 }
 
 impl Moves {
+    /// Adds a later attempt, which lists only what earlier attempts left behind; true once none
+    /// of its moves failed.
+    fn add(&mut self, attempt: Moves) -> bool {
+        self.parked = self.parked.max(attempt.parked);
+        self.moved += attempt.moved;
+        self.bytes += attempt.bytes;
+        self.failed = attempt.failed;
+        attempt.failed == 0
+    }
+
     fn count(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::Moved(bytes) => {
