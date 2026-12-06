@@ -371,6 +371,36 @@ async fn claims_prefer_a_spare_on_the_actors_last_node() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_cordoned_nodes_spares_are_not_claimed() -> Result<()> {
+    with_postgres(async |fixture| {
+        let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
+        let key = "runtime-a/region-a/1000/1024";
+        for node in ["node-a", "node-b"] {
+            let name = reserve(&pool.store, key, 2).await?.unwrap();
+            let spare = SpareHandle {
+                node: node.into(),
+                name,
+                resource_id: format!("sb-{node}"),
+                route: "https://spare.test".into(),
+                canonical_region: "region-a".into(),
+                control_route: String::new(),
+                control_token: String::new(),
+            };
+            assert!(pool.store.publish(key, &spare, 600).await?);
+        }
+        assert_eq!(pool.retire_node("node-a").await?, 1);
+        let claimed = |host| {
+            pool.store
+                .claim(key, host, "revision", Some("node-a"), None)
+        };
+        assert_eq!(claimed("host-a").await?.unwrap().node, "node-b");
+        assert!(claimed("host-b").await?.is_none());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn claims_record_the_actor_each_sandbox_was_claimed_for() -> Result<()> {
     use claims::{ClaimedActors, PoolClaims};
     with_postgres(async |fixture| {

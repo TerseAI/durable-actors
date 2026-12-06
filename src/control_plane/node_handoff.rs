@@ -19,7 +19,10 @@ use kube::{
 use tokio_util::sync::CancellationToken;
 
 use super::{ActorJwtIssuer, routes::RedisRoutes};
-use crate::node_cache::{HandoffSend, ParkedDatabase};
+use crate::{
+    node_cache::{HandoffSend, ParkedDatabase},
+    sandbox::pool::SparePool,
+};
 
 /// The nodes that run sandboxes, and so a node cache.
 const SANDBOX_NODES: &str = "sandbox.gke.io/runtime=gvisor";
@@ -29,10 +32,11 @@ const NODE_CACHE_PORT: u16 = 7103;
 /// Copies run node cache to node cache; a few at once keep both disks busy.
 const CONCURRENT_MOVES: usize = 4;
 
-/// Hands a cordoned sandbox node's parked databases to the caches on schedulable nodes, then
-/// moves each actor's node hint there, so an upgrade or scale-down does not send every wake that
-/// would have reopened a database on that node to a restore from storage.
+/// Retires a cordoned sandbox node's spares and hands its parked databases to the caches on
+/// schedulable nodes, then moves each actor's node hint there, so an upgrade or scale-down does
+/// not send every wake that would have reopened a database on that node to a restore from storage.
 pub(super) struct NodeHandoff {
+    spares: Arc<SparePool>,
     nodes: Api<Node>,
     caches: Api<Pod>,
     cache_selector: String,
@@ -43,12 +47,14 @@ pub(super) struct NodeHandoff {
 
 impl NodeHandoff {
     pub(super) fn new(
+        spares: Arc<SparePool>,
         client: Client,
         cache_selector: String,
         issuer: ActorJwtIssuer,
         routes: RedisRoutes,
     ) -> Result<Self> {
         Ok(Self {
+            spares,
             nodes: Api::all(client.clone()),
             caches: Api::default_namespaced(client),
             cache_selector,
@@ -94,10 +100,15 @@ impl NodeHandoff {
 
     async fn hand_off(self: Arc<Self>, node: String, nodes: Store<Node>) {
         let started = Instant::now();
+        let spares_retired = self.spares.retire_node(&node).await.unwrap_or_else(|error| {
+            tracing::warn!(error = %format!("{error:#}"), node, "cordoned node's spares were not retired");
+            0
+        });
         match self.move_parked(&node, &nodes).await {
             Ok(moves) => tracing::info!(
                 event = "node_cache_handoff",
                 node,
+                spares_retired,
                 parked = moves.parked,
                 moved = moves.moved,
                 failed = moves.failed,

@@ -249,6 +249,12 @@ impl SparePool {
     }
 
     /// Retires a config's hosts and any of the project's hosts still deferred from earlier deploys.
+    /// Retires the ready spares on a node that takes no new pods, so wakes claim spares elsewhere
+    /// instead of ones the node's drain is about to evict.
+    pub async fn retire_node(&self, node: &str) -> Result<u64> {
+        self.store.retire_node(node).await
+    }
+
     pub async fn retire_config(&self, config_key: &str, project_id: &str) -> Result<Vec<String>> {
         let client = self.store.0.connection().await?;
         let rows = client.query(
@@ -627,6 +633,16 @@ impl PoolStore {
              ORDER BY (handle::jsonb ->> 'node' = $4::text) IS TRUE DESC, expires_at FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING handle",
             &[&key, &host, &config_key, &node, &project_id, &actor_name, &actor_id],
         ).await?.map(|row| serde_json::from_str(row.get::<_, &str>(0)).context("decode spare handle")).transpose()
+    }
+
+    async fn retire_node(&self, node: &str) -> Result<u64> {
+        Ok(self
+            .0
+            .execute(
+                "UPDATE durable_actors_spares SET status = 'retiring' WHERE kind = $2 AND status = 'ready' AND handle::jsonb ->> 'node' = $1",
+                &[&node, &self.1.as_str()],
+            )
+            .await?)
     }
 
     async fn retire_unwanted(&self, keys: &[String], enabled: bool) -> Result<()> {

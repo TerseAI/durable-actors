@@ -536,7 +536,6 @@ pub async fn serve_pool_manager(
         database.clone(),
     ));
     let kills = kill_reporting(&config, &database).await?;
-    let handoff = node_handoff(&config).await?;
     let provider = sandbox_provider(
         &config.sandbox_provider,
         crate::sandbox::connections::HostConnections::new()?,
@@ -547,10 +546,11 @@ pub async fn serve_pool_manager(
     let pool = crate::sandbox::pool::SparePool::with_runtime_images(
         database.clone(),
         provider,
-        config.sandbox_provider.pool,
-        Some(config.sandbox_provider.runtime_images),
+        config.sandbox_provider.pool.clone(),
+        Some(config.sandbox_provider.runtime_images.clone()),
         Arc::new(NoPlatformEvents),
     );
+    let handoff = node_handoff(&config, pool.clone()).await?;
     let stale_after = (pool.config.refill_interval * 3).max(Duration::from_secs(60));
     let health = pool.clone();
     let routes = axum::Router::new().route(
@@ -592,6 +592,7 @@ pub async fn serve_pool_manager(
 /// Redis.
 async fn node_handoff(
     config: &ControlPlaneProcessConfig,
+    spares: Arc<crate::sandbox::pool::SparePool>,
 ) -> Result<Option<super::node_handoff::NodeHandoff>> {
     let (SandboxBackend::Gke(gke), Some(redis)) = (&config.sandbox_provider.backend, &config.redis)
     else {
@@ -601,6 +602,7 @@ async fn node_handoff(
         return Ok(None);
     };
     Ok(Some(super::node_handoff::NodeHandoff::new(
+        spares,
         kube::Client::try_default().await?,
         selector,
         jwt_issuer(config)?,
