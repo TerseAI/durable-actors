@@ -5,7 +5,9 @@ use std::{
 
 use anyhow::{Context, Result};
 
-use crate::control_plane::{ActorJwtVerifier, ActorPrincipal, ActorTokenPurpose};
+use crate::control_plane::{
+    ActorJwtVerifier, ActorPrincipal, ActorTokenPurpose, handoff_ticket::HandoffTicketVerifier,
+};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(600);
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);
@@ -17,10 +19,15 @@ pub(super) struct VerifierConfig {
     pub max_lifetime: Duration,
 }
 
-/// Verifies host JWTs with the control plane's published keys, refetched so rotations reach
-/// running nodes. Requests fail closed until the first fetch succeeds.
+/// Verifies host JWTs and handoff tickets with the control plane's published keys, refetched so
+/// rotations reach running nodes. Requests fail closed until the first fetch succeeds.
 pub(super) struct HostTokens {
-    verifier: RwLock<Option<ActorJwtVerifier>>,
+    verifier: RwLock<Option<Verifiers>>,
+}
+
+struct Verifiers {
+    hosts: ActorJwtVerifier,
+    handoffs: Option<HandoffTicketVerifier>,
 }
 
 impl HostTokens {
@@ -32,19 +39,38 @@ impl HostTokens {
         tokens
     }
 
-    pub fn fixed(verifier: ActorJwtVerifier) -> Arc<Self> {
+    /// The local runtime's verifier, which has no other nodes to hand databases to.
+    pub fn fixed(hosts: ActorJwtVerifier) -> Arc<Self> {
         Arc::new(Self {
-            verifier: RwLock::new(Some(verifier)),
+            verifier: RwLock::new(Some(Verifiers {
+                hosts,
+                handoffs: None,
+            })),
         })
     }
 
     pub fn verify(&self, authorization: &str) -> Result<ActorPrincipal> {
-        self.verifier
-            .read()
-            .map_err(|_| anyhow::anyhow!("host token verifier poisoned"))?
-            .as_ref()
-            .context("control plane keys are not loaded")?
-            .authenticate_authorization(authorization)
+        self.with(|verifiers| verifiers.hosts.authenticate_authorization(authorization))
+    }
+
+    pub fn verify_handoff(&self, authorization: &str) -> Result<()> {
+        self.with(|verifiers| {
+            verifiers
+                .handoffs
+                .as_ref()
+                .context("handoffs are off here")?
+                .verify(authorization)
+        })
+    }
+
+    fn with<T>(&self, verify: impl FnOnce(&Verifiers) -> Result<T>) -> Result<T> {
+        verify(
+            self.verifier
+                .read()
+                .map_err(|_| anyhow::anyhow!("host token verifier poisoned"))?
+                .as_ref()
+                .context("control plane keys are not loaded")?,
+        )
     }
 }
 
@@ -70,7 +96,7 @@ async fn refresh(tokens: Weak<HostTokens>, config: VerifierConfig) {
     }
 }
 
-async fn fetch(http: &reqwest::Client, config: &VerifierConfig) -> Result<ActorJwtVerifier> {
+async fn fetch(http: &reqwest::Client, config: &VerifierConfig) -> Result<Verifiers> {
     let keys = http
         .get(&config.jwks_url)
         .timeout(Duration::from_secs(10))
@@ -79,11 +105,19 @@ async fn fetch(http: &reqwest::Client, config: &VerifierConfig) -> Result<ActorJ
         .error_for_status()?
         .text()
         .await?;
-    ActorJwtVerifier::for_scope(
-        keys,
+    let handoffs = HandoffTicketVerifier::new(
+        serde_json::from_str(&keys)?,
         config.issuer.clone(),
-        config.audience.clone(),
-        ActorTokenPurpose::ControlPlane,
-        config.max_lifetime,
-    )
+        &config.audience,
+    );
+    Ok(Verifiers {
+        hosts: ActorJwtVerifier::for_scope(
+            keys,
+            config.issuer.clone(),
+            config.audience.clone(),
+            ActorTokenPurpose::ControlPlane,
+            config.max_lifetime,
+        )?,
+        handoffs: Some(handoffs),
+    })
 }

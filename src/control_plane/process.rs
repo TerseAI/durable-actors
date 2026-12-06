@@ -167,6 +167,17 @@ fn warn_if_authentication_disabled(bind: SocketAddr, secret: Option<&str>) {
     }
 }
 
+fn jwt_issuer(config: &ControlPlaneProcessConfig) -> Result<super::ActorJwtIssuer> {
+    super::ActorJwtIssuer::from_base64_pkcs8(
+        &config.jwt_signing_key,
+        config.jwt_key_id.clone(),
+        config.jwt_issuer.clone(),
+        config.authority_audience.clone(),
+        config.invocation_audience.clone(),
+        config.jwt_max_lifetime,
+    )
+}
+
 async fn serve_routes(
     listener: tokio::net::TcpListener,
     routes: tonic::service::Routes,
@@ -182,14 +193,7 @@ async fn control_plane_routes(
     config: ControlPlaneProcessConfig,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<tonic::service::Routes> {
-    let issuer = super::ActorJwtIssuer::from_base64_pkcs8(
-        &config.jwt_signing_key,
-        config.jwt_key_id,
-        config.jwt_issuer.clone(),
-        config.authority_audience.clone(),
-        config.invocation_audience,
-        config.jwt_max_lifetime,
-    )?;
+    let issuer = jwt_issuer(&config)?;
     let auth = ActorJwtVerifier::for_scope(
         issuer.verifier_keys_json()?,
         config.jwt_issuer,
@@ -347,7 +351,7 @@ async fn control_plane_routes(
     if let Some(redis) = redis {
         service.routes = Arc::new(super::routes::RedisRoutes::new(
             redis,
-            "durable-actors:v1:routes",
+            super::routes::ROUTES_NAMESPACE,
         ));
     }
     service.lifecycle = lifecycle;
@@ -532,6 +536,7 @@ pub async fn serve_pool_manager(
         database.clone(),
     ));
     let kills = kill_reporting(&config, &database).await?;
+    let handoff = node_handoff(&config).await?;
     let provider = sandbox_provider(
         &config.sandbox_provider,
         crate::sandbox::connections::HostConnections::new()?,
@@ -567,6 +572,9 @@ pub async fn serve_pool_manager(
     let stop = tokio_util::sync::CancellationToken::new();
     let housekeeping = tokio::spawn(pool.run(registry, stop.clone()));
     let sweep = history_sweep(&config.storage, &database, stop.clone())?;
+    if let Some(handoff) = handoff {
+        tokio::spawn(Arc::new(handoff).run(stop.clone()));
+    }
     info!(bind = %config.bind, "durable-actors pool manager is ready");
     axum::serve(listener, routes)
         .with_graceful_shutdown(shutdown)
@@ -578,6 +586,26 @@ pub async fn serve_pool_manager(
         sweep.await??;
     }
     Ok(())
+}
+
+/// The cordoned-node handoff, where sandboxes run on GKE beside node caches and routes live in
+/// Redis.
+async fn node_handoff(
+    config: &ControlPlaneProcessConfig,
+) -> Result<Option<super::node_handoff::NodeHandoff>> {
+    let (SandboxBackend::Gke(gke), Some(redis)) = (&config.sandbox_provider.backend, &config.redis)
+    else {
+        return Ok(None);
+    };
+    let Some(selector) = gke.node_cache_pods.clone() else {
+        return Ok(None);
+    };
+    Ok(Some(super::node_handoff::NodeHandoff::new(
+        kube::Client::try_default().await?,
+        selector,
+        jwt_issuer(config)?,
+        super::routes::RedisRoutes::new(Redis::connect(redis)?, super::routes::ROUTES_NAMESPACE),
+    )?))
 }
 
 /// The history sweep of a Rapid installation, which runs beside the pool's housekeeping because
@@ -1092,6 +1120,8 @@ fn sandbox_backend(
                         1024,
                     )? as usize,
                     node_cache_url: node_cache_url(get)?,
+                    node_cache_pods: get("DURABLE_ACTORS_GKE_NODE_CACHE_PODS")
+                        .filter(|selector| !selector.is_empty()),
                     sqlite_slot_gib: get("DURABLE_ACTORS_GKE_SQLITE_SLOT_GIB")
                         .map(|gib| gib.parse())
                         .transpose()

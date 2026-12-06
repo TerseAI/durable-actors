@@ -37,6 +37,9 @@ pub(crate) struct GkeConfig {
     pub zones: BTreeMap<String, Vec<String>>,
     pub reap_concurrency: usize,
     pub node_cache_url: Option<String>,
+    /// Selects the node cache pods in the control plane's namespace; when set, the pool manager
+    /// hands a cordoned node's parked databases to the caches on other nodes.
+    pub node_cache_pods: Option<String>,
     /// The size of each spare's database slot, which kubelet enforces and deletes with the pod.
     pub sqlite_slot_gib: Option<u32>,
     pub runtime_class: String,

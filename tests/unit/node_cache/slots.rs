@@ -234,3 +234,49 @@ async fn parking_with_a_due_base_uploads_the_parked_file() -> Result<()> {
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_handed_off_database_is_checked_out_on_the_next_node() -> Result<()> {
+    let (from, to) = (Node::start().await?, Node::start().await?);
+    let slot = from.spare()?;
+    write_value(&from.database(&slot), 42)?;
+    from.slots
+        .park(&actor("one"), &slot, snapshot(3), 11, false)
+        .await?;
+    let listed = from.slots.parked_newest_first().await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].actor, actor("one"));
+
+    let departure = from.slots.depart(&actor("one")).await?.unwrap();
+    assert!(!from.slots.is_parked(&actor("one"), "d3").await);
+    let mut staged = tempfile::NamedTempFile::new_in(to.root.path())?;
+    std::io::copy(&mut std::fs::File::open(departure.database())?, &mut staged)?;
+    to.slots.arrive(&departure.record()?, staged).await?;
+    from.slots.left(departure).await;
+
+    let next = to.spare()?;
+    let reused = to
+        .slots
+        .check_out(&actor("one"), &next, Some(snapshot(3)), false)
+        .await?
+        .unwrap();
+    assert_eq!(reused.txid, 11);
+    assert_eq!(read_value(&to.database(&next))?, 42);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_database_whose_handoff_failed_stays_parked() -> Result<()> {
+    let node = Node::start().await?;
+    let slot = node.spare()?;
+    write_value(&node.database(&slot), 7)?;
+    node.slots
+        .park(&actor("one"), &slot, snapshot(1), 2, false)
+        .await?;
+
+    let departure = node.slots.depart(&actor("one")).await?.unwrap();
+    node.slots.stay(&actor("one"), departure).await;
+
+    assert!(node.slots.is_parked(&actor("one"), "d1").await);
+    Ok(())
+}

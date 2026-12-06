@@ -125,6 +125,8 @@ spec:
               value: {{ printf "http://%s.%s.svc.cluster.local:7103" (include "actors.nodeCacheName" $) $.Release.Namespace | quote }}
             {{- if $.Values.nodeCache.sqliteSlots.enabled }}
             - {name: DURABLE_ACTORS_GKE_SQLITE_SLOT_GIB, value: {{ $.Values.nodeCache.sqliteSlots.sizeGiB | quote }}}
+            - name: DURABLE_ACTORS_GKE_NODE_CACHE_PODS
+              value: {{ printf "app.kubernetes.io/name=%s" (include "actors.nodeCacheName" $) | quote }}
             {{- end }}
             {{- end }}
             - {name: DURABLE_ACTORS_PERSISTENCE, value: {{ $.Values.storage.mode | quote }}}

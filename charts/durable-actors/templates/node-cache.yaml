@@ -116,4 +116,50 @@ spec:
     app.kubernetes.io/name: {{ include "actors.nodeCacheName" . }}
   ports:
     - {name: http, port: 7103, targetPort: http}
+{{- if .Values.nodeCache.sqliteSlots.enabled }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "actors.nodeCacheClusterName" . }}
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "actors.nodeCacheClusterName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "actors.name" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "actors.nodeCacheClusterName" . }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "actors.nodeCacheName" . }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "actors.nodeCacheName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "actors.name" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "actors.nodeCacheName" . }}
+{{- end }}
 {{- end }}

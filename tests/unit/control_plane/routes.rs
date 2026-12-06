@@ -21,6 +21,38 @@ async fn redis_routes_follow_host_lifecycle() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn redis_handoffs_move_node_hints_only_where_they_still_name_the_node() -> anyhow::Result<()>
+{
+    let Ok(url) = std::env::var("DURABLE_ACTORS_TEST_REDIS_URL") else {
+        return Ok(());
+    };
+    let redis = Redis::connect(&crate::redis_client::RedisConfig { url, ca_cert: None })?;
+    let routes = RedisRoutes::new(redis, &format!("test-routes:{}", uuid::Uuid::new_v4()));
+    let actor = ActorKey {
+        project_id: "project".into(),
+        actor_name: "Counter".into(),
+        actor_id: "one".into(),
+    };
+    let sealed = crate::ownership::testing::sealed_owner(&actor, "north-america-east");
+    routes
+        .keep_sealed_owner(&actor, &sealed.on_node(Some("node-a".into())))
+        .await;
+    routes.keep_last_node(&actor, "node-a").await;
+    assert!(routes.hints_node(&actor, "node-a").await);
+
+    routes.move_node(&actor, "node-a", "node-b").await;
+    assert_eq!(routes.last_node(&actor).await.as_deref(), Some("node-b"));
+    let moved = routes.take_sealed_owner(&actor).await.unwrap();
+    assert_eq!(moved.node(), Some("node-b"));
+
+    routes.keep_last_node(&actor, "node-c").await;
+    routes.move_node(&actor, "node-a", "node-b").await;
+    assert_eq!(routes.last_node(&actor).await.as_deref(), Some("node-c"));
+    assert!(!routes.hints_node(&actor, "node-a").await);
+    Ok(())
+}
+
 async fn routes_follow_host_lifecycle(routes: &dyn RouteStore) {
     let actor = ActorKey {
         project_id: "project".into(),

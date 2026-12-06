@@ -260,10 +260,25 @@ end
 redis.call('HSET', KEYS[1], 'generation', generation,
   'identity', ARGV[1], 'epoch', ARGV[2], 'state', ARGV[3], 'entry', ARGV[4])
 return redis.call('PEXPIRE', KEYS[1], ARGV[5])";
+// Moves both node hints from ARGV[1] to ARGV[2] where they still name it. ARGV[3] is the sealed
+// owner read before, which is replaced by ARGV[4] only if unchanged since.
+const MOVE_NODE: &str = "
+local moved = 0
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+  moved = 1
+end
+if ARGV[3] ~= '' and redis.call('GET', KEYS[2]) == ARGV[3] then
+  redis.call('SET', KEYS[2], ARGV[4], 'KEEPTTL')
+  moved = 1
+end
+return moved";
 const IF_ACTIVE: &str = "
 local current = redis.call('HMGET', KEYS[1], 'identity', 'state')
 if current[1] ~= ARGV[1] or current[2] ~= 'active' then return 0 end
 return redis.call(ARGV[2], KEYS[1], unpack(ARGV, 3))";
+
+pub(super) const ROUTES_NAMESPACE: &str = "durable-actors:v1:routes";
 
 pub(super) struct RedisRoutes {
     redis: Redis,
@@ -276,6 +291,44 @@ impl RedisRoutes {
             redis,
             namespace: namespace.into(),
         }
+    }
+
+    /// Whether the actor's next wake prefers a spare on `node`.
+    pub(super) async fn hints_node(&self, actor: &ActorKey, node: &str) -> bool {
+        let sealed = self.sealed_owner(actor).await;
+        sealed.as_ref().and_then(|(owner, _)| owner.node()) == Some(node)
+            || self.last_node(actor).await.as_deref() == Some(node)
+    }
+
+    /// Points the actor's node hints at `to` where they still name `from`: a wake since then
+    /// wrote its own.
+    pub(super) async fn move_node(&self, actor: &ActorKey, from: &str, to: &str) {
+        let (read, moved) = match self.sealed_owner(actor).await {
+            Some((owner, read)) if owner.node() == Some(from) => {
+                let moved = serde_json::to_string(&owner.on_node(Some(to.into())))
+                    .expect("ownership hint is serializable");
+                (read, moved)
+            }
+            _ => Default::default(),
+        };
+        let mut command = redis::cmd("EVAL");
+        command
+            .arg(MOVE_NODE)
+            .arg(2)
+            .arg(self.last_node_key(actor))
+            .arg(self.sealed_owner_key(actor))
+            .arg(from)
+            .arg(to)
+            .arg(read)
+            .arg(moved);
+        self.run::<()>(command).await;
+    }
+
+    async fn sealed_owner(&self, actor: &ActorKey) -> Option<(OwnershipHint, String)> {
+        let mut command = redis::cmd("GET");
+        command.arg(self.sealed_owner_key(actor));
+        let read: String = self.run::<Option<String>>(command).await.flatten()?;
+        Some((serde_json::from_str(&read).ok()?, read))
     }
 }
 

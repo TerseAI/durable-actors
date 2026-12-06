@@ -26,11 +26,13 @@ use super::{
 use crate::control_plane::ActorPrincipal;
 
 #[derive(Clone)]
-struct NodeCache {
-    store: Arc<DiskStore>,
-    slots: Arc<SqliteSlots>,
+pub(super) struct NodeCache {
+    pub(super) store: Arc<DiskStore>,
+    pub(super) slots: Arc<SqliteSlots>,
     restores: Arc<Restores>,
-    tokens: Arc<HostTokens>,
+    pub(super) tokens: Arc<HostTokens>,
+    /// Hands parked databases to other nodes' caches.
+    pub(super) http: reqwest::Client,
 }
 
 pub(super) fn router(
@@ -54,11 +56,16 @@ pub(super) fn router(
         .route("/slot/copied", post(copied))
         .route("/slot/prepare", post(prepare))
         .route("/slot/restore", post(restore))
+        .merge(super::handoff::routes())
         .with_state(NodeCache {
             store,
             slots,
             restores,
             tokens,
+            http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(2))
+                .build()
+                .expect("node cache HTTP client builds"),
         })
 }
 

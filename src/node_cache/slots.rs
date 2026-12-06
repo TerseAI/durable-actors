@@ -47,6 +47,29 @@ pub(crate) struct SlotPark {
     pub base: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ParkedDatabase {
+    pub actor: ActorKey,
+    pub bytes: u64,
+}
+
+/// A parked database on its way to another node, held outside `actors/` until it arrives.
+pub(super) struct Departure {
+    directory: PathBuf,
+    record: CleanRecord,
+    pub bytes: u64,
+}
+
+impl Departure {
+    pub fn database(&self) -> PathBuf {
+        self.directory.join(DATABASE).join(DATABASE_FILE)
+    }
+
+    pub fn record(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&self.record)?)
+    }
+}
+
 /// The actor a parked database belongs to and the committed snapshot and transaction it was
 /// closed at. Only the node writes it, outside any slot; the transaction is the parking host's.
 #[derive(Serialize, Deserialize)]
@@ -157,6 +180,84 @@ impl SqliteSlots {
             self.uploads.start(actor, database, snapshot, txid).await;
         }
         Ok(file)
+    }
+
+    /// Every parked database, most recently parked first: the order a draining node hands them on.
+    pub async fn parked_newest_first(&self) -> Result<Vec<ParkedDatabase>> {
+        let parked = self.root.join(PARKED);
+        blocking(move || list_parked(&parked)).await
+    }
+
+    /// Takes the actor's parked database out of `actors/` for another node, so no host checks it
+    /// out while it is copied.
+    pub async fn depart(&self, actor: &ActorKey) -> Result<Option<Departure>> {
+        let (key, parked) = (self.key(actor), self.parked(actor));
+        let directory = self.handoff_directory();
+        let name = actor_name(actor);
+        let _moving = self.moving(actor, false).await;
+        let departure = blocking(move || depart(&parked, directory, &name)).await?;
+        if departure.is_some() {
+            self.store.forget(&key).await;
+        }
+        Ok(departure)
+    }
+
+    /// Parks a departed database again after its copy failed, unless the actor parked since.
+    pub async fn stay(&self, actor: &ActorKey, departure: Departure) {
+        let (key, parked) = (self.key(actor), self.parked(actor));
+        let bytes = departure.bytes;
+        let _moving = self.moving(actor, false).await;
+        let stayed = blocking(move || {
+            let stayed =
+                !present(&parked)? && std::fs::rename(&departure.directory, &parked).is_ok();
+            let _ = std::fs::remove_dir_all(&departure.directory);
+            Ok(stayed)
+        })
+        .await;
+        if stayed.unwrap_or(false) {
+            self.store.track(&key, bytes).await;
+        }
+    }
+
+    /// Drops a departed database once another node holds it.
+    pub async fn left(&self, departure: Departure) {
+        let _ = blocking(move || Ok(std::fs::remove_dir_all(&departure.directory)?)).await;
+    }
+
+    /// Parks a database another node handed over, replacing any older copy here: it comes from
+    /// the node the actor last ran on.
+    pub async fn arrive(
+        &self,
+        record: &[u8],
+        database: tempfile::NamedTempFile,
+    ) -> Result<SlotFile> {
+        let record: CleanRecord = serde_json::from_slice(record)?;
+        let actor = crate::storage_paths::actor_from_snapshot(&record.snapshot.object)?;
+        ensure!(
+            record.actor == actor_name(&actor),
+            "handoff record names another actor"
+        );
+        let (key, parked) = (self.key(&actor), self.parked(&actor));
+        let source = self.handoff_directory().join(DATABASE);
+        std::fs::create_dir_all(&source)?;
+        database.persist(source.join(DATABASE_FILE))?;
+        let _moving = self.moving(&actor, false).await;
+        self.store.forget(&key).await;
+        let file = blocking(move || {
+            let parked = park(&source, &parked, &record);
+            let _ = std::fs::remove_dir_all(source.parent().context("handoff has no directory")?);
+            parked
+        })
+        .await?;
+        self.store.track(&key, file.bytes).await;
+        Ok(file)
+    }
+
+    fn handoff_directory(&self) -> PathBuf {
+        self.store
+            .staging()
+            .join("handoffs")
+            .join(uuid::Uuid::new_v4().simple().to_string())
     }
 
     /// The slot a host's token names; a host without one cannot move databases.
@@ -294,6 +395,48 @@ fn describe(directory: &Path, txid: u64) -> Result<SlotFile> {
         txid,
         copying: false,
     })
+}
+
+fn list_parked(parked: &Path) -> Result<Vec<ParkedDatabase>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(parked)? {
+        let path = entry?.path();
+        let Some(record) = read_record(&path) else {
+            continue;
+        };
+        let Ok(actor) = crate::storage_paths::actor_from_snapshot(&record.snapshot.object) else {
+            continue;
+        };
+        let (Ok(parked_at), Ok(database)) = (
+            std::fs::metadata(path.join(RECORD)).and_then(|record| record.modified()),
+            std::fs::metadata(path.join(DATABASE).join(DATABASE_FILE)),
+        ) else {
+            continue;
+        };
+        found.push((
+            parked_at,
+            ParkedDatabase {
+                actor,
+                bytes: database.len(),
+            },
+        ));
+    }
+    found.sort_unstable_by_key(|(parked_at, _)| std::cmp::Reverse(*parked_at));
+    Ok(found.into_iter().map(|(_, database)| database).collect())
+}
+
+fn depart(parked: &Path, directory: PathBuf, actor: &str) -> Result<Option<Departure>> {
+    let Some(record) = read_record(parked).filter(|record| record.actor == actor) else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(directory.parent().context("handoff has no parent")?)?;
+    std::fs::rename(parked, &directory)?;
+    let bytes = std::fs::metadata(directory.join(DATABASE).join(DATABASE_FILE))?.len();
+    Ok(Some(Departure {
+        directory,
+        record,
+        bytes,
+    }))
 }
 
 /// Parked databases a previous process left, by name and size; it drops any without a record.

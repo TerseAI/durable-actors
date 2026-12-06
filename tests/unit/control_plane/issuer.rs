@@ -400,3 +400,42 @@ fn host_tokens_carry_flat_telemetry_claims() -> Result<()> {
     assert_eq!(claims["sub"], "host.v3.r1.one");
     Ok(())
 }
+
+#[test]
+fn only_handoff_tickets_start_a_node_cache_handoff() -> Result<()> {
+    use crate::control_plane::handoff_ticket::HandoffTicketVerifier;
+    let issuer = socket_issuer()?;
+    let verifier = |issuer: &ActorJwtIssuer| -> Result<HandoffTicketVerifier> {
+        Ok(HandoffTicketVerifier::new(
+            serde_json::from_str(&issuer.verifier_keys_json()?)?,
+            "issuer".into(),
+            "authority",
+        ))
+    };
+    let ticket = issuer.issue_handoff()?;
+    verifier(&issuer)?.verify(&format!("Bearer {ticket}"))?;
+
+    assert!(
+        verifier(&socket_issuer()?)?
+            .verify(&format!("Bearer {ticket}"))
+            .is_err()
+    );
+    let host = issuer.issue_host(
+        "org-test",
+        &HostId::new("host.v3.r1.one"),
+        &uuid::Uuid::new_v4().to_string(),
+        "r1",
+        "us-east",
+        &ActorKey {
+            project_id: "default".into(),
+            actor_name: "Counter".into(),
+            actor_id: "one".into(),
+        },
+    )?;
+    assert!(
+        verifier(&issuer)?
+            .verify(&format!("Bearer {}", host.token))
+            .is_err()
+    );
+    Ok(())
+}

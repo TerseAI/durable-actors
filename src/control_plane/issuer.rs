@@ -22,6 +22,8 @@ const HOST_TOKEN_TTL: Duration = Duration::from_secs(1_800);
 pub(crate) const TELEMETRY_AUDIENCE: &str = "durable-actors-telemetry";
 pub(crate) const JWKS_PATH: &str = "/.well-known/jwks.json";
 const INVOCATION_TARGET_TTL: Duration = Duration::from_secs(60);
+/// Covers one node's handoff, which ends when the node is deleted a few minutes after its cordon.
+const HANDOFF_TICKET_TTL: Duration = Duration::from_secs(900);
 
 #[derive(Clone)]
 pub(crate) struct ActorJwtIssuer {
@@ -352,6 +354,19 @@ impl ActorJwtIssuer {
                 owner_epoch,
                 grant,
             }),
+        })
+    }
+
+    pub(crate) fn issue_handoff(&self) -> Result<String> {
+        let now = unix_millis()? / 1000;
+        let lifetime = self.max_lifetime.min(HANDOFF_TICKET_TTL).as_secs();
+        self.sign(&super::handoff_ticket::HandoffTicket {
+            iss: self.issuer.clone(),
+            aud: super::handoff_ticket::handoff_audience(&self.authority_audience),
+            scope: super::handoff_ticket::HANDOFF_SCOPE.into(),
+            iat: now,
+            nbf: now,
+            exp: now.saturating_add(i64::try_from(lifetime)?),
         })
     }
 

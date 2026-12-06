@@ -557,6 +557,7 @@ async fn reporting_cluster(
             zones: BTreeMap::from([("north-america-west".into(), vec!["us-west4-a".into()])]),
             reap_concurrency: 4,
             node_cache_url: None,
+            node_cache_pods: None,
             sqlite_slot_gib: None,
             runtime_class: GKE_RUNTIME_CLASS.into(),
             pod_annotations: BTreeMap::new(),

@@ -12,6 +12,7 @@ mod discovery;
 mod event_history;
 mod event_topic;
 mod gateway;
+pub(crate) mod handoff_ticket;
 mod inspection;
 #[cfg(test)]
 #[path = "../../tests/unit/control_plane/inspection_tests.rs"]
@@ -23,6 +24,7 @@ mod local_build;
 mod local_telemetry;
 mod local_watch;
 mod mcp;
+mod node_handoff;
 mod observe_events;
 mod process;
 pub(crate) use issuer::JWKS_PATH;

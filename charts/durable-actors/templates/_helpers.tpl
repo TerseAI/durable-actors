@@ -10,6 +10,9 @@
 {{- define "actors.nodeCollectorClusterName" -}}
 {{- printf "%s-%s" .Release.Namespace (include "actors.nodeCollectorName" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
+{{- define "actors.nodeCacheClusterName" -}}
+{{- printf "%s-%s" .Release.Namespace (include "actors.nodeCacheName" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
 {{- define "actors.nodeCacheName" -}}
 {{- printf "%s-node-cache" (include "actors.name" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
