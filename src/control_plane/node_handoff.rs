@@ -29,6 +29,7 @@ use crate::{
 const SANDBOX_NODES: &str = "sandbox.gke.io/runtime=gvisor";
 /// The cluster autoscaler's taint on a node it is about to remove.
 const AUTOSCALER_DELETION: &str = "ToBeDeletedByClusterAutoscaler";
+const ZONE: &str = "topology.kubernetes.io/zone";
 const NODE_CACHE_PORT: u16 = 7103;
 /// Copies run node cache to node cache; a few at once keep both disks busy.
 const CONCURRENT_MOVES: usize = 4;
@@ -102,8 +103,8 @@ impl NodeHandoff {
         }
     }
 
-    /// Sweeps the node until it is gone or its cache stops: actors still awake on it at the cordon
-    /// park there when they idle or are drained, after the first sweep.
+    /// Sweeps the node until it is gone: actors still awake on it at the cordon park there when
+    /// they idle or are drained, after the first sweep.
     async fn hand_off(self: Arc<Self>, node: String, nodes: Store<Node>) {
         let started = Instant::now();
         let mut spares_retired = Some(self.spares.retire_node(&node).await.unwrap_or_else(|error| {
@@ -117,8 +118,7 @@ impl NodeHandoff {
                 Ok(Some(moves)) if moves.parked > 0 || spares_retired.is_some() => {
                     moves.log(&node, spares_retired.take().unwrap_or(0), sweep, started);
                 }
-                Ok(Some(_)) => {}
-                Ok(None) => break,
+                Ok(_) => {}
                 Err(error) => {
                     tracing::warn!(error = %format!("{error:#}"), node, "node cache handoff sweep failed");
                 }
@@ -142,7 +142,7 @@ impl NodeHandoff {
     }
 
     /// Moves what the node parked since the last sweep, leaving out actors whose hints already
-    /// named another node. None once the node has no ready cache left to send from.
+    /// named another node. None while the node has no ready cache to send from.
     async fn move_parked(
         &self,
         node: &str,
@@ -150,7 +150,8 @@ impl NodeHandoff {
         skipped: &mut HashSet<ActorKey>,
     ) -> Result<Option<Moves>> {
         let mut caches = self.caches_by_node().await?;
-        let Some(source) = caches.remove(node) else {
+        let (Some(source), Some(from)) = (caches.remove(node), nodes.get(&ObjectRef::new(node)))
+        else {
             return Ok(None);
         };
         let targets: Vec<(String, String)> = caches
@@ -158,10 +159,13 @@ impl NodeHandoff {
             .filter(|(name, _)| {
                 nodes
                     .get(&ObjectRef::new(name))
-                    .is_some_and(|n| !cordoned(&n))
+                    .is_some_and(|to| takes_from(&to, &from))
             })
             .collect();
-        ensure!(!targets.is_empty(), "no schedulable node has a ready cache");
+        ensure!(
+            !targets.is_empty(),
+            "no schedulable node in the zone has a ready cache"
+        );
         let ticket = format!("Bearer {}", self.issuer.issue_handoff()?);
         let parked: Vec<ParkedDatabase> = self
             .http
@@ -311,6 +315,12 @@ fn cordoned(node: &Node) -> bool {
             .iter()
             .flatten()
             .any(|taint| taint.key == AUTOSCALER_DELETION)
+}
+
+/// A schedulable node in the cordoned node's zone. The actors parked there ran in that zone, so
+/// their region's spares can be placed in it.
+fn takes_from(to: &Node, from: &Node) -> bool {
+    !cordoned(to) && to.labels().get(ZONE) == from.labels().get(ZONE)
 }
 
 fn is_ready(pod: &Pod) -> bool {

@@ -1,4 +1,7 @@
-use k8s_openapi::api::core::v1::{NodeSpec, Taint};
+use k8s_openapi::{
+    api::core::v1::{NodeSpec, Taint},
+    apimachinery::pkg::apis::meta::v1::ObjectMeta,
+};
 
 use super::*;
 
@@ -35,4 +38,23 @@ fn a_sweep_counts_moves_and_failures_but_not_skips() {
         moves.count(outcome);
     }
     assert_eq!((moves.moved, moves.failed, moves.bytes), (2, 1, 50));
+}
+
+#[test]
+fn only_schedulable_nodes_in_the_same_zone_take_databases() {
+    let node = |zone: &str, unschedulable: bool| Node {
+        metadata: ObjectMeta {
+            labels: Some([(ZONE.to_owned(), zone.to_owned())].into()),
+            ..Default::default()
+        },
+        spec: Some(NodeSpec {
+            unschedulable: Some(unschedulable),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let from = node("us-west4-a", true);
+    assert!(takes_from(&node("us-west4-a", false), &from));
+    assert!(!takes_from(&node("us-west4-b", false), &from));
+    assert!(!takes_from(&node("us-west4-a", true), &from));
 }
