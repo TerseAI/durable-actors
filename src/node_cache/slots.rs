@@ -241,6 +241,7 @@ impl SqliteSlots {
         let source = self.handoff_directory().join(DATABASE);
         std::fs::create_dir_all(&source)?;
         database.persist(source.join(DATABASE_FILE))?;
+        open_to_hosts(&source)?;
         let _moving = self.moving(&actor, false).await;
         self.store.forget(&key).await;
         let file = blocking(move || {
@@ -347,6 +348,18 @@ fn take(parked: &Path, target: &Path) -> Result<()> {
     std::fs::remove_file(parked.join(RECORD))?;
     std::fs::rename(parked.join(DATABASE), target)?;
     sync_parent(target)
+}
+
+/// Hosts run as another user than the node, so a database directory the node made must let a
+/// host open the file and create its journal beside it.
+fn open_to_hosts(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o777))?;
+    std::fs::set_permissions(
+        directory.join(DATABASE_FILE),
+        std::fs::Permissions::from_mode(0o666),
+    )?;
+    Ok(())
 }
 
 /// Moves the slot's database directory out before describing it: renaming moves whatever entry

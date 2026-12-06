@@ -262,6 +262,12 @@ async fn a_handed_off_database_is_checked_out_on_the_next_node() -> Result<()> {
         .unwrap();
     assert_eq!(reused.txid, 11);
     assert_eq!(read_value(&to.database(&next))?, 42);
+    let mode = |path: &std::path::Path| -> Result<u32> {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+    };
+    assert_eq!(mode(&to.database(&next))?, 0o777);
+    assert_eq!(mode(&to.database(&next).join(DATABASE_FILE))?, 0o666);
     Ok(())
 }
 
