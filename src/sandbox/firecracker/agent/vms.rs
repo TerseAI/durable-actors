@@ -410,7 +410,7 @@ impl Vms {
         let Ok(bundle) = ActorBundle::decode(&code) else {
             return;
         };
-        let key = bundle.key();
+        let key = bundle.key_in(&request.actor.project_id);
         if !self.code.claim(shape, &key) {
             return;
         }
@@ -424,7 +424,8 @@ impl Vms {
                         duration_ms = started.elapsed().as_secs_f64() * 1000.0);
                 }
                 Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), vm, "code snapshot not built");
+                    tracing::warn!(event = "firecracker_code_snapshot_failed",
+                        error = %format!("{error:#}"), vm, "code snapshot not built");
                 }
             }
         });
@@ -727,10 +728,10 @@ struct Furnished {
     from_code: bool,
 }
 
-/// The snapshot a VM's code is in: one per bundle.
+/// The snapshot a VM's code is in: one per project and bundle.
 fn snapshot_key(request: &CreateVm) -> Option<String> {
     let bundle = ActorBundle::decode(request.code.as_deref()?).ok()?;
-    Some(bundle.key())
+    Some(bundle.key_in(&request.actor.project_id))
 }
 
 /// How long each step of a template VM's start took inside the guest.

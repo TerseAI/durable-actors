@@ -24,6 +24,8 @@ const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const FIRST_UID: u32 = 100_000;
 /// The port the guest's init answers on.
 const INIT_PORT: u32 = 9000;
+const MAX_GUEST_REPLY: u64 = 64 << 20;
+const GUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 /// The port the guest's init streams the host's log lines to.
 pub(super) const LOG_PORT: u32 = 9001;
 
@@ -181,10 +183,18 @@ impl Jail {
         )
     }
 
-    /// One request to the guest's init.
+    /// One request to the guest's init. The guest is not trusted with the agent's memory or time.
     pub async fn guest(&self, message: Value) -> Result<Value> {
-        let mut reader = BufReader::new(UnixStream::connect(self.path("vsock")).await?);
+        tokio::time::timeout(GUEST_REPLY_TIMEOUT, self.ask_guest(message))
+            .await
+            .context("guest did not reply")?
+    }
+
+    async fn ask_guest(&self, message: Value) -> Result<Value> {
+        let stream = UnixStream::connect(self.path("vsock")).await?;
+        let mut reader = BufReader::new(stream).take(MAX_GUEST_REPLY);
         reader
+            .get_mut()
             .get_mut()
             .write_all(format!("CONNECT {INIT_PORT}\n").as_bytes())
             .await?;
@@ -196,6 +206,7 @@ impl Jail {
             line.trim()
         );
         reader
+            .get_mut()
             .get_mut()
             .write_all(format!("{message}\n").as_bytes())
             .await?;

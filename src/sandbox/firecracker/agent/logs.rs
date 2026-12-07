@@ -19,6 +19,7 @@ use crate::actor::ActorKey;
 /// The guest runs customer code, so a line longer than this arrives in pieces rather than
 /// growing the agent's buffer.
 const MAX_LINE: u64 = 1 << 20;
+const MAX_CONNECTIONS: usize = 8;
 
 /// What the guest's init printed last before it powered off, as `FC_EXIT <reason>`.
 #[derive(Clone, Default)]
@@ -63,10 +64,16 @@ pub(super) fn relay_host_logs(
     let listener = UnixListener::bind(jail.path(&name))?;
     // Firecracker connects as the VM's user.
     jail.give(&name)?;
+    let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     Ok(tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            // Each connection buffers up to a line, and any guest process can open one.
+            let Ok(connection) = connections.clone().try_acquire_owned() else {
+                continue;
+            };
             let (note, source) = (note.clone(), source.clone());
             tokio::spawn(async move {
+                let _connection = connection;
                 let mut reader = BufReader::new(stream);
                 while let Some(line) = next_line(&mut reader).await {
                     match line.trim().strip_prefix("FC_EXIT ") {
@@ -94,7 +101,8 @@ pub(super) struct LogSource {
 }
 
 impl LogSource {
-    /// `line` naming its sandbox and actor; output that is no JSON event is wrapped in one.
+    /// `line` naming its sandbox and actor, whatever it claimed; output that is no JSON event is
+    /// wrapped in one.
     pub fn tag(&self, line: &str) -> String {
         let mut event = match serde_json::from_str(line) {
             Ok(Value::Object(event)) => event,
@@ -109,7 +117,7 @@ impl LogSource {
             ("actor_name", &self.actor.actor_name),
             ("actor_id", &self.actor.actor_id),
         ] {
-            event.entry(field).or_insert_with(|| json!(value));
+            event.insert(field.to_owned(), json!(value));
         }
         Value::Object(event).to_string()
     }

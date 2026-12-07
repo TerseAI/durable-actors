@@ -187,6 +187,7 @@ async fn warm_across_snapshot(
     let node_cache = crate::node_cache::NodeCacheConnection::from_env()?;
     tokio::fs::write(ready, b"parked\n").await?;
     let (token, prepared) = wait_for_token(&resume, &mut executor, ready).await?;
+    super::actor_database::reseed_sqlite();
     // A resumed clone reports ready before its first storage connection, which takes longer.
     storage.preconnect_in_background();
     Ok((executor, storage, None, node_cache, token, prepared))

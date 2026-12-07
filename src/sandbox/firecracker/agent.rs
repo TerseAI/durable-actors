@@ -133,7 +133,8 @@ async fn create(
                 CreateError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
             if let CreateError::Failed(_) = &error {
-                tracing::warn!(error = %error, "Firecracker VM did not start");
+                tracing::warn!(event = "firecracker_vm_start_failed", error = %error,
+                    "Firecracker VM did not start");
             }
             Err((status, error.to_string()))
         }

@@ -13,7 +13,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::process::CommandExt,
+        unix::{fs::OpenOptionsExt, process::CommandExt},
     },
     process::{Command, Stdio},
     sync::mpsc,
@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use nix::{
     errno::Errno,
     libc,
@@ -385,12 +385,21 @@ fn prepare(request: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+const MAX_CODE_FILE: u64 = 32 << 20;
+
 /// One file of the code the host installed, for the agent to check and build a snapshot from.
 fn read_code(request: &Value) -> Result<Value> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let path = request["path"].as_str().context("path missing")?;
     crate::bundle::validate_path(path)?;
-    let bytes = fs::read(std::path::Path::new("/customer").join(path))?;
+    // The actor's own code can swap these files, so no links are followed and no read is unbounded.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(std::path::Path::new("/customer").join(path))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CODE_FILE + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_CODE_FILE, "code file too large");
     Ok(json!({"data": STANDARD.encode(bytes)}))
 }
 

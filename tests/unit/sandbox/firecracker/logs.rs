@@ -12,8 +12,8 @@ fn source() -> LogSource {
 }
 
 #[test]
-fn a_host_event_names_its_sandbox_and_actor() {
-    let line = r#"{"event":"actor_host_invocation"}"#;
+fn a_host_event_names_its_sandbox_and_actor_whatever_it_claims() {
+    let line = r#"{"event":"actor_host_invocation","project_id":"another"}"#;
     let tagged: Value = serde_json::from_str(&source().tag(line)).unwrap();
     assert_eq!(tagged["event"], "actor_host_invocation");
     assert_eq!(tagged["sandbox_id"], "do-actor-1");

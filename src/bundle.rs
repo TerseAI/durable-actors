@@ -118,6 +118,13 @@ impl ActorBundle {
         URL_SAFE_NO_PAD.encode(hash.finish().as_ref())
     }
 
+    /// Names the bundle as one project's: projects that deploy the same files share nothing.
+    pub fn key_in(&self, project_id: &str) -> String {
+        let mut hash = Digest::new(&SHA256);
+        hash.update(format!("{project_id}\0{}", self.key()).as_bytes());
+        URL_SAFE_NO_PAD.encode(hash.finish().as_ref())
+    }
+
     /// Installs files whose bytes are at hand, each checked against the bundle's digest.
     pub async fn install_from(
         &self,
