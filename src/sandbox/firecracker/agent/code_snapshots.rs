@@ -185,13 +185,20 @@ pub(super) async fn read_code(
     Ok(files)
 }
 
+/// What the VM a snapshot is taken from is handed: the encoded bundle, its files in base64 by
+/// path, and the memory its executor may hold while it imports them.
+pub(super) struct Code<'a> {
+    pub bundle: &'a str,
+    pub files: HashMap<String, String>,
+    pub memory_max_bytes: u64,
+}
+
 /// Restores the shape's template, hands the VM the code and snapshots it into `directory`.
 pub(super) async fn build(
     config: &AgentConfig,
     templates: &Templates,
     shape: VmShape,
-    bundle: &str,
-    files: HashMap<String, String>,
+    code: Code<'_>,
     directory: &Path,
 ) -> Result<()> {
     let template = templates.get(config, shape).await?;
@@ -202,7 +209,6 @@ pub(super) async fn build(
         TEMPLATE_SLOT,
     )
     .await?;
-    let code = json!({"bundle": bundle, "files": files});
     let result = restore_and_snapshot(config, shape, &template, &jail, code).await;
     if result.is_ok() {
         tokio::fs::create_dir_all(directory).await?;
@@ -219,7 +225,7 @@ async fn restore_and_snapshot(
     shape: VmShape,
     template: &Template,
     jail: &Jail,
-    code: serde_json::Value,
+    code: Code<'_>,
 ) -> Result<()> {
     link_images(config, jail).await?;
     jail.link(&template.vmstate, "vmstate").await?;
@@ -236,7 +242,8 @@ async fn restore_and_snapshot(
         "op": "prepare",
         "realtime_ns": super::vms::now_ns()?,
         "entropy": super::vms::entropy()?,
-        "code": code,
+        "memory_max_bytes": code.memory_max_bytes,
+        "code": {"bundle": code.bundle, "files": code.files},
         "await_s": PREPARE_TIMEOUT.as_secs_f64(),
     }))
     .await?;

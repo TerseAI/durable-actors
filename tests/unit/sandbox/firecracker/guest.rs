@@ -23,9 +23,17 @@ fn decodes_entropy() {
 }
 
 #[test]
-fn memory_is_what_processes_and_memory_filesystems_hold() {
-    let meminfo = "MemTotal: 384000 kB\nCached: 90000 kB\nAnonPages: 50000 kB\nShmem: 2000 kB\n";
-    assert_eq!(memory_bytes(meminfo), 52_000 * 1024);
+fn counts_the_kills_in_the_actor_cgroup() {
+    let events = "low 0\nhigh 0\nmax 7\noom 1\noom_kill 2\noom_group_kill 1\n";
+    assert_eq!(memory_kills(events), 2);
+    assert_eq!(memory_kills("low 0\nmax 0\n"), 0);
+}
+
+#[test]
+fn reported_memory_leaves_out_the_executor_baseline() {
+    let baseline = u64::from(EXECUTOR_BASELINE_MIB) << 20;
+    assert_eq!(actor_memory_bytes(baseline + 4096), 4096);
+    assert_eq!(actor_memory_bytes(baseline - 1), 0);
 }
 
 #[test]

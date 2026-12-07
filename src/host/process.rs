@@ -24,6 +24,7 @@ use super::{
     ActorHost, HostEndpoint, HostId, HostLeaseMaintainer, LeaseRenewalTask,
     actor_host::{ActorPhase, ActorStatus},
     config::{ActorHostConfig, ExecutorConfig, HostNetwork, InvocationAuth, LeaseTiming},
+    executor_cgroup::ExecutorCgroup,
     out_of_memory::{KernelMemoryKills, MemoryWatchedExecutor},
     telemetry::HostTelemetry,
 };
@@ -416,7 +417,7 @@ async fn prepare_actor_host(
     let telemetry = HostTelemetry::from_env(control_plane.authorization())?;
     let executor = MemoryWatchedExecutor::new(
         executor_connection.executor(),
-        Arc::new(KernelMemoryKills),
+        Arc::new(KernelMemoryKills::new(ExecutorCgroup::from_env())),
         config.resources.memory_limit_mib,
     );
     let mut host = ActorHost::new(
@@ -676,6 +677,9 @@ pub(super) fn spawn_executor_process(
 ) -> Result<tokio::process::Child> {
     let socket = listener.socket_path().display().to_string();
     let mut command = executor_command(generic, &socket, runtime);
+    if let Some(cgroup) = ExecutorCgroup::from_env() {
+        cgroup.hold(&mut command)?;
+    }
     // Bun cannot open a socket that its thread can block on, so it inherits its database channel.
     // A Python worker process connects its own.
     if runtime != ActorRuntime::Python {

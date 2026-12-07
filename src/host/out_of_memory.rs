@@ -12,6 +12,8 @@ use crate::actor::{
     ActorMethodOutcome, ActorSocketInvocation, ActorSocketOutcome,
 };
 
+use super::executor_cgroup::ExecutorCgroup;
+
 pub(crate) const OUT_OF_MEMORY: &str = "out_of_memory";
 
 /// How many processes the kernel has killed for memory, or `None` where it does not say.
@@ -19,13 +21,26 @@ pub(super) trait MemoryKills: Send + Sync {
     fn count(&self) -> Option<u64>;
 }
 
-/// A microVM's kernel serves one actor, so each of its kills is one of the actor's processes.
-/// gVisor has no such counter, and a failed call there keeps its own error.
-pub(super) struct KernelMemoryKills;
+/// The kills in the executor's memory cgroup, which holds the actor's limit. Without one it
+/// counts every kill of the kernel. gVisor has neither counter, and a failed call there keeps its
+/// own error.
+pub(super) struct KernelMemoryKills {
+    cgroup: Option<ExecutorCgroup>,
+}
+
+impl KernelMemoryKills {
+    pub(super) fn new(cgroup: Option<ExecutorCgroup>) -> Self {
+        Self { cgroup }
+    }
+}
 
 impl MemoryKills for KernelMemoryKills {
     fn count(&self) -> Option<u64> {
-        kill_count(&std::fs::read_to_string("/proc/vmstat").ok()?)
+        let counters = match &self.cgroup {
+            Some(cgroup) => cgroup.memory_events(),
+            None => std::fs::read_to_string("/proc/vmstat").ok(),
+        };
+        kill_count(&counters?)
     }
 }
 
@@ -116,11 +131,12 @@ fn message(limit_mib: Option<u32>) -> String {
         Some(limit) => format!("its {limit} MiB memory limit"),
         None => "the memory of its sandbox".into(),
     };
-    format!("actor ran out of memory: it used more than {limit} and was stopped")
+    format!("the actor exceeded {limit} and was stopped")
 }
 
-fn kill_count(vmstat: &str) -> Option<u64> {
-    vmstat
+/// `/proc/vmstat` and a cgroup's `memory.events` both count kills on an `oom_kill` line.
+fn kill_count(counters: &str) -> Option<u64> {
+    counters
         .lines()
         .find_map(|line| line.strip_prefix("oom_kill "))?
         .trim()

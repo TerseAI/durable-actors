@@ -16,7 +16,7 @@ use serde_json::json;
 use tokio::{process::Child, sync::Semaphore};
 
 use super::{
-    code_snapshots::{self, CodeSnapshots},
+    code_snapshots::{self, Code, CodeSnapshots},
     config::AgentConfig,
     disks::EmptyDisks,
     jail::{Jail, Limits},
@@ -34,7 +34,7 @@ use crate::{
         SpareHandle,
         firecracker::{
             api::{CreateVm, Inventory},
-            shape::VmShape,
+            shape::{VmShape, executor_memory_max_bytes},
         },
     },
 };
@@ -456,12 +456,18 @@ impl Vms {
         let from_code = template.from_code;
         load_snapshot(&jail, &self.config, Some(template.hot)).await?;
         let loaded = marks.lap();
-        let steps = resume(&jail, &token, self.config.ready_timeout, &request.name).await?;
+        let start = GuestStart {
+            token: &token,
+            memory_max_bytes: executor_memory_max_bytes(&request.resources),
+            timeout: self.config.ready_timeout,
+        };
+        let steps = resume(&jail, start, &request.name).await?;
         let guest = marks.lap();
         tracing::info!(event = "firecracker_vm_marks", vm = %request.name,
             queued_ms = queued, prepared_ms = prepared, spawned_ms = spawned, wired_ms = wired,
             loaded_ms = loaded, guest_ms = guest, code_snapshot = from_code, guest_clock_ms = steps.clock_ms,
-            guest_mount_ms = steps.mount_ms, guest_ready_ms = steps.ready_ms);
+            guest_limit_ms = steps.limit_ms, guest_mount_ms = steps.mount_ms,
+            guest_ready_ms = steps.ready_ms);
         Ok(self.handle(&request.name, slot, token))
     }
 
@@ -542,9 +548,11 @@ impl Vms {
             return;
         }
         let (vms, vm) = (self.clone(), request.name.clone());
+        let memory_max_bytes = executor_memory_max_bytes(&request.resources);
         tokio::spawn(async move {
             let started = Instant::now();
-            match vms.snapshot_code(&vm, shape, &key, &code, &bundle).await {
+            let built = vms.snapshot_code(&vm, shape, &key, &code, memory_max_bytes, &bundle);
+            match built.await {
                 Ok(()) => {
                     vms.code.built(shape, &key);
                     tracing::info!(event = "firecracker_code_snapshot_built", shape = %shape.key(),
@@ -564,19 +572,16 @@ impl Vms {
         shape: VmShape,
         key: &str,
         code: &str,
+        memory_max_bytes: u64,
         bundle: &ActorBundle,
     ) -> Result<()> {
-        let files = self.installed_code(vm, bundle).await?;
+        let code = Code {
+            bundle: code,
+            files: self.installed_code(vm, bundle).await?,
+            memory_max_bytes,
+        };
         let directory = self.code.directory(shape, key);
-        code_snapshots::build(
-            &self.config,
-            &self.templates,
-            shape,
-            code,
-            files,
-            &directory,
-        )
-        .await
+        code_snapshots::build(&self.config, &self.templates, shape, code, &directory).await
     }
 
     /// The code `vm`'s host installs once it is assigned its actor.
@@ -862,31 +867,41 @@ fn snapshot_key(request: &CreateVm) -> Option<String> {
     Some(bundle.key_in(&request.actor.project_id))
 }
 
+/// What a restored VM's init is given to start its host.
+struct GuestStart<'a> {
+    token: &'a str,
+    memory_max_bytes: u64,
+    timeout: Duration,
+}
+
 /// How long each step of a template VM's start took inside the guest.
 #[derive(Default)]
 struct GuestSteps {
     clock_ms: f64,
+    limit_ms: f64,
     mount_ms: f64,
     ready_ms: f64,
 }
 
 /// Starts a VM restored from a template: init sets the clock, re-seeds the kernel's random pool,
-/// hands the spare its token and mounts the actor's disk while the spare opens its connections,
-/// then replies once the host is ready.
-async fn resume(jail: &Jail, token: &str, timeout: Duration, name: &str) -> Result<GuestSteps> {
+/// caps the executor's memory at the actor's limit, hands the spare its token and mounts the
+/// actor's disk while the spare opens its connections, then replies once the host is ready.
+async fn resume(jail: &Jail, start: GuestStart<'_>, name: &str) -> Result<GuestSteps> {
     let reply = jail
         .guest(json!({
             "op": "resume",
             "realtime_ns": now_ns()?,
             "entropy": entropy()?,
-            "token": token,
-            "await_s": timeout.as_secs_f64(),
+            "memory_max_bytes": start.memory_max_bytes,
+            "token": start.token,
+            "await_s": start.timeout.as_secs_f64(),
         }))
         .await?;
     correct_clock(jail, &reply, name).await?;
     let step = |key: &str| reply[key].as_f64().unwrap_or(f64::NAN);
     Ok(GuestSteps {
         clock_ms: step("clock_ms"),
+        limit_ms: step("limit_ms"),
         mount_ms: step("mount_ms"),
         ready_ms: step("ready_ms"),
     })

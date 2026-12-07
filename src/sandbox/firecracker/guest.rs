@@ -1,5 +1,6 @@
 //! PID 1 of a Firecracker guest. It starts the Rust host as a spare, streams the host's logs to the
-//! node over vsock and answers the node's agent on vsock 9000. The VM is snapshotted with the spare
+//! node over vsock and answers the node's agent on vsock 9000. The host's executor runs in a memory
+//! cgroup that init caps at the actor's limit. The VM is snapshotted with the spare
 //! parked at its resume gate; each VM restored from the snapshot is resumed with its own clock,
 //! entropy and token. When the host goes idle it exits, and init unmounts the actor's disk and
 //! powers the VM off.
@@ -42,12 +43,20 @@ use nix::{
 };
 use serde_json::{Value, json};
 
+use super::shape::EXECUTOR_BASELINE_MIB;
+
 const UID: u32 = 10000;
 const READY: &str = "/tmp/spare-ready";
 const RESUME: &str = "/tmp/spare-resume";
 const PREPARE: &str = "/tmp/spare-prepare";
 /// Written once the actor's disk is mounted, which init does after handing over the token.
 const SLOT_MOUNTED: &str = "/tmp/slot-mounted";
+/// Init and the host run in `vm/host`. The executor runs in `vm/actor`, which holds the actor's
+/// memory limit.
+const CGROUPS: &str = "/sys/fs/cgroup";
+const VM_CGROUP: &str = "/sys/fs/cgroup/vm";
+const HOST_CGROUP: &str = "/sys/fs/cgroup/vm/host";
+const ACTOR_CGROUP: &str = "/sys/fs/cgroup/vm/actor";
 const HOST_CID: u32 = 2;
 const INIT_PORT: u32 = 9000;
 const LOG_PORT: u32 = 9001;
@@ -59,6 +68,7 @@ const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
 pub fn run() -> Result<()> {
     mount_filesystems()?;
     open_missing_stdio();
+    create_cgroups()?;
     let options = boot_options(&fs::read_to_string("/proc/cmdline")?);
     let dns = options.get("fc_dns").context("fc_dns missing")?;
     // The metadata server at times drops one of the two answers glibc asks for at once, and the
@@ -102,6 +112,7 @@ fn mount_filesystems() -> Result<()> {
         ("proc", "/proc", "proc", None),
         ("sysfs", "/sys", "sysfs", None),
         ("devtmpfs", "/dev", "devtmpfs", None),
+        ("cgroup2", CGROUPS, "cgroup2", None),
         ("tmpfs", "/tmp", "tmpfs", Some("mode=1777")),
         ("tmpfs", "/customer", "tmpfs", Some(owned.as_str())),
         ("tmpfs", "/run", "tmpfs", Some(owned.as_str())),
@@ -112,6 +123,28 @@ fn mount_filesystems() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Puts the executor's memory, and nothing else, under the actor's limit. The host's user owns
+/// the member lists of `vm`, which moving a process below it takes, and of `vm/actor`; root keeps
+/// the limit, every other member list and the directories. So the host can move the executor it
+/// starts into `vm/actor`, and nothing the actor runs can leave it or raise its limit. Init joins
+/// `vm/host`, where the host it starts stays.
+fn create_cgroups() -> Result<()> {
+    let enable_memory = |cgroup: &str| {
+        fs::write(format!("{cgroup}/cgroup.subtree_control"), "+memory")
+            .with_context(|| format!("enable the memory controller below {cgroup}"))
+    };
+    enable_memory(CGROUPS)?;
+    for cgroup in [VM_CGROUP, HOST_CGROUP, ACTOR_CGROUP] {
+        fs::create_dir(cgroup).with_context(|| format!("create {cgroup}"))?;
+    }
+    enable_memory(VM_CGROUP)?;
+    give(&format!("{VM_CGROUP}/cgroup.procs"))?;
+    give(&format!("{ACTOR_CGROUP}/cgroup.procs"))?;
+    fs::write(format!("{ACTOR_CGROUP}/memory.swap.max"), "0").context("forbid swap")?;
+    fs::write(format!("{ACTOR_CGROUP}/memory.oom.group"), "1").context("group memory kills")?;
+    fs::write(format!("{HOST_CGROUP}/cgroup.procs"), "0").context("join the host cgroup")
 }
 
 pub(crate) fn boot_options(cmdline: &str) -> HashMap<String, String> {
@@ -152,6 +185,7 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
         ("DURABLE_ACTORS_SPARE_READY_FILE", READY),
         ("DURABLE_ACTORS_GUEST_SLOT_MOUNTED", SLOT_MOUNTED),
         ("DURABLE_ACTORS_EXECUTOR_SOCKET", "/tmp/executor.sock"),
+        ("DURABLE_ACTORS_EXECUTOR_CGROUP", ACTOR_CGROUP),
         ("DURABLE_ACTORS_EXECUTOR_RUNTIME", "typescript"),
         ("DURABLE_ACTORS_BUN", "/usr/local/bin/bun"),
         (
@@ -227,12 +261,18 @@ pub(crate) fn exit_reason(code: i32, oom_killed: bool) -> String {
     }
 }
 
+/// Whether the kernel killed the executor for memory: its cgroup counts no other process.
 fn oom_killed() -> bool {
-    fs::read_to_string("/proc/vmstat")
-        .unwrap_or_default()
+    fs::read_to_string(format!("{ACTOR_CGROUP}/memory.events"))
+        .is_ok_and(|events| memory_kills(&events) > 0)
+}
+
+pub(crate) fn memory_kills(events: &str) -> u64 {
+    events
         .lines()
-        .filter_map(|line| line.strip_prefix("oom_kill "))
-        .any(|count| count.trim().parse::<u64>().is_ok_and(|count| count > 0))
+        .find_map(|line| line.strip_prefix("oom_kill "))
+        .and_then(|count| count.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 /// Sends the host's log lines to the node. A restore breaks the connection, so it reconnects and
@@ -352,14 +392,17 @@ fn handle(line: &str, host: Pid) -> Result<Value> {
     }
 }
 
-/// Gives a restored VM its own clock, kernel randomness and source ports, lets the host go with its
-/// token, then mounts the actor's disk while the host connects. Replies once the host is ready, with
-/// the guest's clock so the agent can correct what this request's own delay put behind.
+/// Gives a restored VM its own clock, kernel randomness, source ports and memory limit, lets the
+/// host go with its token, then mounts the actor's disk while the host connects. Replies once the
+/// host is ready, with the guest's clock so the agent can correct what this request's own delay put
+/// behind.
 fn resume(request: &Value) -> Result<Value> {
     let started = Instant::now();
     let entropy = set_clock_and_entropy(request)?;
     randomize_ports(&entropy)?;
     let clock_ms = elapsed_ms(started);
+    limit_memory(request)?;
+    let limited_ms = elapsed_ms(started);
     let token = request["token"].as_str().context("token missing")?;
     let pending = format!("{RESUME}.pending");
     fs::write(&pending, token)?;
@@ -372,16 +415,19 @@ fn resume(request: &Value) -> Result<Value> {
     await_state(&["ready"], Duration::from_secs_f64(timeout))?;
     Ok(json!({
         "clock_ms": clock_ms,
-        "mount_ms": mounted_ms - clock_ms,
+        "limit_ms": limited_ms - clock_ms,
+        "mount_ms": mounted_ms - limited_ms,
         "ready_ms": elapsed_ms(started) - mounted_ms,
         "realtime_ns": now_ns()?,
     }))
 }
 
 /// Hands a VM its deployment's code before a snapshot of it is taken, with its own clock and
-/// randomness for whatever the code draws while it loads. Replies once the executor imported it.
+/// randomness for whatever the code draws while it loads, under the memory limit of the actor the
+/// snapshot is built for. Replies once the executor imported it.
 fn prepare(request: &Value) -> Result<Value> {
     set_clock_and_entropy(request)?;
+    limit_memory(request)?;
     let pending = format!("{PREPARE}.pending");
     fs::write(&pending, request["code"].to_string())?;
     give(&pending)?;
@@ -389,6 +435,15 @@ fn prepare(request: &Value) -> Result<Value> {
     let timeout = request["await_s"].as_f64().context("await_s missing")?;
     await_state(&["prepared"], Duration::from_secs_f64(timeout))?;
     Ok(json!({}))
+}
+
+/// Caps the executor's cgroup for this VM's actor: a template serves every limit of its size.
+fn limit_memory(request: &Value) -> Result<()> {
+    let max = request["memory_max_bytes"]
+        .as_u64()
+        .context("memory_max_bytes missing")?;
+    fs::write(format!("{ACTOR_CGROUP}/memory.max"), max.to_string())
+        .context("limit the actor's memory")
 }
 
 const MAX_CODE_FILE: u64 = 32 << 20;
@@ -409,25 +464,26 @@ fn read_code(request: &Value) -> Result<Value> {
     Ok(json!({"data": STANDARD.encode(bytes)}))
 }
 
-/// What the actor's processes hold and have used, measured in the guest so the kernel's file cache
-/// and the VM's own overhead stay out of it.
+/// What the actor holds now and held at most, as its memory limit counts it, and the CPU time the
+/// guest has used.
 fn usage() -> Result<Value> {
     Ok(json!({
-        "memory_bytes": memory_bytes(&fs::read_to_string("/proc/meminfo")?),
+        "memory_bytes": actor_memory_bytes(cgroup_bytes("memory.current")?),
+        "memory_peak_bytes": actor_memory_bytes(cgroup_bytes("memory.peak")?),
         "cpu_usec": cpu_usec(&fs::read_to_string("/proc/stat")?),
     }))
 }
 
-/// Process memory plus the in-memory filesystems, which hold the actor's code and scratch files.
-pub(crate) fn memory_bytes(meminfo: &str) -> u64 {
-    let kib = |field: &str| {
-        meminfo
-            .lines()
-            .find_map(|line| line.strip_prefix(field))
-            .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
-            .unwrap_or(0)
-    };
-    (kib("AnonPages:") + kib("Shmem:")) * 1024
+fn cgroup_bytes(counter: &str) -> Result<u64> {
+    let path = format!("{ACTOR_CGROUP}/{counter}");
+    let bytes = fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
+    Ok(bytes.trim().parse()?)
+}
+
+/// What the actor's code holds of its cgroup's `bytes`: its limit is what it gets on top of the
+/// executor's baseline.
+pub(crate) fn actor_memory_bytes(bytes: u64) -> u64 {
+    bytes.saturating_sub(u64::from(EXECUTOR_BASELINE_MIB) << 20)
 }
 
 /// CPU time the guest spent busy since it booted: `/proc/stat` counts hundredths of a second.

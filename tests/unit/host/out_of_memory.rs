@@ -72,9 +72,17 @@ async fn a_call_lost_to_a_memory_kill_fails_as_out_of_memory() -> Result<()> {
     assert_eq!(failure.code, "out_of_memory");
     assert_eq!(
         failure.message,
-        "actor ran out of memory: it used more than its 256 MiB memory limit and was stopped"
+        "the actor exceeded its 256 MiB memory limit and was stopped"
     );
     Ok(())
+}
+
+#[test]
+fn an_actor_without_a_limit_exceeded_its_sandbox() {
+    assert_eq!(
+        message(None),
+        "the actor exceeded the memory of its sandbox and was stopped"
+    );
 }
 
 #[tokio::test]
@@ -89,4 +97,10 @@ async fn a_call_lost_without_a_memory_kill_keeps_its_error() {
 fn reads_the_kernel_kill_counter() {
     assert_eq!(kill_count("nr_free_pages 1\noom_kill 2\n"), Some(2));
     assert_eq!(kill_count("nr_free_pages 1\n"), None);
+}
+
+#[test]
+fn reads_the_kill_counter_of_a_memory_cgroup() {
+    let events = "low 0\nhigh 0\nmax 4\noom 1\noom_kill 1\noom_group_kill 1\n";
+    assert_eq!(kill_count(events), Some(1));
 }
