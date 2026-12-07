@@ -149,6 +149,7 @@ pub struct EnsureHostRequest {
     pub image_ref: String,
     pub working_directory: String,
     pub actor_entrypoint: Option<String>,
+    /// The revision of the project's secret set: it changes when the secrets do.
     pub secret_refs: Vec<String>,
     pub host_idle_timeout_ms: u64,
 }
@@ -218,6 +219,9 @@ pub struct ActorHostProvisioning {
     pub host_ready_observed_at_ms: Option<u64>,
     pub route_read_at_ms: Option<u64>,
     pub completed_at_ms: u64,
+    /// How long resolving the project's secrets took, beside the sandbox's start.
+    #[serde(default)]
+    pub secrets_ms: Option<u64>,
     #[serde(default)]
     pub command_spawned_at_ms: Option<u64>,
     #[serde(default)]
@@ -283,6 +287,9 @@ pub trait SandboxProvider: Send + Sync {
     fn prestart(&self, _request: CreateSpareRequest) {}
     /// Retires the sandbox prestarted as `name`, unless a host took it.
     fn abandon_prestart(&self, _name: &str) {}
+    /// Starts resolving the secrets of the host that sandbox `name` is for, before the host is
+    /// ensured; [`Self::ensure_host`] for that sandbox takes them.
+    fn prefetch_secrets(&self, _name: &str, _project_id: &str, _revision: &[String]) {}
 
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle>;
     async fn terminate_hosts(&self, request: &TerminateHostsRequest) -> Result<HostTermination>;

@@ -80,6 +80,22 @@ In Rapid mode each log segment has a manifest that names its replicas, and resto
 
 To move a running installation from `bucket` to `postgres`, roll out `bucket-to-postgres` first. It writes new manifests to both stores, so control planes still in `bucket` mode find them during the rollout, and reads both. A background backfill, run by one control plane at a time every 10 minutes, copies archive manifests into PostgreSQL and logs `manifest_backfill` with the number still `remaining`. Once every control plane and host runs `bucket-to-postgres`, wait for a backfill pass that started after that to report `remaining` 0, then roll out `postgres`. The move is one-way: `postgres` writes manifests only to PostgreSQL, so do not return to `bucket` afterwards. The history sweep deletes a segment's row together with its replicas. Epochs whose archive holds batches, markers or indexes from before SQLite bases are still listed in the archive.
 
+## Actor secrets
+
+The control plane resolves a project's secrets from a secret store and sends them to the actor's host with its assignment. `secrets.store` chooses the store: `none` (default), `google-secret-manager` or `postgres`.
+
+```yaml
+secrets:
+  store: google-secret-manager
+  keySecretKey: secret-key
+  googleSecretManager:
+    project: my-secrets-project
+```
+
+Both stores need `secrets.keySecretKey`, the entry of `credentialsSecret` that holds the control plane's 32-byte encryption key. Create it with `openssl rand 32 > secret-key` and add `--from-file=secret-key`. The control plane mounts it as a file and encrypts cached secrets and Postgres rows with it; keep it stable.
+
+For `google-secret-manager`, grant `serviceAccount.googleServiceAccount` the `roles/secretmanager.secretAccessor` role on the project's secrets. `secrets.googleSecretManager.secretId` sets the secret ID when it differs from `project-{project_id}`. For `postgres`, write secrets through the control plane's API. See [Secrets](../../docs/reference/configuration.md#secrets).
+
 ## Advanced settings
 
 `credentialsSecret` defaults to `actors-credentials`; it must contain `postgres-url`, `api-key`, and `jwt-signing-key`. An optional `invoke-api-key` entry sets `DURABLE_ACTORS_INVOKE_API_KEY`, a long-lived key limited to actor invocation, discovery, and WebSocket URLs; the controller does not start if it equals `api-key`. For Redis, add the keys named by `redis.urlSecretKey` and, optionally, `redis.caSecretKey`. `nodeSelector` places controllers on ordinary nodes. `networkPolicy.dnsCidrs` permits specific host-networked or link-local DNS endpoints, for example a NodeLocal DNS `/32`. Add only the address your cluster uses.

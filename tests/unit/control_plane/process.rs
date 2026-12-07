@@ -857,17 +857,11 @@ fn modal_configuration_does_not_require_kubernetes() -> Result<()> {
     let config = parse(&values)?;
     assert_eq!(config.region.as_deref(), Some("north-america-west"));
     assert_eq!(config.sandbox_provider.pool.regions, ["north-america-west"]);
-    assert_eq!(config.sandbox_provider.secret_namespace, "terse-sandboxes");
     let SandboxBackend::Modal(modal) = config.sandbox_provider.backend else {
         panic!("expected Modal")
     };
     assert_eq!(modal.app_name, "modal-test");
     assert_eq!(modal.timeout, Duration::from_secs(3600));
-    values.insert("DURABLE_ACTORS_GKE_NAMESPACE", "project-secrets");
-    assert_eq!(
-        parse(&values)?.sandbox_provider.secret_namespace,
-        "project-secrets"
-    );
     for (key, value) in [
         ("DURABLE_ACTORS_SANDBOX_PROVIDER", "unknown"),
         ("DURABLE_ACTORS_CONTROL_PLANE_URL", "http://localhost:7100"),
@@ -886,5 +880,37 @@ fn modal_configuration_does_not_require_kubernetes() -> Result<()> {
         invalid.insert(key, value);
         assert!(parse(&invalid).is_err(), "accepted {key}={value}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_secret_store_is_opt_in_and_names_its_key_file() -> Result<()> {
+    let mut values = process_environment();
+    let parse = |values: &HashMap<&str, &str>| {
+        ControlPlaneProcessConfig::from_lookup(|name| values.get(name).map(|v| (*v).into()))
+    };
+    assert_eq!(parse(&values)?.secrets, SecretStoreConfig::None);
+    values.insert("DURABLE_ACTORS_SECRET_STORE", "postgres");
+    assert!(parse(&values).is_err());
+    values.insert("DURABLE_ACTORS_SECRET_KEY_FILE", "/keys/secrets");
+    assert_eq!(
+        parse(&values)?.secrets,
+        SecretStoreConfig::Postgres {
+            key_file: "/keys/secrets".into()
+        }
+    );
+    values.insert("DURABLE_ACTORS_SECRET_STORE", "google-secret-manager");
+    assert!(parse(&values).is_err());
+    values.insert("DURABLE_ACTORS_SECRET_STORE_GCP_PROJECT", "secrets-project");
+    assert_eq!(
+        parse(&values)?.secrets,
+        SecretStoreConfig::GoogleSecretManager {
+            project: "secrets-project".into(),
+            secret_id: "project-{project_id}".into(),
+            key_file: "/keys/secrets".into()
+        }
+    );
+    values.insert("DURABLE_ACTORS_SECRET_STORE", "vault");
+    assert!(parse(&values).is_err());
     Ok(())
 }

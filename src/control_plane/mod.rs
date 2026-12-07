@@ -36,6 +36,7 @@ mod regions;
 mod request_log;
 mod request_outcome;
 mod routes;
+mod secrets_api;
 mod service;
 pub(crate) mod session;
 mod socket_edge;

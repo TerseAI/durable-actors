@@ -294,7 +294,7 @@ async fn prepare_actor_host(
         match warm {
             Some(warm) => (
                 Some(warm.listener),
-                Some((warm.executor, warm.javascript)),
+                Some((warm.executor, warm.javascript, warm.secrets)),
                 Some(warm.storage),
                 warm.control_plane,
                 warm.node_cache,
@@ -377,17 +377,15 @@ async fn prepare_actor_host(
             (Some(bundle), None) => storage.install_code(bundle, node_cache.as_ref()).await?,
             (None, _) => {}
         }
-        let result = if let Some((executor, javascript)) = warm_executor {
+        let result = if let Some((executor, javascript, secrets)) = warm_executor {
             let entrypoint = config
                 .executor
                 .entrypoint
                 .as_deref()
                 .context("missing customer entrypoint")?;
-            let connection = tokio::time::timeout(
-                Duration::from_secs(60),
-                executor.load(entrypoint, &config.executor.environment),
-            )
-            .await??;
+            let connection =
+                tokio::time::timeout(Duration::from_secs(60), executor.load(entrypoint, secrets))
+                    .await??;
             Ok((connection, javascript))
         } else {
             connect_executor(

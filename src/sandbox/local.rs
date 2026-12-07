@@ -111,7 +111,7 @@ impl SandboxProvider for LocalSandboxProvider {
         );
         ensure!(
             request.secret_refs.is_empty(),
-            "Kubernetes secret references are unavailable in local mode"
+            "secret references are unavailable in local mode"
         );
         request
             .actor

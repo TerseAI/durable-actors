@@ -1428,6 +1428,11 @@ impl HostProvisioner for SandboxHostProvisioner {
         session: &str,
         node: Option<&str>,
     ) {
+        self.provider.prefetch_secrets(
+            &crate::sandbox::actor_sandbox_name(session),
+            &spec.project_id,
+            &spec.secret_refs,
+        );
         match self.spare_request(spec, region, actor, session, node) {
             Ok(request) => self.provider.prestart(request),
             Err(error) => warn!(error = %format!("{error:#}"), "sandbox not prestarted"),
@@ -1770,6 +1775,7 @@ impl SandboxHostProvisioner {
             provider_host_ready_observed_at_ms = provisioning.as_ref().and_then(|value| value.host_ready_observed_at_ms),
             provider_route_read_at_ms = provisioning.as_ref().and_then(|value| value.route_read_at_ms),
             provider_provider_completed_at_ms = provisioning.as_ref().map(|value| value.completed_at_ms),
+            secrets_ms = provisioning.as_ref().and_then(|value| value.secrets_ms),
             lease_validated_at_ms,
             completed_at_ms = elapsed_ms(started_at),
             outcome = "ready",
