@@ -12,11 +12,11 @@ if [ "${1:-}" = slot ]; then
     n=$2
     ns=fc$n
     ip netns del "$ns" 2>/dev/null || true
-    ip link del "veth$n" 2>/dev/null || true
+    ip link del "fcv$n" 2>/dev/null || true
     ip netns add "$ns"
-    ip link add "veth$n" type veth peer name veth0 netns "$ns"
-    ip addr add "10.200.$((n / 64)).$((n % 64 * 4 + 1))/30" dev "veth$n"
-    ip link set "veth$n" up
+    ip link add "fcv$n" type veth peer name veth0 netns "$ns"
+    ip addr add "10.200.$((n / 64)).$((n % 64 * 4 + 1))/30" dev "fcv$n"
+    ip link set "fcv$n" up
     ip -n "$ns" -batch - <<BATCH
 link set lo up
 addr add 10.200.$((n / 64)).$((n % 64 * 4 + 2))/30 dev veth0
@@ -53,9 +53,9 @@ sysctl -qw net.ipv4.neigh.default.gc_thresh1=16384 net.ipv4.neigh.default.gc_thr
 iptables -t nat -D PREROUTING -j FC-INGRESS 2>/dev/null || true
 iptables -t nat -D OUTPUT -m addrtype --dst-type LOCAL -j FC-INGRESS 2>/dev/null || true
 iptables -t nat -D POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -j MASQUERADE 2>/dev/null || true
-iptables -D FORWARD -i veth+ -j FC-EGRESS 2>/dev/null || true
-iptables -D FORWARD -o veth+ -j ACCEPT 2>/dev/null || true
-iptables -D INPUT -i veth+ -j FC-HOST 2>/dev/null || true
+iptables -D FORWARD -i fcv+ -j FC-EGRESS 2>/dev/null || true
+iptables -D FORWARD -o fcv+ -j ACCEPT 2>/dev/null || true
+iptables -D INPUT -i fcv+ -j FC-HOST 2>/dev/null || true
 {
     echo '*nat'
     echo ':FC-INGRESS - [0:0]'
@@ -74,18 +74,19 @@ iptables -D INPUT -i veth+ -j FC-HOST 2>/dev/null || true
     echo '*filter'
     echo ':FC-EGRESS - [0:0]'
     echo ':FC-HOST - [0:0]'
-    # Docker on the host sets FORWARD's policy to DROP: let in what the DNAT rules send to guests.
-    echo '-I FORWARD -o veth+ -j ACCEPT'
-    echo '-I FORWARD -i veth+ -j FC-EGRESS'
+    # Let in what the DNAT rules send to guests, whatever FORWARD's policy is.
+    echo '-I FORWARD -o fcv+ -j ACCEPT'
+    echo '-I FORWARD -i fcv+ -j FC-EGRESS'
     # Guests' traffic to the host's own addresses skips FORWARD.
-    echo '-I INPUT -i veth+ -j FC-HOST'
-    echo '-A FC-EGRESS -o veth+ -j DROP'
+    echo '-I INPUT -i fcv+ -j FC-HOST'
+    echo '-A FC-EGRESS -o fcv+ -j DROP'
     for chain in FC-EGRESS FC-HOST; do
         echo "-A $chain -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
         echo "-A $chain -d $dns -p udp --dport 53 -j ACCEPT"
         echo "-A $chain -d $dns -p tcp --dport 53 -j ACCEPT"
         for allowed in ${FC_AGENT_EGRESS_ALLOW:-}; do
-            echo "-A $chain -d ${allowed%:*} -p tcp --dport ${allowed##*:} -j ACCEPT"
+            # A Service address is rewritten to a pod's before these chains see the packet.
+            echo "-A $chain -p tcp -m conntrack --ctorigdst ${allowed%:*} --ctorigdstport ${allowed##*:} -j ACCEPT"
         done
     done
     echo '-A FC-HOST -j DROP'

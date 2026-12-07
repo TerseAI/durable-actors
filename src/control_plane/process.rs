@@ -509,7 +509,7 @@ async fn sandbox_provider(
             crate::sandbox::gke::provider(gke.clone(), secrets, connections, kills).await?
         }
         SandboxBackend::Firecracker(firecracker) => {
-            crate::sandbox::firecracker::provider(firecracker.clone(), secrets, connections)?
+            crate::sandbox::firecracker::provider(firecracker.clone(), secrets, connections).await?
         }
         SandboxBackend::Modal(modal) => {
             crate::sandbox::modal::provider(
@@ -534,39 +534,15 @@ fn firecracker_config(
             .map_or(Ok(default), |value| value.parse())
             .with_context(|| format!("{name} must be an integer"))
     };
-    let capacity = match get("DURABLE_ACTORS_FIRECRACKER_HOST_MEMORY_MIB") {
-        Some(memory) => Some(crate::sandbox::firecracker::capacity::CapacityConfig {
-            node_memory_mib: number(
-                Some(memory),
-                "DURABLE_ACTORS_FIRECRACKER_HOST_MEMORY_MIB",
-                0,
-            )?,
-            headroom_mib: number(
-                get("DURABLE_ACTORS_FIRECRACKER_HEADROOM_MIB"),
-                "DURABLE_ACTORS_FIRECRACKER_HEADROOM_MIB",
-                8192,
-            )?,
-            min_nodes: pool_number(get, "DURABLE_ACTORS_FIRECRACKER_MIN_HOSTS", 1, 0, 1000)?,
-            max_nodes: pool_number(get, "DURABLE_ACTORS_FIRECRACKER_MAX_HOSTS", 1, 1, 1000)?,
-            interval: Duration::from_secs(10),
-        }),
-        None => None,
-    };
     Ok(crate::sandbox::firecracker::FirecrackerConfig {
-        hosts: crate::sandbox::firecracker::compute::HostGroup {
-            project: required(get, "DURABLE_ACTORS_FIRECRACKER_PROJECT")?,
-            zone: required(get, "DURABLE_ACTORS_FIRECRACKER_ZONE")?,
-            group: required(get, "DURABLE_ACTORS_FIRECRACKER_HOST_GROUP")?,
-            label: get("DURABLE_ACTORS_FIRECRACKER_HOST_LABEL")
-                .unwrap_or_else(|| "durable-actors-firecracker".into()),
-        },
+        namespace: required(get, "DURABLE_ACTORS_FIRECRACKER_NAMESPACE")?,
+        agent_selector: required(get, "DURABLE_ACTORS_FIRECRACKER_AGENT_SELECTOR")?,
         agent_port: number(
             get("DURABLE_ACTORS_FIRECRACKER_AGENT_PORT"),
             "DURABLE_ACTORS_FIRECRACKER_AGENT_PORT",
             7200,
         )? as u16,
         agent_token: required(get, "DURABLE_ACTORS_FIRECRACKER_AGENT_TOKEN")?,
-        capacity,
     })
 }
 
@@ -617,12 +593,6 @@ pub async fn serve_pool_manager(
         .context("bind durable-actors pool manager")?;
     let stop = tokio_util::sync::CancellationToken::new();
     let housekeeping = tokio::spawn(pool.run(registry, stop.clone()));
-    if let SandboxBackend::Firecracker(firecracker) = &config.sandbox_provider.backend {
-        tokio::spawn(crate::sandbox::firecracker::capacity::run(
-            firecracker.clone(),
-            stop.clone(),
-        ));
-    }
     let sweep = history_sweep(&config.storage, &database, stop.clone())?;
     info!(bind = %config.bind, "durable-actors pool manager is ready");
     axum::serve(listener, routes)

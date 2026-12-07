@@ -22,16 +22,10 @@ pub(crate) struct Inventory {
     pub memory_mib: u64,
     pub used_mib: u64,
     pub vms: Vec<String>,
-    /// A draining agent starts no VMs, so its node can be removed once its VMs are gone.
-    pub draining: bool,
 }
 
 impl Inventory {
     pub fn free_mib(&self) -> u64 {
-        if self.draining {
-            0
-        } else {
-            self.memory_mib.saturating_sub(self.used_mib)
-        }
+        self.memory_mib.saturating_sub(self.used_mib)
     }
 }

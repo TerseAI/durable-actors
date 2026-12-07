@@ -51,5 +51,4 @@
 !collector/**
 collector/build
 !firecracker
-!firecracker/init.py
 !firecracker/netns.sh

@@ -59,9 +59,8 @@ pub(super) struct TelemetryConfig {
     /// The collector's internal OTLP endpoints: gRPC for platform events, HTTP for usage.
     pub events_endpoint: String,
     pub metrics_endpoint: String,
-    /// Where the agent keeps the Google ID token it shows the collector, minted for `audience`.
+    /// The service account token the agent shows the collector.
     pub token_file: PathBuf,
-    pub audience: String,
 }
 
 impl AgentConfig {
@@ -109,12 +108,7 @@ impl AgentConfig {
                 Ok(events_endpoint) => Some(TelemetryConfig {
                     events_endpoint,
                     metrics_endpoint: var("FC_AGENT_PLATFORM_METRICS_ENDPOINT")?,
-                    token_file: PathBuf::from(or("FC_AGENT_DIR", "/var/lib/fc-agent"))
-                        .join("platform-token"),
-                    audience: or(
-                        "FC_AGENT_PLATFORM_AUDIENCE",
-                        "durable-actors-platform-telemetry",
-                    ),
+                    token_file: var("FC_AGENT_PLATFORM_TOKEN_FILE")?.into(),
                 }),
                 Err(_) => None,
             },

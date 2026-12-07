@@ -1,6 +1,6 @@
-//! Actor hosts in Firecracker VMs on bare-metal hosts. The control plane asks a host's agent for
-//! each actor's VM, preferring the host that ran the actor last, whose disk may still hold its
-//! database.
+//! Actor hosts in Firecracker VMs on the cluster's Firecracker nodes. The control plane asks a
+//! node's agent for each actor's VM, preferring the node that ran the actor last, whose disk may
+//! still hold its database.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -18,9 +18,8 @@ use super::{
 };
 
 pub mod agent;
+mod agents;
 mod api;
-pub(crate) mod capacity;
-pub(crate) mod compute;
 #[cfg(target_os = "linux")]
 pub mod guest;
 mod shape;
@@ -28,33 +27,33 @@ mod shape;
 use api::{CreateVm, Inventory};
 use shape::VmShape;
 
-/// Where the control plane finds the agents: every running host of the group, on `agent_port`,
-/// and the token they accept.
+/// Where the control plane finds the agents: the pods `agent_selector` matches in `namespace`,
+/// on `agent_port`, and the token they accept.
 #[derive(Clone)]
 pub(crate) struct FirecrackerConfig {
-    pub hosts: compute::HostGroup,
+    pub namespace: String,
+    pub agent_selector: String,
     pub agent_port: u16,
     pub agent_token: String,
-    pub capacity: Option<capacity::CapacityConfig>,
 }
 
-pub(crate) fn provider(
+pub(crate) async fn provider(
     config: FirecrackerConfig,
     secrets: Arc<dyn SecretResolver>,
     connections: super::connections::HostConnections,
 ) -> Result<RemoteSandboxProvider> {
-    let fleet = Arc::new(Fleet::new(config)?);
+    let fleet = Arc::new(Fleet::new(config).await?);
     RemoteSandboxProvider::new("firecracker", Arc::new(fleet), secrets, connections)
 }
 
 pub(crate) struct Fleet {
     http: reqwest::Client,
-    compute: compute::Compute,
+    pods: agents::AgentPods,
     config: FirecrackerConfig,
     view: Mutex<FleetView>,
     /// Held by the one survey running, which a burst's other placements wait for.
     surveying: tokio::sync::Mutex<()>,
-    /// The agents found by the last host listing, which changes only as hosts come and go.
+    /// The agents found by the last listing, which changes only as nodes come and go.
     hosts: tokio::sync::Mutex<Option<(Instant, HashSet<String>)>>,
 }
 
@@ -67,17 +66,18 @@ struct FleetView {
 }
 
 const SURVEY_INTERVAL: Duration = Duration::from_secs(1);
-/// Listing hosts is a Compute Engine call, too slow to make on a wake's path every second.
+/// A wake's path doesn't wait for the Kubernetes API each time.
 const HOST_LISTING_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Fleet {
-    pub fn new(config: FirecrackerConfig) -> Result<Self> {
+    pub async fn new(config: FirecrackerConfig) -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(1))
                 .timeout(Duration::from_secs(120))
                 .build()?,
-            compute: compute::Compute::new(config.hosts.clone())?,
+            pods: agents::AgentPods::connect(&config.namespace, config.agent_selector.clone())
+                .await?,
             config,
             view: Mutex::default(),
             surveying: tokio::sync::Mutex::new(()),
@@ -86,27 +86,34 @@ impl Fleet {
     }
 
     /// Agents that can fit `memory_mib`: the one on `node` first, then the emptiest. A stale view
-    /// is used while it is surveyed again in the background; only the first placement waits.
+    /// is used while it is surveyed again in the background; a placement waits for the survey only
+    /// when there is no view yet or the stale one has no room.
     async fn candidates(
         self: &Arc<Self>,
         node: Option<&str>,
         memory_mib: u64,
     ) -> Result<Vec<String>> {
         let surveyed = self.view.lock().unwrap().surveyed;
-        match surveyed {
-            None => self.refresh(None).await?,
-            Some(surveyed) if surveyed.elapsed() > SURVEY_INTERVAL => {
-                let fleet = self.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = fleet.refresh(Some(surveyed)).await {
-                        tracing::warn!(error = %format!("{error:#}"), "Firecracker fleet not surveyed");
-                    }
-                });
-            }
-            Some(_) => {}
+        let stale = surveyed.is_none_or(|surveyed| surveyed.elapsed() > SURVEY_INTERVAL);
+        let fits = self.fits(node, memory_mib);
+        if !stale {
+            return Ok(fits);
         }
-        let view = self.view.lock().unwrap();
-        Ok(order(&view.agents, node, memory_mib))
+        if fits.is_empty() {
+            self.refresh(surveyed).await?;
+            return Ok(self.fits(node, memory_mib));
+        }
+        let fleet = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = fleet.refresh(surveyed).await {
+                tracing::warn!(error = %format!("{error:#}"), "Firecracker fleet not surveyed");
+            }
+        });
+        Ok(fits)
+    }
+
+    fn fits(&self, node: Option<&str>, memory_mib: u64) -> Vec<String> {
+        order(&self.view.lock().unwrap().agents, node, memory_mib)
     }
 
     /// Surveys the fleet unless another survey replaced the view `seen` since.
@@ -124,7 +131,7 @@ impl Fleet {
     }
 
     /// Every agent's inventory; one that doesn't answer is left out.
-    pub async fn survey(&self) -> Result<HashMap<String, Inventory>> {
+    async fn survey(&self) -> Result<HashMap<String, Inventory>> {
         let agents = self.agents().await?;
         let surveyed = futures_util::future::join_all(
             agents
@@ -161,12 +168,11 @@ impl Fleet {
             return Ok(agents.clone());
         }
         let agents: HashSet<String> = self
-            .compute
-            .hosts()
-            .await
-            .context("list Firecracker hosts")?
+            .pods
+            .addresses()
+            .await?
             .into_iter()
-            .map(|host| format!("{}:{}", host.address, self.config.agent_port))
+            .map(|address| format!("{address}:{}", self.config.agent_port))
             .collect();
         *hosts = Some((Instant::now(), agents.clone()));
         Ok(agents)
@@ -183,20 +189,6 @@ impl Fleet {
             .error_for_status()?
             .json()
             .await?)
-    }
-
-    pub async fn drain(&self, agent: &str, draining: bool) -> Result<()> {
-        let url = format!("http://{agent}/drain");
-        let request = match draining {
-            true => self.http.post(url),
-            false => self.http.delete(url),
-        };
-        request
-            .bearer_auth(&self.config.agent_token)
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(())
     }
 
     async fn create_on(&self, agent: &str, request: &CreateVm) -> Result<SpareHandle, Placement> {

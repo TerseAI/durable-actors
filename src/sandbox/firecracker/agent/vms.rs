@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use futures_util::future::join_all;
 use serde_json::json;
 use tokio::{process::Child, sync::Semaphore};
 
@@ -18,9 +19,9 @@ use super::{
     config::AgentConfig,
     disks::EmptyDisks,
     jail::{Jail, Limits},
-    logs::{ExitNote, relay_console, relay_host_logs},
+    logs::{ExitNote, LogSource, relay_console, relay_host_logs},
     parked::ParkedDatabases,
-    telemetry::{self, Measured, Telemetry},
+    telemetry::{self, Sample, Telemetry},
     templates::Templates,
 };
 use crate::{
@@ -38,6 +39,8 @@ use crate::{
 /// Memory the VM's process may use beyond the guest's, for Firecracker itself.
 const VMM_OVERHEAD_MIB: u32 = 64;
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
+/// A guest too busy to answer in time misses one usage sample.
+const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct Vms {
     config: Arc<AgentConfig>,
@@ -59,7 +62,6 @@ struct State {
     /// ports, so the control plane never reuses a connection pooled to the stopped one.
     free_slots: VecDeque<u32>,
     used_mib: u64,
-    draining: bool,
     vms: HashMap<String, Vm>,
 }
 
@@ -152,12 +154,7 @@ impl Vms {
             memory_mib: self.config.memory_mib,
             used_mib: state.used_mib,
             vms: state.vms.keys().cloned().collect(),
-            draining: state.draining,
         }
-    }
-
-    pub fn drain(&self, draining: bool) {
-        self.state.lock().unwrap().draining = draining;
     }
 
     pub async fn create(self: &Arc<Self>, request: CreateVm) -> Result<SpareHandle, CreateError> {
@@ -214,9 +211,6 @@ impl Vms {
         shape: VmShape,
     ) -> Result<(u32, Option<WarmVmm>), CreateError> {
         let mut state = self.state.lock().unwrap();
-        if state.draining {
-            return Err(CreateError::Unavailable("the node is draining"));
-        }
         if let Some(existing) = state.vms.get(&request.name) {
             if !existing.retiring {
                 return Err(CreateError::Exists);
@@ -306,7 +300,11 @@ impl Vms {
         };
         let spawned = marks.lap();
         let exit = relay_console(&mut vmm, &request.name);
-        let tasks = vec![relay_host_logs(&jail, exit.clone())?];
+        let source = LogSource {
+            sandbox: request.name.clone(),
+            actor: request.actor.clone(),
+        };
+        let tasks = vec![relay_host_logs(&jail, exit.clone(), Some(source))?];
         self.attach(&request.name, vmm, exit, tasks)?;
         let wired = marks.lap();
         load_snapshot(&jail).await?;
@@ -498,43 +496,45 @@ impl Vms {
     }
 
     async fn report_usage(&self) {
-        let now = Instant::now();
-        let samples: Vec<(String, PathBuf, Option<f64>)> = {
-            let mut state = self.state.lock().unwrap();
-            state
-                .vms
-                .iter_mut()
-                .filter(|(_, vm)| vm.vmm.is_some())
-                .map(|(name, vm)| {
-                    let cgroup = vm.jail.cgroup();
-                    let used = telemetry::cpu_usec(&cgroup);
-                    let cores = match (vm.cpu_usec, used) {
-                        (Some((before, at)), Some(used)) => Some(
-                            used.saturating_sub(before) as f64
-                                / now.duration_since(at).as_micros().max(1) as f64,
-                        ),
-                        _ => None,
-                    };
-                    vm.cpu_usec = used.map(|used| (used, now));
-                    (name.clone(), cgroup, cores)
-                })
+        let running: Vec<(String, Jail)> = {
+            let state = self.state.lock().unwrap();
+            let running = state.vms.iter().filter(|(_, vm)| vm.vmm.is_some());
+            running
+                .map(|(name, vm)| (name.clone(), vm.jail.clone()))
                 .collect()
         };
-        let measured = samples
-            .iter()
-            .map(|(name, cgroup, cores)| {
-                (
-                    Measured {
-                        sandbox: name,
-                        cgroup: cgroup.clone(),
-                    },
-                    *cores,
-                )
-            })
-            .collect();
-        if let Err(error) = self.telemetry.usage(measured).await {
+        let measured = join_all(running.into_iter().map(|(name, jail)| async move {
+            let usage = tokio::time::timeout(USAGE_TIMEOUT, jail.guest(json!({"op": "usage"})));
+            Some((name, usage.await.ok()?.ok()?))
+        }))
+        .await;
+        let samples = self.samples(measured.into_iter().flatten().collect());
+        if let Err(error) = self.telemetry.usage(samples).await {
             tracing::warn!(error = %format!("{error:#}"), "VM usage not reported");
         }
+    }
+
+    /// Each guest's answer as a sample, its CPU time turned into cores since the VM's last one.
+    fn samples(&self, measured: Vec<(String, serde_json::Value)>) -> Vec<Sample> {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        measured
+            .into_iter()
+            .filter_map(|(sandbox, usage)| {
+                let vm = state.vms.get_mut(&sandbox)?;
+                let used = usage["cpu_usec"].as_u64()?;
+                let cores = vm.cpu_usec.map(|(before, at)| {
+                    used.saturating_sub(before) as f64
+                        / now.duration_since(at).as_micros().max(1) as f64
+                });
+                vm.cpu_usec = Some((used, now));
+                Some(Sample {
+                    sandbox,
+                    memory_bytes: usage["memory_bytes"].as_u64()?,
+                    cores,
+                })
+            })
+            .collect()
     }
 
     fn handle(&self, name: &str, slot: u32, token: String) -> SpareHandle {

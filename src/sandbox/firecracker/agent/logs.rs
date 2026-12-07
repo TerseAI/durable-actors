@@ -1,6 +1,7 @@
 //! A VM's output on the node's log pipeline: the Rust host's JSON lines come over vsock and are
-//! printed as they are, so Cloud Logging parses them as it does a pod's; the serial console, when
-//! the guest has one, carries the kernel's lines. Init names why the guest stopped on both.
+//! printed with the sandbox and actor they belong to, since the agent's pod prints every VM's; the
+//! serial console, when the guest has one, carries the kernel's lines. Init names why the guest
+//! stopped on both.
 
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +11,10 @@ use tokio::{
     process::Child,
 };
 
+use serde_json::{Value, json};
+
 use super::jail::{Jail, LOG_PORT};
+use crate::actor::ActorKey;
 
 /// The guest runs customer code, so a line longer than this arrives in pieces rather than
 /// growing the agent's buffer.
@@ -52,6 +56,7 @@ async fn print_console(stream: impl AsyncRead + Unpin, vm: String, note: ExitNot
 pub(super) fn relay_host_logs(
     jail: &Jail,
     note: ExitNote,
+    source: Option<LogSource>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let name = format!("vsock_{LOG_PORT}");
     let _ = std::fs::remove_file(jail.path(&name));
@@ -60,18 +65,54 @@ pub(super) fn relay_host_logs(
     jail.give(&name)?;
     Ok(tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let note = note.clone();
+            let (note, source) = (note.clone(), source.clone());
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stream);
                 while let Some(line) = next_line(&mut reader).await {
                     match line.trim().strip_prefix("FC_EXIT ") {
                         Some(reason) => *note.0.lock().unwrap() = Some(reason.trim().to_owned()),
-                        None => println!("{}", line.trim_end_matches('\n')),
+                        None => {
+                            println!("{}", tagged(source.as_ref(), line.trim_end_matches('\n')))
+                        }
                     }
                 }
             });
         }
     }))
+}
+
+/// A template's VM has no actor yet, and its lines go out as they came.
+fn tagged(source: Option<&LogSource>, line: &str) -> String {
+    source.map_or_else(|| line.to_owned(), |source| source.tag(line))
+}
+
+/// The VM a log line came from.
+#[derive(Clone)]
+pub(super) struct LogSource {
+    pub sandbox: String,
+    pub actor: ActorKey,
+}
+
+impl LogSource {
+    /// `line` naming its sandbox and actor; output that is no JSON event is wrapped in one.
+    pub fn tag(&self, line: &str) -> String {
+        let mut event = match serde_json::from_str(line) {
+            Ok(Value::Object(event)) => event,
+            _ => serde_json::Map::from_iter([
+                ("event".to_owned(), json!("sandbox_output")),
+                ("line".to_owned(), json!(line)),
+            ]),
+        };
+        for (field, value) in [
+            ("sandbox_id", &self.sandbox),
+            ("project_id", &self.actor.project_id),
+            ("actor_name", &self.actor.actor_name),
+            ("actor_id", &self.actor.actor_id),
+        ] {
+            event.entry(field).or_insert_with(|| json!(value));
+        }
+        Value::Object(event).to_string()
+    }
 }
 
 async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
@@ -81,3 +122,7 @@ async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
         Ok(_) => Some(String::from_utf8_lossy(&line).into_owned()),
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/logs.rs"]
+mod tests;

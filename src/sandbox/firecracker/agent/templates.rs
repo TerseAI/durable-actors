@@ -89,7 +89,7 @@ async fn boot_and_snapshot(config: &AgentConfig, shape: VmShape, jail: &Jail) ->
     };
     let mut vmm = jail.spawn(&config.images, TEMPLATE_SLOT, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
-    let logs = super::logs::relay_host_logs(jail, exit)?;
+    let logs = super::logs::relay_host_logs(jail, exit, None)?;
     configure(jail, shape, &boot_args(config).await?).await?;
     let started = Instant::now();
     while jail.guest(json!({"op": "status"})).await.is_err() {

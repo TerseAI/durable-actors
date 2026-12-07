@@ -44,7 +44,6 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/inventory", get(inventory))
         .route("/vms", post(create))
         .route("/vms/{name}", delete(retire))
-        .route("/drain", post(drain).delete(undrain))
         .layer(middleware::from_fn_with_state(config.clone(), authorize))
         .with_state(vms);
     axum::serve(listener, routes)
@@ -145,16 +144,6 @@ async fn retire(State(vms): State<Arc<Vms>>, Path(name): Path<String>) -> Status
     } else {
         StatusCode::NOT_FOUND
     }
-}
-
-async fn drain(State(vms): State<Arc<Vms>>) -> StatusCode {
-    vms.drain(true);
-    StatusCode::NO_CONTENT
-}
-
-async fn undrain(State(vms): State<Arc<Vms>>) -> StatusCode {
-    vms.drain(false);
-    StatusCode::NO_CONTENT
 }
 
 /// VM names become jail directories and cgroups, so they stay plain.

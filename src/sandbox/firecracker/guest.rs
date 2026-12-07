@@ -331,6 +331,7 @@ fn handle(line: &str) -> Result<Value> {
             set_clock(&request)?;
             Ok(json!({}))
         }
+        Some("usage") => usage(),
         Some("status") => Ok(json!({"ready": read_state().as_deref() == Some("ready")})),
         op => bail!("unknown op {op:?}"),
     }
@@ -360,6 +361,43 @@ fn resume(request: &Value) -> Result<Value> {
         "ready_ms": elapsed_ms(started) - mounted_ms,
         "realtime_ns": now_ns()?,
     }))
+}
+
+/// What the actor's processes hold and have used, measured in the guest so the kernel's file cache
+/// and the VM's own overhead stay out of it.
+fn usage() -> Result<Value> {
+    Ok(json!({
+        "memory_bytes": memory_bytes(&fs::read_to_string("/proc/meminfo")?),
+        "cpu_usec": cpu_usec(&fs::read_to_string("/proc/stat")?),
+    }))
+}
+
+/// Process memory plus the in-memory filesystems, which hold the actor's code and scratch files.
+pub(crate) fn memory_bytes(meminfo: &str) -> u64 {
+    let kib = |field: &str| {
+        meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    (kib("AnonPages:") + kib("Shmem:")) * 1024
+}
+
+/// CPU time the guest spent busy since it booted: `/proc/stat` counts hundredths of a second.
+pub(crate) fn cpu_usec(stat: &str) -> u64 {
+    const BUSY: [usize; 5] = [0, 1, 2, 5, 6];
+    let ticks: Vec<u64> = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("cpu "))
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|ticks| ticks.parse().ok())
+        .collect();
+    BUSY.iter()
+        .filter_map(|field| ticks.get(*field))
+        .sum::<u64>()
+        * 10_000
 }
 
 /// A restored guest's clock stopped at its snapshot, and its random pool is the snapshot's.

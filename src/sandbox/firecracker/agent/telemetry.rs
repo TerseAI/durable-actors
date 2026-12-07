@@ -1,5 +1,6 @@
-//! What the platform learns about VMs from outside them: kills, and each VM's CPU and memory in
-//! the shape the collector already joins with sandbox claims (`k8s.pod.name` = the sandbox).
+//! What the platform learns about VMs from their node: kills, and the CPU and memory each VM's
+//! guest reports, in the shape the collector already joins with sandbox claims (`k8s.pod.name` =
+//! the sandbox).
 
 use std::{
     path::{Path, PathBuf},
@@ -21,10 +22,6 @@ use crate::{
 };
 
 pub(super) const USAGE_INTERVAL: Duration = Duration::from_secs(5);
-/// Google ID tokens last an hour.
-const TOKEN_REFRESH: Duration = Duration::from_secs(30 * 60);
-const IDENTITY: &str =
-    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity";
 
 pub(super) struct Telemetry {
     events: Option<Arc<dyn PlatformEvents<SandboxKill>>>,
@@ -32,10 +29,11 @@ pub(super) struct Telemetry {
     http: reqwest::Client,
 }
 
-/// One VM's usage sample: the sandbox it is and its cgroup.
-pub(super) struct Measured<'a> {
-    pub sandbox: &'a str,
-    pub cgroup: PathBuf,
+/// One VM's usage: its memory now, and the cores it used since its last sample.
+pub(super) struct Sample {
+    pub sandbox: String,
+    pub memory_bytes: u64,
+    pub cores: Option<f64>,
 }
 
 impl Telemetry {
@@ -47,11 +45,6 @@ impl Telemetry {
                 http: reqwest::Client::new(),
             });
         };
-        refresh_token(config).await?;
-        tokio::spawn(keep_token_fresh(
-            config.token_file.clone(),
-            config.audience.clone(),
-        ));
         let events = OtlpPlatformEvents::connect(
             &PlatformTelemetryConfig {
                 endpoint: config.events_endpoint.clone(),
@@ -84,24 +77,23 @@ impl Telemetry {
         }
     }
 
-    /// Sends each VM's CPU, in cores since `previous`, and memory.
-    pub async fn usage(&self, samples: Vec<(Measured<'_>, Option<f64>)>) -> Result<()> {
+    pub async fn usage(&self, samples: Vec<Sample>) -> Result<()> {
         let Some((endpoint, token_file)) = &self.metrics else {
             return Ok(());
         };
         let at = now_ms() * 1_000_000;
         let resources: Vec<Value> = samples
             .into_iter()
-            .filter_map(|(vm, cores)| {
-                let memory = read_u64(&vm.cgroup.join("memory.current"))?;
-                let mut metrics = vec![gauge("container.memory.working_set", at, json!({"asInt": memory.to_string()}))];
-                if let Some(cores) = cores {
+            .map(|vm| {
+                let memory = json!({"asInt": vm.memory_bytes.to_string()});
+                let mut metrics = vec![gauge("container.memory.working_set", at, memory)];
+                if let Some(cores) = vm.cores {
                     metrics.push(gauge("container.cpu.usage", at, json!({"asDouble": cores})));
                 }
-                Some(json!({
+                json!({
                     "resource": {"attributes": [{"key": "k8s.pod.name", "value": {"stringValue": vm.sandbox}}]},
                     "scopeMetrics": [{"metrics": metrics}],
-                }))
+                })
             })
             .collect();
         if resources.is_empty() {
@@ -117,45 +109,6 @@ impl Telemetry {
             .error_for_status()?;
         Ok(())
     }
-}
-
-/// Writes the host's Google ID token for the collector to the token file the exporters read.
-async fn refresh_token(config: &TelemetryConfig) -> Result<()> {
-    write_token(&config.token_file, &config.audience).await
-}
-
-async fn keep_token_fresh(file: PathBuf, audience: String) {
-    loop {
-        tokio::time::sleep(TOKEN_REFRESH).await;
-        if let Err(error) = write_token(&file, &audience).await {
-            tracing::warn!(error = %format!("{error:#}"), "platform token not refreshed");
-        }
-    }
-}
-
-async fn write_token(file: &Path, audience: &str) -> Result<()> {
-    let token = reqwest::Client::new()
-        .get(IDENTITY)
-        .query(&[("audience", audience), ("format", "full")])
-        .header("Metadata-Flavor", "Google")
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    let pending = file.with_extension("pending");
-    tokio::fs::write(&pending, token).await?;
-    tokio::fs::rename(pending, file).await?;
-    Ok(())
-}
-
-/// CPU time a cgroup has used, in microseconds.
-pub(super) fn cpu_usec(cgroup: &Path) -> Option<u64> {
-    std::fs::read_to_string(cgroup.join("cpu.stat"))
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("usage_usec "))
-        .and_then(|value| value.trim().parse().ok())
 }
 
 /// How many processes the cgroup's memory limit has killed; slots reuse their cgroup, so a VM
@@ -178,10 +131,6 @@ fn gauge(name: &str, at_ns: u64, value: Value) -> Value {
         point.extend(value.clone());
     }
     json!({"name": name, "gauge": {"dataPoints": [point]}})
-}
-
-fn read_u64(path: &Path) -> Option<u64> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 fn now_ms() -> u64 {
