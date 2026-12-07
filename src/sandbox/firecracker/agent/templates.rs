@@ -31,6 +31,18 @@ pub(super) struct Templates {
 pub(super) struct Template {
     pub vmstate: PathBuf,
     pub memory: PathBuf,
+    /// The pages VMs restored from it wait on while starting, once one recorded them.
+    pub hot: PathBuf,
+}
+
+impl Template {
+    pub fn at(directory: &std::path::Path) -> Self {
+        Self {
+            vmstate: directory.join("vmstate"),
+            memory: directory.join("memory"),
+            hot: directory.join("hot"),
+        }
+    }
 }
 
 impl Templates {
@@ -50,10 +62,7 @@ impl Templates {
                 build(config, shape).await
             })
             .await?;
-        Ok(Template {
-            vmstate: directory.join("vmstate"),
-            memory: directory.join("memory"),
-        })
+        Ok(Template::at(directory))
     }
 }
 
@@ -90,7 +99,7 @@ async fn boot_and_snapshot(config: &AgentConfig, shape: VmShape, jail: &Jail) ->
     let mut vmm = jail.spawn(&config.images, TEMPLATE_SLOT, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
     let logs = super::logs::relay_host_logs(jail, exit, None)?;
-    configure(jail, shape, &boot_args(config).await?).await?;
+    configure(jail, shape, config.huge_pages, &boot_args(config).await?).await?;
     let started = Instant::now();
     while jail.guest(json!({"op": "status"})).await.is_err() {
         if let Some(status) = vmm.try_wait()? {
@@ -121,12 +130,13 @@ async fn link_images(config: &AgentConfig, jail: &Jail) -> Result<()> {
     jail.adopt(&slot, "slot.img").await
 }
 
-async fn configure(jail: &Jail, shape: VmShape, boot_args: &str) -> Result<()> {
+async fn configure(jail: &Jail, shape: VmShape, huge_pages: bool, boot_args: &str) -> Result<()> {
+    let huge_pages = if huge_pages { "2M" } else { "None" };
     for (method, path, body) in [
         (
             "PUT",
             "/machine-config",
-            json!({"vcpu_count": shape.vcpus, "mem_size_mib": shape.memory_mib}),
+            json!({"vcpu_count": shape.vcpus, "mem_size_mib": shape.memory_mib, "huge_pages": huge_pages}),
         ),
         (
             "PUT",

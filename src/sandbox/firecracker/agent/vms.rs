@@ -20,6 +20,7 @@ use super::{
     disks::EmptyDisks,
     jail::{Jail, Limits},
     logs::{ExitNote, LogSource, relay_console, relay_host_logs},
+    page_faults::Loading,
     parked::ParkedDatabases,
     telemetry::{self, Sample, Telemetry},
     templates::Templates,
@@ -275,16 +276,17 @@ impl Vms {
             "rootfs.ext4",
         )
         .await?;
-        self.exclusively(&request.actor, async {
-            let parked = self.parked.take(&request.actor);
-            let furnished = self.furnish(&jail, shape, parked).await;
-            self.parked.discard(&request.actor).await;
-            if let Some(vm) = self.state.lock().unwrap().vms.get_mut(&request.name) {
-                vm.furnished = true;
-            }
-            furnished
-        })
-        .await?;
+        let hot = self
+            .exclusively(&request.actor, async {
+                let parked = self.parked.take(&request.actor);
+                let furnished = self.furnish(&jail, shape, parked).await;
+                self.parked.discard(&request.actor).await;
+                if let Some(vm) = self.state.lock().unwrap().vms.get_mut(&request.name) {
+                    vm.furnished = true;
+                }
+                furnished
+            })
+            .await?;
         let token = token();
         let prepared = marks.lap();
         let limits = Limits {
@@ -307,7 +309,7 @@ impl Vms {
         let tasks = vec![relay_host_logs(&jail, exit.clone(), Some(source))?];
         self.attach(&request.name, vmm, exit, tasks)?;
         let wired = marks.lap();
-        load_snapshot(&jail).await?;
+        load_snapshot(&jail, &self.config, Some(hot)).await?;
         let loaded = marks.lap();
         let steps = resume(&jail, &token, self.config.ready_timeout, &request.name).await?;
         let guest = marks.lap();
@@ -354,8 +356,13 @@ impl Vms {
     }
 
     /// Puts the files the VM restores from in its jail: its size's template, with the actor's
-    /// parked disk or an empty one.
-    async fn furnish(&self, jail: &Jail, shape: VmShape, parked: Option<PathBuf>) -> Result<()> {
+    /// parked disk or an empty one. Returns where the template lists its hot pages.
+    async fn furnish(
+        &self,
+        jail: &Jail,
+        shape: VmShape,
+        parked: Option<PathBuf>,
+    ) -> Result<PathBuf> {
         let template = self.templates.get(&self.config, shape).await?;
         jail.link(&template.vmstate, "vmstate").await?;
         jail.link(&template.memory, "memory").await?;
@@ -363,7 +370,8 @@ impl Vms {
             Some(disk) => disk,
             None => self.disks.take().await?,
         };
-        jail.adopt(&disk, "slot.img").await
+        jail.adopt(&disk, "slot.img").await?;
+        Ok(template.hot)
     }
 
     /// Hands the running process to the VM's entry, so a failed start or a retirement kills it.
@@ -562,13 +570,44 @@ pub(super) enum CreateError {
     Failed(anyhow::Error),
 }
 
-pub(super) async fn load_snapshot(jail: &Jail) -> Result<()> {
+/// Loads the jail's snapshot and returns once the pages its VMs start with are in. `hot` is where
+/// the snapshot keeps that list; without one the VM only gets its memory in the background.
+pub(super) async fn load_snapshot(
+    jail: &Jail,
+    config: &AgentConfig,
+    hot: Option<PathBuf>,
+) -> Result<()> {
+    let (memory, starts) = match config.huge_pages {
+        true => {
+            let loading = Loading {
+                preload: config.preload_memory,
+                hot,
+            };
+            let starts = super::page_faults::serve(jail, loading)?;
+            (
+                json!({"backend_type": "Uffd", "backend_path": super::page_faults::SOCKET}),
+                Some(starts),
+            )
+        }
+        false => (
+            json!({"backend_type": "File", "backend_path": "memory"}),
+            None,
+        ),
+    };
+    load(jail, memory).await?;
+    if let Some(starts) = starts {
+        let _ = starts.await;
+    }
+    Ok(())
+}
+
+async fn load(jail: &Jail, memory: serde_json::Value) -> Result<()> {
     jail.api(
         "PUT",
         "/snapshot/load",
         json!({
             "snapshot_path": "vmstate",
-            "mem_backend": {"backend_type": "File", "backend_path": "memory"},
+            "mem_backend": memory,
             "resume_vm": true,
         }),
     )

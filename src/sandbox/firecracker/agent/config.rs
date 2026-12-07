@@ -22,6 +22,10 @@ pub(super) struct AgentConfig {
     pub warm_vmms: usize,
     /// Pins each slot's VMs to one NUMA node, alternating, so a VM's memory is local to its vCPU.
     pub numa_pin: bool,
+    /// Backs guest memory with 2 MiB pages from the node's pool, loaded by the agent on restore.
+    pub huge_pages: bool,
+    /// With huge pages, loads all of a restored VM's memory behind it, not only what it asks for.
+    pub preload_memory: bool,
     pub ready_timeout: Duration,
     pub parked_retention: Duration,
     /// Parked databases are evicted, oldest first, above this share of the disk.
@@ -79,6 +83,8 @@ impl AgentConfig {
             restore_concurrency: or("FC_AGENT_RESTORE_CONCURRENCY", "128").parse()?,
             warm_vmms: or("FC_AGENT_WARM_VMMS", "128").parse()?,
             numa_pin: or("FC_AGENT_NUMA_PIN", "0") == "1",
+            huge_pages: or("FC_AGENT_HUGE_PAGES", "0") == "1",
+            preload_memory: or("FC_AGENT_PRELOAD_MEMORY", "1") == "1",
             ready_timeout: Duration::from_millis(or("FC_AGENT_READY_TIMEOUT_MS", "60000").parse()?),
             parked_retention: Duration::from_secs(
                 or("FC_AGENT_PARKED_RETENTION_SECONDS", "259200").parse()?,
