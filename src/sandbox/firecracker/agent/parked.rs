@@ -1,8 +1,6 @@
-//! Idle actors kept on the node's local SSD, one directory each: the actor's database disk and,
-//! when its VM suspended, the VM's memory and device state. Restoring that snapshot resumes the
-//! actor where it went idle. All of it is a cache: the host reuses it only when the actor's claim,
-//! code and environment still match, and GCS holds the truth, so evicting one costs a slower wake
-//! and nothing else.
+//! Idle actors' database disks kept on the node's local SSD, one directory each. They are a cache:
+//! the host reuses one only when the actor's claim still matches, and GCS holds the truth, so
+//! evicting one costs a slower wake and nothing else.
 
 use std::{
     path::{Path, PathBuf},
@@ -10,39 +8,15 @@ use std::{
 };
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 
-use crate::{actor::ActorKey, sandbox::firecracker::shape::VmShape};
+use crate::actor::ActorKey;
 
 const DISK: &str = "slot.img";
-const VMSTATE: &str = "vmstate";
-const MEMORY: &str = "memory";
-const SNAPSHOT: &str = "snapshot.json";
 
 pub(super) struct ParkedDatabases {
     directory: PathBuf,
     retention: Duration,
     disk_share: f64,
-}
-
-/// What an idle actor left on this node.
-pub(super) struct Parked {
-    pub disk: PathBuf,
-    pub snapshot: Option<Snapshot>,
-}
-
-/// A suspended VM of the actor: restored, it resumes with its host, executor and database open.
-pub(super) struct Snapshot {
-    pub vmstate: PathBuf,
-    pub memory: PathBuf,
-    pub info: SnapshotInfo,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct SnapshotInfo {
-    pub shape: VmShape,
-    /// The token the suspended host's control server accepts.
-    pub token: String,
 }
 
 impl ParkedDatabases {
@@ -54,32 +28,15 @@ impl ParkedDatabases {
         }
     }
 
-    /// What this node holds for the actor, if it is young enough to keep. The caller moves the
-    /// files it uses; [`Self::discard`] deletes the rest.
-    pub fn take(&self, actor: &ActorKey) -> Option<Parked> {
-        let directory = self.path(actor);
-        let modified = std::fs::metadata(directory.join(DISK))
-            .ok()?
-            .modified()
-            .ok()?;
+    /// The disk this node holds for the actor, if it is young enough to keep. The caller moves
+    /// it; [`Self::discard`] deletes what is left.
+    pub fn take(&self, actor: &ActorKey) -> Option<PathBuf> {
+        let disk = self.path(actor).join(DISK);
+        let modified = std::fs::metadata(&disk).ok()?.modified().ok()?;
         let age = SystemTime::now()
             .duration_since(modified)
             .unwrap_or_default();
-        if age >= self.retention {
-            return None;
-        }
-        let snapshot = std::fs::read(directory.join(SNAPSHOT))
-            .ok()
-            .and_then(|info| serde_json::from_slice(&info).ok())
-            .map(|info| Snapshot {
-                vmstate: directory.join(VMSTATE),
-                memory: directory.join(MEMORY),
-                info,
-            });
-        Some(Parked {
-            disk: directory.join(DISK),
-            snapshot,
-        })
+        (age < self.retention).then_some(disk)
     }
 
     pub async fn discard(&self, actor: &ActorKey) {
@@ -89,23 +46,6 @@ impl ParkedDatabases {
     /// Keeps `disk`, which a VM unmounted cleanly, as the actor's parked database.
     pub async fn park(&self, actor: &ActorKey, disk: &Path) -> Result<()> {
         let directory = self.fresh(actor).await?;
-        tokio::fs::rename(disk, directory.join(DISK)).await?;
-        touch(&directory.join(DISK))
-    }
-
-    /// Keeps a suspended VM: its disk with the memory and device state taken with it.
-    pub async fn suspend(
-        &self,
-        actor: &ActorKey,
-        disk: &Path,
-        vmstate: &Path,
-        memory: &Path,
-        info: &SnapshotInfo,
-    ) -> Result<()> {
-        let directory = self.fresh(actor).await?;
-        tokio::fs::rename(vmstate, directory.join(VMSTATE)).await?;
-        tokio::fs::rename(memory, directory.join(MEMORY)).await?;
-        tokio::fs::write(directory.join(SNAPSHOT), serde_json::to_vec(info)?).await?;
         tokio::fs::rename(disk, directory.join(DISK)).await?;
         touch(&directory.join(DISK))
     }

@@ -95,13 +95,14 @@ pub(crate) struct GuestSlotKeys(Arc<keys::HostTokens>);
 impl GuestSlotKeys {
     pub(crate) fn set(&self, public_keys: &str) -> Result<()> {
         let config = verifier_config(&mut |name| std::env::var(name).ok())?;
-        self.0.set(crate::control_plane::ActorJwtVerifier::for_scope(
-            public_keys,
-            config.issuer,
-            config.audience,
-            crate::control_plane::ActorTokenPurpose::ControlPlane,
-            config.max_lifetime,
-        )?);
+        self.0
+            .set(crate::control_plane::ActorJwtVerifier::for_scope(
+                public_keys,
+                config.issuer,
+                config.audience,
+                crate::control_plane::ActorTokenPurpose::ControlPlane,
+                config.max_lifetime,
+            )?);
         Ok(())
     }
 }

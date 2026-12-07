@@ -54,35 +54,6 @@ async fn a_parked_disk_comes_back_for_its_actor_only() -> Result<()> {
     parked.park(&actor("a"), &disk).await?;
     assert!(parked.take(&actor("b")).is_none());
     let taken = parked.take(&actor("a")).unwrap();
-    assert_eq!(std::fs::read(taken.disk)?, b"db");
-    assert!(taken.snapshot.is_none());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_suspended_vm_keeps_its_snapshot_beside_its_disk() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let parked = ParkedDatabases::new(directory.path().join("parked"), 72 * HOUR, 0.8);
-    let file = |name: &str, bytes: &[u8]| -> Result<PathBuf> {
-        let path = directory.path().join(name);
-        std::fs::write(&path, bytes)?;
-        Ok(path)
-    };
-    let info = SnapshotInfo {
-        shape: VmShape {
-            vcpus: 1,
-            memory_mib: 384,
-        },
-        token: "token".into(),
-    };
-    let (disk, vmstate, memory) = (file("d", b"db")?, file("v", b"state")?, file("m", b"ram")?);
-    parked
-        .suspend(&actor("a"), &disk, &vmstate, &memory, &info)
-        .await?;
-    let snapshot = parked.take(&actor("a")).unwrap().snapshot.unwrap();
-    assert_eq!(std::fs::read(snapshot.memory)?, b"ram");
-    assert_eq!(snapshot.info.token, "token");
-    parked.park(&actor("a"), &file("d2", b"db2")?).await?;
-    assert!(parked.take(&actor("a")).unwrap().snapshot.is_none());
+    assert_eq!(std::fs::read(taken)?, b"db");
     Ok(())
 }

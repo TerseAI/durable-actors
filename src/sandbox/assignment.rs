@@ -42,17 +42,6 @@ impl std::fmt::Display for AssignmentOutcomeUnknown {
 
 impl std::error::Error for AssignmentOutcomeUnknown {}
 
-/// A suspended host refused to resume: its snapshot is older than the actor's state.
-#[derive(Debug)]
-pub(crate) struct ResumeRefused;
-
-impl std::fmt::Display for ResumeRefused {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("suspended host refused to resume")
-    }
-}
-impl std::error::Error for ResumeRefused {}
-
 pub(crate) fn declined_before_execution(status: reqwest::StatusCode) -> bool {
     use reqwest::StatusCode;
     matches!(

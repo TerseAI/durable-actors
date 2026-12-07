@@ -35,33 +35,19 @@ enum AssignmentInput {
     Environment(HashMap<String, String>),
 }
 
-/// Where a suspended host waits for the assignment that resumes it.
-pub(super) type ResumeSlot = Arc<Mutex<Option<oneshot::Sender<Assignment>>>>;
-
 struct AssignmentState {
     authorization: String,
     pending: Mutex<Option<oneshot::Sender<Assignment>>>,
-    resume: ResumeSlot,
-    evict: Arc<tokio::sync::Notify>,
 }
 
-pub(super) fn router(
-    token: String,
-    pending: oneshot::Sender<Assignment>,
-    resume: ResumeSlot,
-    evict: Arc<tokio::sync::Notify>,
-) -> Router {
+pub(super) fn router(token: String, pending: oneshot::Sender<Assignment>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/assign", post(assign))
-        .route("/resume", post(resume_host))
-        .route("/idle", post(go_idle))
         .layer(DefaultBodyLimit::disable())
         .with_state(Arc::new(AssignmentState {
             authorization: format!("Bearer {token}"),
             pending: Mutex::new(Some(pending)),
-            resume,
-            evict,
         }))
 }
 
@@ -70,49 +56,12 @@ async fn assign(
     headers: HeaderMap,
     Json(input): Json<AssignmentInput>,
 ) -> Result<Json<HostReadiness>, StatusCode> {
-    let (environment, operation) = accepted(&state, &headers, input)?;
-    let pending = state.pending.lock().await.take();
-    deliver(pending, environment, operation).await
-}
-
-async fn resume_host(
-    State(state): State<Arc<AssignmentState>>,
-    headers: HeaderMap,
-    Json(input): Json<AssignmentInput>,
-) -> Result<Json<HostReadiness>, StatusCode> {
-    let (environment, operation) = accepted(&state, &headers, input)?;
-    let pending = state.resume.lock().await.take();
-    deliver(pending, environment, operation).await
-}
-
-/// The VM's agent needs room: an idle host suspends now. Only a host waiting at that moment hears
-/// it, so a request that arrives while the host is busy or suspended is dropped.
-async fn go_idle(State(state): State<Arc<AssignmentState>>, headers: HeaderMap) -> StatusCode {
-    match authorized(&state, &headers) {
-        Ok(()) => {
-            state.evict.notify_waiters();
-            StatusCode::ACCEPTED
-        }
-        Err(status) => status,
-    }
-}
-
-fn authorized(state: &AssignmentState, headers: &HeaderMap) -> Result<(), StatusCode> {
     let supplied = headers
         .get("authorization")
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    match bool::from(state.authorization.as_bytes().ct_eq(supplied.as_bytes())) {
-        true => Ok(()),
-        false => Err(StatusCode::UNAUTHORIZED),
+    if !bool::from(state.authorization.as_bytes().ct_eq(supplied.as_bytes())) {
+        return Err(StatusCode::UNAUTHORIZED);
     }
-}
-
-fn accepted(
-    state: &AssignmentState,
-    headers: &HeaderMap,
-    input: AssignmentInput,
-) -> Result<(HashMap<String, String>, Option<InitialOperation>), StatusCode> {
-    authorized(state, headers)?;
     let (environment, operation) = match input {
         AssignmentInput::Operation(request) => (request.environment, Some(request.operation)),
         AssignmentInput::Environment(environment) => (environment, None),
@@ -120,16 +69,12 @@ fn accepted(
     if let Some(operation) = &operation {
         validate_operation(&environment, operation).map_err(|_| StatusCode::BAD_REQUEST)?;
     }
-    Ok((environment, operation))
-}
-
-async fn deliver(
-    pending: Option<oneshot::Sender<Assignment>>,
-    environment: HashMap<String, String>,
-    operation: Option<InitialOperation>,
-) -> Result<Json<HostReadiness>, StatusCode> {
-    let pending = pending.ok_or(StatusCode::CONFLICT)?;
-    let received = std::time::Instant::now();
+    let pending = state
+        .pending
+        .lock()
+        .await
+        .take()
+        .ok_or(StatusCode::CONFLICT)?;
     let (ready, receive) = oneshot::channel();
     pending
         .send(Assignment {
@@ -139,14 +84,7 @@ async fn deliver(
         })
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     match receive.await {
-        Ok(Ok(ready)) => {
-            tracing::info!(
-                event = "host_assignment_replied",
-                host_id = %ready.host_id,
-                duration_ms = received.elapsed().as_secs_f64() * 1000.0
-            );
-            Ok(Json(ready))
-        }
+        Ok(Ok(ready)) => Ok(Json(ready)),
         Ok(Err(NotStarted)) => Err(StatusCode::CONFLICT),
         Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
     }

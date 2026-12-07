@@ -22,10 +22,6 @@ pub(super) struct AgentConfig {
     pub warm_vmms: usize,
     /// Pins each slot's VMs to one NUMA node, alternating, so a VM's memory is local to its vCPU.
     pub numa_pin: bool,
-    /// VMs kept running at most; past it, or past `evict_memory_share` of the node's VM memory,
-    /// the least recently started go idle.
-    pub max_resident: usize,
-    pub evict_memory_share: f64,
     pub ready_timeout: Duration,
     pub parked_retention: Duration,
     /// Parked databases are evicted, oldest first, above this share of the disk.
@@ -84,11 +80,6 @@ impl AgentConfig {
             restore_concurrency: or("FC_AGENT_RESTORE_CONCURRENCY", "128").parse()?,
             warm_vmms: or("FC_AGENT_WARM_VMMS", "128").parse()?,
             numa_pin: or("FC_AGENT_NUMA_PIN", "0") == "1",
-            max_resident: match std::env::var("FC_AGENT_MAX_RESIDENT") {
-                Ok(count) => count.parse()?,
-                Err(_) => usize::MAX,
-            },
-            evict_memory_share: or("FC_AGENT_EVICT_MEMORY_SHARE", "0.9").parse()?,
             ready_timeout: Duration::from_millis(or("FC_AGENT_READY_TIMEOUT_MS", "60000").parse()?),
             parked_retention: Duration::from_secs(
                 or("FC_AGENT_PARKED_RETENTION_SECONDS", "259200").parse()?,

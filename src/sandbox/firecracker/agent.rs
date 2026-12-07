@@ -7,14 +7,14 @@ use std::{future::Future, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    extract::{Path, Request, State},
+    http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 
-use super::api::{CreateVm, Inventory, RESUMED_HEADER};
+use super::api::{CreateVm, Inventory};
 use crate::sandbox::SpareHandle;
 
 mod config;
@@ -46,10 +46,6 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/vms/{name}", delete(retire))
         .route("/drain", post(drain).delete(undrain))
         .layer(middleware::from_fn_with_state(config.clone(), authorize))
-        .route(
-            "/vms/{name}/resume",
-            post(forward_resume).layer(DefaultBodyLimit::disable()),
-        )
         .with_state(vms);
     axum::serve(listener, routes)
         .with_graceful_shutdown(shutdown)
@@ -125,16 +121,10 @@ async fn inventory(State(vms): State<Arc<Vms>>) -> Json<Inventory> {
 async fn create(
     State(vms): State<Arc<Vms>>,
     Json(request): Json<CreateVm>,
-) -> Result<(HeaderMap, Json<SpareHandle>), (StatusCode, String)> {
+) -> Result<Json<SpareHandle>, (StatusCode, String)> {
     valid_name(&request.name).map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
     match vms.create(request).await {
-        Ok(started) => {
-            let mut headers = HeaderMap::new();
-            if started.resumed {
-                headers.insert(RESUMED_HEADER, HeaderValue::from_static("true"));
-            }
-            Ok((headers, Json(started.handle)))
-        }
+        Ok(spare) => Ok(Json(spare)),
         Err(error) => {
             let status = match &error {
                 CreateError::Exists => StatusCode::CONFLICT,
@@ -154,28 +144,6 @@ async fn retire(State(vms): State<Arc<Vms>>, Path(name): Path<String>) -> Status
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
-    }
-}
-
-/// A control plane's resume of a restored VM. The VM's host checks the token it carries.
-async fn forward_resume(
-    State(vms): State<Arc<Vms>>,
-    Path(name): Path<String>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let authorization = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    match vms.forward_resume(&name, authorization, body).await {
-        Ok((status, body)) => (
-            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
-            body,
-        )
-            .into_response(),
-        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
     }
 }
 

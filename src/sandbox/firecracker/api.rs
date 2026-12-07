@@ -4,10 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{actor::ActorKey, sandbox::ResourceLimits};
 
-/// Marks a created VM as the actor's suspended host, restored from its snapshot: the control
-/// plane resumes it instead of assigning it.
-pub(crate) const RESUMED_HEADER: &str = "x-firecracker-resumed";
-
 /// Starts a VM for one actor: restored from the template of its size, with the actor's parked
 /// database attached when this node holds one.
 #[derive(Debug, Serialize, Deserialize)]

@@ -185,7 +185,7 @@ impl ActorAssignment {
     }
 }
 
-pub(crate) struct ExecutorConfig {
+pub(super) struct ExecutorConfig {
     pub socket: PathBuf,
     pub runtime: ActorRuntime,
     pub entrypoint: Option<String>,

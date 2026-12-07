@@ -56,19 +56,10 @@ impl RemoteSandboxProvider {
         );
         let secrets = self.secrets.resolve(&request.secret_refs).await?;
         let environment = assignment_environment(request, spare, secrets)?;
-        let operation = request.initial_operation.clone();
-        let handle = match self.cluster.resumed(spare) {
-            true => {
-                self.assignment
-                    .resume(spare, environment, operation)
-                    .await?
-            }
-            false => {
-                self.assignment
-                    .assign(spare, environment, operation)
-                    .await?
-            }
-        };
+        let handle = self
+            .assignment
+            .assign(spare, environment, request.initial_operation.clone())
+            .await?;
         let validated = (|| -> Result<()> {
             let lease = handle
                 .lease
@@ -142,7 +133,6 @@ impl SandboxProvider for RemoteSandboxProvider {
         let cluster = self.cluster.clone();
         tokio::spawn(async move {
             if let Ok(Ok(spare)) = task.await {
-                cluster.resumed(&spare);
                 if let Err(error) = cluster.retire_spare(&spare).await {
                     tracing::warn!(%error, resource = %spare.resource_id, "failed to retire prestarted sandbox");
                 }
@@ -162,20 +152,7 @@ impl SandboxProvider for RemoteSandboxProvider {
         };
         let spare_ready_at_ms = now_ms()?;
         self.cluster.claimed(&spare);
-        let mut spare = spare;
-        let mut result = self.assign(request, &spare).await;
-        if result
-            .as_ref()
-            .is_err_and(|error| error.is::<assignment::ResumeRefused>())
-        {
-            // The suspended VM held an older state of the actor: start it on a ready VM instead.
-            if let Err(cleanup) = self.retire_spare(&spare).await {
-                tracing::warn!(%cleanup, resource = %spare.resource_id, "failed to retire refused VM");
-            }
-            // The same name: the agent replaces the refused VM, and the pool knows only this one.
-            spare = self.create_spare(&spare_request(request)).await?;
-            result = self.assign(request, &spare).await;
-        }
+        let result = self.assign(request, &spare).await;
         match result {
             Ok(mut handle) => {
                 let completed_at_ms = now_ms()?;
@@ -353,10 +330,6 @@ pub(super) trait SandboxCluster: Send + Sync {
     fn starts_for_actors(&self) -> bool {
         false
     }
-    /// Whether `spare` is a suspended host of the actor, restored to be resumed.
-    fn resumed(&self, _spare: &SpareHandle) -> bool {
-        false
-    }
     async fn retire_spare(&self, spare: &SpareHandle) -> Result<()>;
 }
 
@@ -370,15 +343,6 @@ trait HostAssignment: Send + Sync {
         environment: HashMap<String, String>,
         operation: Option<assignment::InitialOperation>,
     ) -> Result<ActorHostHandle>;
-
-    async fn resume(
-        &self,
-        _spare: &SpareHandle,
-        _environment: HashMap<String, String>,
-        _operation: Option<assignment::InitialOperation>,
-    ) -> Result<ActorHostHandle> {
-        anyhow::bail!("this provider cannot resume hosts")
-    }
 }
 
 struct HttpAssignment(HostConnections);
@@ -398,32 +362,11 @@ impl HostAssignment for HttpAssignment {
         environment: HashMap<String, String>,
         operation: Option<assignment::InitialOperation>,
     ) -> Result<ActorHostHandle> {
-        self.post("assign", spare, environment, operation).await
-    }
-
-    async fn resume(
-        &self,
-        spare: &SpareHandle,
-        environment: HashMap<String, String>,
-        operation: Option<assignment::InitialOperation>,
-    ) -> Result<ActorHostHandle> {
-        self.post("resume", spare, environment, operation).await
-    }
-}
-
-impl HttpAssignment {
-    async fn post(
-        &self,
-        path: &str,
-        spare: &SpareHandle,
-        environment: HashMap<String, String>,
-        operation: Option<assignment::InitialOperation>,
-    ) -> Result<ActorHostHandle> {
         let request = self
             .0
             .client
             .post(format!(
-                "{}/{path}",
+                "{}/assign",
                 spare.control_route.trim_end_matches('/')
             ))
             .bearer_auth(&spare.control_token)
@@ -443,9 +386,6 @@ impl HttpAssignment {
             }
         })?;
         let status = response.status();
-        if path == "resume" && status == reqwest::StatusCode::CONFLICT {
-            return Err(assignment::ResumeRefused.into());
-        }
         ensure!(
             !assignment::declined_before_execution(status),
             "spare declined the assignment before running it: {status}"

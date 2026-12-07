@@ -25,7 +25,7 @@ pub(crate) mod compute;
 pub mod guest;
 mod shape;
 
-use api::{CreateVm, Inventory, RESUMED_HEADER};
+use api::{CreateVm, Inventory};
 use shape::VmShape;
 
 /// Where the control plane finds the agents: every running host of the group, on `agent_port`,
@@ -54,8 +54,6 @@ pub(crate) struct Fleet {
     view: Mutex<FleetView>,
     /// Held by the one survey running, which a burst's other placements wait for.
     surveying: tokio::sync::Mutex<()>,
-    /// VMs just restored from their actor's snapshot, which the next assignment resumes.
-    resumed: Mutex<HashSet<String>>,
     /// The agents found by the last host listing, which changes only as hosts come and go.
     hosts: tokio::sync::Mutex<Option<(Instant, HashSet<String>)>>,
 }
@@ -83,7 +81,6 @@ impl Fleet {
             config,
             view: Mutex::default(),
             surveying: tokio::sync::Mutex::new(()),
-            resumed: Mutex::default(),
             hosts: tokio::sync::Mutex::default(),
         })
     }
@@ -225,15 +222,10 @@ impl Fleet {
                 "Firecracker agent {agent}: {status} {reason}"
             )));
         }
-        let resumed = response.headers().contains_key(RESUMED_HEADER);
-        let spare: SpareHandle = response
+        response
             .json()
             .await
-            .map_err(|error| Placement::Failed(error.into()))?;
-        if resumed {
-            self.resumed.lock().unwrap().insert(spare.name.clone());
-        }
-        Ok(spare)
+            .map_err(|error| Placement::Failed(error.into()))
     }
 }
 
@@ -282,10 +274,6 @@ impl SandboxCluster for Arc<Fleet> {
 
     fn starts_for_actors(&self) -> bool {
         true
-    }
-
-    fn resumed(&self, spare: &SpareHandle) -> bool {
-        self.resumed.lock().unwrap().remove(&spare.name)
     }
 
     async fn retire_spare(&self, spare: &SpareHandle) -> Result<()> {

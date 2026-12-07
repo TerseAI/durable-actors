@@ -1,10 +1,8 @@
 //! PID 1 of a Firecracker guest. It starts the Rust host as a spare, streams the host's logs to the
 //! node over vsock and answers the node's agent on vsock 9000. The VM is snapshotted with the spare
 //! parked at its resume gate; each VM restored from the snapshot is resumed with its own clock,
-//! entropy and token. A deployment's template is a restored spare that loaded the deployment's code
-//! before it was snapshotted again. When the host goes idle it suspends rather than exits, and init
-//! asks the agent, on vsock 9002, to snapshot the VM; restored from that snapshot, the VM only needs
-//! its clock and entropy again.
+//! entropy and token. When the host goes idle it exits, and init unmounts the actor's disk and
+//! powers the VM off.
 //!
 //! The kernel configures the guest's address and route from its `ip=` argument; init only mounts,
 //! starts the host and relays.
@@ -51,7 +49,6 @@ const SLOT_MOUNTED: &str = "/tmp/slot-mounted";
 const HOST_CID: u32 = 2;
 const INIT_PORT: u32 = 9000;
 const LOG_PORT: u32 = 9001;
-const SUSPEND_PORT: u32 = 9002;
 const MTU: i32 = 1460;
 const BLKFLSBUF: libc::c_ulong = 0x1261;
 const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
@@ -74,7 +71,6 @@ pub fn run() -> Result<()> {
     let (output, host) = start_host(&options)?;
     thread::spawn(move || reap(host));
     thread::spawn(move || forward_logs(output));
-    thread::spawn(request_suspensions);
     while read_state().as_deref() != Some("parked") {
         thread::sleep(Duration::from_millis(5));
     }
@@ -166,7 +162,6 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
         ("DURABLE_ACTORS_GUEST_SLOT", "/slot"),
         ("DURABLE_ACTORS_SQLITE_SLOT_DIR", "/slot/active"),
         ("DURABLE_ACTORS_NODE_CACHE_URL", "http://127.0.0.1:7103/"),
-        ("DURABLE_ACTORS_SUSPEND_ON_IDLE", "1"),
         ("RUST_LOG", "warn,durable_actors=info"),
     ];
     if let Some(endpoint) = options.get("fc_otlp") {
@@ -273,32 +268,6 @@ fn forward_logs(output: impl Read + Send + 'static) {
     }
 }
 
-/// Asks the agent to snapshot the VM each time the host reports, in its ready file, that it went
-/// idle and released its actor.
-fn request_suspensions() {
-    let Ok(changes) = watch_ready_file() else {
-        eprintln!("init cannot watch the ready file; the VM will not suspend");
-        return;
-    };
-    let mut asked = false;
-    loop {
-        if read_state().as_deref() != Some("suspendable") {
-            asked = false;
-        } else if !asked {
-            // Set first: the snapshot may be taken the moment the agent reads the request.
-            asked = true;
-            let sent = connect_node(SUSPEND_PORT)
-                .and_then(|mut connection| Ok(connection.write_all(b"suspend\n")?));
-            if sent.is_err() {
-                asked = false;
-                thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-        }
-        let _ = changes.read_events();
-    }
-}
-
 fn watch_ready_file() -> Result<Inotify> {
     let changes = Inotify::init(InitFlags::IN_CLOEXEC)?;
     changes.add_watch(
@@ -361,13 +330,6 @@ fn handle(line: &str) -> Result<Value> {
         Some("clock") => {
             set_clock(&request)?;
             Ok(json!({}))
-        }
-        Some("wake") => {
-            set_clock_and_entropy(&request)?;
-            // The snapshot froze the host's last "suspendable"; its next idle writes it again. An
-            // in-place write keeps the file the host's, which it renames over in /tmp.
-            fs::write(READY, "resumed\n")?;
-            Ok(json!({"realtime_ns": now_ns()?}))
         }
         Some("status") => Ok(json!({"ready": read_state().as_deref() == Some("ready")})),
         op => bail!("unknown op {op:?}"),

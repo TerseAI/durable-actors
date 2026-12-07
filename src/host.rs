@@ -3,7 +3,6 @@ mod actor_host;
 mod assignment;
 mod config;
 pub(crate) mod data;
-mod frozen_connections;
 pub(crate) mod http;
 mod lease_maintenance;
 mod lifecycle;

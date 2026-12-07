@@ -46,31 +46,7 @@ pub(crate) struct HostStorage {
     fence: Mutex<LeaseFence>,
     lease: Mutex<Option<HostLease>>,
     renewal: tokio::sync::Mutex<()>,
-    credentials: Option<HostCredentials>,
-    /// The checkpoint this host sealed and released ownership with, kept while it is suspended.
-    sealed: Mutex<Option<SessionCheckpoint>>,
-    /// The session a suspended host resumed into, replacing the one it was assigned.
-    resumed: Mutex<Option<ResumedSession>>,
 }
-
-#[derive(Clone)]
-struct ResumedSession {
-    host: HostId,
-    session: String,
-    claim: ActorClaim,
-    base: Option<crate::storage::SnapshotRef>,
-}
-
-/// A suspended host was asked to resume with a claim whose base is not the checkpoint it sealed.
-#[derive(Debug)]
-pub(crate) struct StaleSuspension;
-
-impl std::fmt::Display for StaleSuspension {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("the claim's base is not the checkpoint this host sealed")
-    }
-}
-impl std::error::Error for StaleSuspension {}
 
 impl HostStorage {
     pub async fn new(
@@ -83,7 +59,6 @@ impl HostStorage {
         actor: ActorKey,
     ) -> Result<Self> {
         let credentials = HostCredentials::new(config.tokens, client.clone(), stop.clone());
-        let kept = credentials.clone();
         let mut forwarding = None;
         let (runtime, objects) = match config.bucket {
             crate::bucket::access::BucketLocation::Gcs { bucket, .. } => {
@@ -132,58 +107,7 @@ impl HostStorage {
             fence: Mutex::new(LeaseFence::default()),
             lease: Mutex::new(None),
             renewal: tokio::sync::Mutex::new(()),
-            credentials: Some(kept),
-            sealed: Mutex::new(None),
-            resumed: Mutex::new(None),
         })
-    }
-
-    /// Adopts the session a suspended host is resumed into, if its claim builds on exactly the
-    /// checkpoint the host sealed: the open database then holds the claim's base.
-    pub(super) fn resume(
-        &self,
-        claim: ActorClaim,
-        host: HostId,
-        session: String,
-        tokens: Option<StorageTokens>,
-    ) -> Result<()> {
-        let sealed = self.sealed.lock().unwrap().take();
-        let digest =
-            |base: Option<&crate::storage::SnapshotRef>| base.map(|base| base.digest.clone());
-        let matches = sealed.is_some_and(|sealed| {
-            digest(sealed.snapshot.as_ref()) == digest(claim.record.base.as_ref())
-        });
-        if !matches {
-            return Err(StaleSuspension.into());
-        }
-        if let Some(credentials) = &self.credentials {
-            *credentials.tokens.write().unwrap() = tokens;
-        }
-        *self.resumed.lock().unwrap() = Some(ResumedSession {
-            host,
-            session,
-            base: claim.record.base.clone(),
-            claim,
-        });
-        *self.fence.lock().unwrap() = LeaseFence::default();
-        *self.lease.lock().unwrap() = None;
-        self.base_due
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn identity(&self) -> (HostId, String) {
-        match &*self.resumed.lock().unwrap() {
-            Some(resumed) => (resumed.host.clone(), resumed.session.clone()),
-            None => (self.host.clone(), self.session.clone()),
-        }
-    }
-
-    fn claim(&self) -> Option<ActorClaim> {
-        match &*self.resumed.lock().unwrap() {
-            Some(resumed) => Some(resumed.claim.clone()),
-            None => self.claim.clone(),
-        }
     }
 
     async fn open_gcs(
@@ -285,12 +209,11 @@ impl HostStorage {
     pub(super) async fn finish(&self, deadline: tokio::time::Instant) -> Result<()> {
         let started = Instant::now();
         let actor = &self.actor;
-        let (host, session) = self.identity();
         let drain_deadline = deadline - Duration::from_secs(3);
         let completed = tokio::time::timeout_at(
             drain_deadline,
             self.runtime
-                .drain_activation(actor, &host, &session, drain_deadline),
+                .drain_activation(actor, &self.host, &self.session, drain_deadline),
         )
         .await
         .context("snapshot drain timed out")
@@ -311,14 +234,10 @@ impl HostStorage {
         let release_started = Instant::now();
         self.fence.lock().unwrap().fenced = true;
         // The ownership CAS prevents an in-flight renewal from reviving the released lease.
-        let released =
-            tokio::time::timeout_at(deadline, self.leases.release_lease(checkpoint.clone()))
-                .await
-                .context("ownership release timed out")
-                .and_then(|result| result);
-        if released.is_ok() {
-            *self.sealed.lock().unwrap() = checkpoint;
-        }
+        let released = tokio::time::timeout_at(deadline, self.leases.release_lease(checkpoint))
+            .await
+            .context("ownership release timed out")
+            .and_then(|result| result);
         tracing::info!(
             event = "host_storage_shutdown",
             sealed = sealed && released.is_ok(),
@@ -472,9 +391,8 @@ impl ActorStorage for HostStorage {
 #[async_trait]
 impl HostLeaseRegistry for HostStorage {
     async fn register(&self, request: &HostLeaseRequest) -> Result<HostLease> {
-        let (host, session) = self.identity();
         ensure!(
-            request.id == host && request.session_id == session,
+            request.id == self.host && request.session_id == self.session,
             "host lease scope mismatch"
         );
         let _renewal = self.renewal.lock().await;
@@ -509,9 +427,8 @@ impl HostLeaseRegistry for HostStorage {
         Ok(lease)
     }
     async fn unregister(&self, host: &HostId, session: &str) -> Result<()> {
-        let (current, current_session) = self.identity();
         ensure!(
-            *host == current && session == current_session,
+            *host == self.host && session == self.session,
             "host lease scope mismatch"
         );
         self.finish(tokio::time::Instant::now() + Duration::from_secs(25))
@@ -523,14 +440,9 @@ impl HostStorage {
     /// Starts the claimed session. When this node parked the database at the claim's base, the host
     /// reopens that file and needs neither the base's snapshot nor its checkpoint.
     async fn activate(&self) -> Result<HostLease> {
-        let claim = self.claim().context("ownership claim missing")?;
-        let claim = &claim;
-        let resumed = self.resumed.lock().unwrap().clone();
+        let claim = self.claim.as_ref().context("ownership claim missing")?;
         let cached = crate::bucket::CachedBase {
-            parked: match resumed {
-                Some(resumed) => resumed.base,
-                None => self.find_parked().await,
-            },
+            parked: self.find_parked().await,
         };
         let loaded = match self.runtime.adopt(claim, &cached).await {
             Ok(loaded) => loaded,
@@ -557,8 +469,7 @@ impl HostStorage {
     async fn find_parked(&self) -> Option<crate::storage::SnapshotRef> {
         let cache = self.node_cache.as_ref()?;
         cache.slot_database()?;
-        let claim = self.claim()?;
-        let base = claim.record.base.as_ref()?;
+        let base = self.claim.as_ref()?.record.base.as_ref()?;
         match cache.is_parked(&base.digest).await {
             Ok(parked) => parked.then(|| base.clone()),
             Err(error) => {

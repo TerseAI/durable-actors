@@ -26,7 +26,7 @@ const PREWARM_ATTEMPTS: u32 = 5;
 
 #[derive(Clone)]
 pub struct ControlPlaneClient {
-    client: Arc<RwLock<ActorControlPlaneServiceClient<Channel>>>,
+    client: ActorControlPlaneServiceClient<Channel>,
     authorization: Arc<RwLock<MetadataValue<tonic::metadata::Ascii>>>,
 }
 
@@ -214,8 +214,9 @@ impl ControlPlaneClient {
                     tracing::warn!(event = "control_plane_prewarm_retried", attempts, error = %error);
                 }
                 Err(error) => {
-                    return Err(anyhow::Error::new(error)
-                        .context("prewarm actor control-plane connection"));
+                    return Err(
+                        anyhow::Error::new(error).context("prewarm actor control-plane connection")
+                    );
                 }
             }
         };
@@ -234,30 +235,11 @@ impl ControlPlaneClient {
 
     fn from_channel(channel: Channel, token: &str) -> Result<Self> {
         Ok(Self {
-            client: Arc::new(RwLock::new(service_client(channel))),
+            client: ActorControlPlaneServiceClient::new(channel)
+                .max_decoding_message_size(MAX_CONTROL_PLANE_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_CONTROL_PLANE_MESSAGE_BYTES),
             authorization: Arc::new(RwLock::new(bearer_authorization(token)?)),
         })
-    }
-
-    /// Opens a new connection for every later command. A host resumed from a VM snapshot holds a
-    /// connection the snapshot froze, on a network path that no longer exists. The connection
-    /// opens now, while the host resumes, and replaces the lazy one once it is up.
-    pub(crate) fn reconnect(&self, endpoint: &str) -> Result<()> {
-        let endpoint = control_plane_endpoint(endpoint)?;
-        *self
-            .client
-            .write()
-            .map_err(|_| anyhow::anyhow!("actor control-plane client lock poisoned"))? =
-            service_client(endpoint.connect_lazy());
-        let client = self.client.clone();
-        tokio::spawn(async move {
-            if let Ok(channel) = endpoint.connect().await
-                && let Ok(mut current) = client.write()
-            {
-                *current = service_client(channel);
-            }
-        });
-        Ok(())
     }
 }
 
@@ -350,12 +332,9 @@ impl ControlPlaneClient {
                 .map_err(|_| anyhow::anyhow!("actor authorization lock poisoned"))?
                 .clone(),
         );
-        let mut client = self
+        let reply = self
             .client
-            .read()
-            .map_err(|_| anyhow::anyhow!("actor control-plane client lock poisoned"))?
-            .clone();
-        let reply = client
+            .clone()
             .execute(request)
             .await
             .context("execute actor control-plane command")?
@@ -363,7 +342,7 @@ impl ControlPlaneClient {
         decode_reply(reply).context("decode actor control-plane reply")
     }
 
-    pub(crate) fn replace_token(&self, token: &str) -> Result<()> {
+    fn replace_token(&self, token: &str) -> Result<()> {
         *self
             .authorization
             .write()
@@ -371,12 +350,6 @@ impl ControlPlaneClient {
             bearer_authorization(token)?;
         Ok(())
     }
-}
-
-fn service_client(channel: Channel) -> ActorControlPlaneServiceClient<Channel> {
-    ActorControlPlaneServiceClient::new(channel)
-        .max_decoding_message_size(MAX_CONTROL_PLANE_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_CONTROL_PLANE_MESSAGE_BYTES)
 }
 
 fn control_plane_endpoint(endpoint: &str) -> Result<Endpoint> {

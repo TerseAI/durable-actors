@@ -8,17 +8,9 @@ async fn assignment_is_authenticated_single_use_and_waits_for_readiness() -> any
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/assign", listener.local_addr()?);
         let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                router(
-                    "secret".into(),
-                    send,
-                    Default::default(),
-                    Default::default(),
-                ),
-            )
-            .await
-            .unwrap();
+            axum::serve(listener, router("secret".into(), send))
+                .await
+                .unwrap();
         });
         let client = reqwest::Client::new();
         let health = client
@@ -112,17 +104,9 @@ async fn failed_initialization_never_reports_ready() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/assign", listener.local_addr()?);
     let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router(
-                "secret".into(),
-                send,
-                Default::default(),
-                Default::default(),
-            ),
-        )
-        .await
-        .unwrap();
+        axum::serve(listener, router("secret".into(), send))
+            .await
+            .unwrap();
     });
     let request = reqwest::Client::new()
         .post(url)

@@ -26,7 +26,6 @@ async fn admitted_requests_prevent_idle_host_shutdown() -> Result<()> {
         &mut lease,
         &mut status,
         Duration::from_millis(100),
-        None,
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(150), stopped.as_mut())
@@ -57,7 +56,6 @@ async fn failed_activation_stops_a_busy_host() -> Result<()> {
         &mut lease,
         &mut status,
         Duration::from_millis(10),
-        None,
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(50), stopped.as_mut())
@@ -93,7 +91,6 @@ async fn an_executor_that_stopped_the_host_is_not_awaited_again() -> Result<()> 
         &mut lease,
         &mut status,
         Duration::from_secs(60),
-        None,
     )
     .await?;
 

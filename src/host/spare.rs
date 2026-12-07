@@ -1,9 +1,4 @@
-use std::{
-    future::Future,
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{future::Future, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use tokio::net::TcpListener;
@@ -24,7 +19,6 @@ pub(super) struct WarmHost {
     pub control_plane: Option<WarmControlPlane>,
     pub node_cache: Option<crate::node_cache::NodeCacheConnection>,
     pub replication: Arc<dyn Replicator>,
-    pub suspension: Option<super::process::Suspension>,
 }
 
 pub(super) struct WarmControlPlane {
@@ -39,7 +33,7 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
         .unwrap_or_else(|_| "/tmp/durable-actors-executor.sock".into());
     let control_bind =
         std::env::var("DURABLE_ACTORS_SPARE_BIND").unwrap_or_else(|_| "0.0.0.0:7102".into());
-    let control = TcpListener::bind(&control_bind).await?;
+    let control = TcpListener::bind(control_bind).await?;
     let ready = std::env::var("DURABLE_ACTORS_SPARE_READY_FILE")
         .unwrap_or_else(|_| "/tmp/durable-actors-spare-ready".into());
     let bind = std::env::var("DURABLE_ACTORS_HOST_BIND").unwrap_or_else(|_| "0.0.0.0:7101".into());
@@ -55,26 +49,14 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     };
     ensure!(token.len() >= 32, "spare token is too short");
     let (send, receive) = tokio::sync::oneshot::channel();
-    let resume = super::assignment::ResumeSlot::default();
-    let evict = Arc::new(tokio::sync::Notify::new());
-    let suspension = std::env::var("DURABLE_ACTORS_SUSPEND_ON_IDLE")
-        .is_ok_and(|value| value == "1")
-        .then(|| super::process::Suspension {
-            resume: resume.clone(),
-            ready_file: ready.clone().into(),
-            runtime,
-            reconnect: Arc::default(),
-            reconnected: Arc::default(),
-            evict: evict.clone(),
-            guest_keys: guest_keys.clone(),
-        });
     let stop = tokio_util::sync::CancellationToken::new();
     let stop_guard = stop.clone().drop_guard();
-    let router = super::assignment::router(token, send, resume, evict);
-    let cycle = suspension
-        .as_ref()
-        .map(|suspension| (suspension.reconnect.clone(), suspension.reconnected.clone()));
-    let mut server = tokio::spawn(serve_control(control, control_bind, router, stop, cycle));
+    let mut server = tokio::spawn(async move {
+        let router = super::assignment::router(token, send);
+        axum::serve(crate::entrypoint::accept_options(control), router)
+            .with_graceful_shutdown(stop.cancelled_owned())
+            .await
+    });
     tokio::fs::write(&ready, b"ready\n").await?;
     tokio::pin!(shutdown);
     let assigned = tokio::select! {
@@ -110,7 +92,6 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
                 control_plane,
                 node_cache,
                 replication,
-                suspension,
             };
             let timings = timings.configuration_loaded();
             serve_assigned_host(config, timings, Some(warm), shutdown).await
@@ -124,39 +105,6 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     drop(stop_guard);
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     result
-}
-
-/// Serves the spare's control routes. Before its VM is snapshotted, a suspending host has the
-/// server close every connection, so the control plane never reuses one that the snapshot froze.
-async fn serve_control(
-    mut listener: TcpListener,
-    bind: String,
-    router: axum::Router,
-    stop: tokio_util::sync::CancellationToken,
-    cycle: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
-) -> std::io::Result<()> {
-    loop {
-        let requested = cycle.as_ref().map(|(reconnect, _)| reconnect.clone());
-        let reconnect = async move {
-            match requested {
-                Some(reconnect) => reconnect.notified().await,
-                None => std::future::pending().await,
-            }
-        };
-        let stopping = stop.clone();
-        axum::serve(crate::entrypoint::accept_options(listener), router.clone())
-            .with_graceful_shutdown(async move {
-                tokio::select! { () = stopping.cancelled() => {}, () = reconnect => {} }
-            })
-            .await?;
-        if stop.is_cancelled() {
-            return Ok(());
-        }
-        listener = TcpListener::bind(&bind).await?;
-        if let Some((_, reconnected)) = &cycle {
-            reconnected.notify_one();
-        }
-    }
 }
 
 type Warmed = (
@@ -247,7 +195,14 @@ async fn warm_across_snapshot(
         cache_ms,
         duration_ms = ms(resumed)
     );
-    Ok((executor, storage, Some(control_plane?), node_cache, keys, token))
+    Ok((
+        executor,
+        storage,
+        Some(control_plane?),
+        node_cache,
+        keys,
+        token,
+    ))
 }
 
 /// A host in its own VM keeps its database on the VM's slot disk, beside the node cache that serves
@@ -291,7 +246,7 @@ async fn prewarm_control_plane(url: Option<String>) -> Result<WarmControlPlane> 
     Ok(WarmControlPlane { url, client })
 }
 
-pub(super) fn assigned_config(
+fn assigned_config(
     environment: &std::collections::HashMap<String, String>,
     runtime: crate::bundle::ActorRuntime,
 ) -> Result<ActorHostConfig> {

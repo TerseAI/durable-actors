@@ -372,43 +372,6 @@ impl DatabaseSession {
             .map(Some)
     }
 
-    pub(super) async fn pause(&mut self) -> Result<()> {
-        match self.cached_state.as_mut() {
-            Some(cached) => cached.sqlite.pause().await,
-            None => Ok(()),
-        }
-    }
-
-    /// Moves the resident database into the session its suspended host resumed into, which starts
-    /// at the state the database already holds.
-    pub(super) async fn rebind(&mut self) -> Result<()> {
-        let activation = self.storage.acquire_actor().await?;
-        let cached = self
-            .cached_state
-            .as_mut()
-            .context("suspended host has no resident database")?;
-        ensure!(
-            cached.pending.is_none() && cached.state_version == activation.state_version,
-            "resident database is not at the resumed state"
-        );
-        let parent = match &cached.snapshot {
-            Some(head) => self.storage.resume_parent(head)?,
-            None => None,
-        };
-        cached
-            .sqlite
-            .restart(self.storage.full_snapshots(), parent.is_some())
-            .await?;
-        cached.synced = cached.sqlite.txid();
-        cached.published = Some(cached.synced);
-        cached.sqlite_head = parent.filter(|_| cached.synced > 0);
-        cached.owner_epoch = activation.owner_epoch;
-        cached.next_write = None;
-        self.prepared_activation = None;
-        self.activation = Some(activation);
-        Ok(())
-    }
-
     pub(super) fn reset(&mut self) {
         self.cached_state = None;
         self.prepared_activation = None;

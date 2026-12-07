@@ -218,28 +218,6 @@ impl HostDatabase {
             .context("database service stopped during hydration")?
     }
 
-    pub(super) async fn rebind(&self) -> Result<()> {
-        let (reply, result) = oneshot::channel();
-        self.send(Command::Rebind { reply }).await?;
-        result
-            .await
-            .context("database service stopped while resuming")?
-    }
-
-    /// Best effort: a capture left running is paused when its host resumes.
-    pub(super) async fn pause(&self) {
-        let (reply, result) = oneshot::channel();
-        let paused = match self.send(Command::Pause { reply }).await {
-            Ok(()) => result
-                .await
-                .context("database service stopped while pausing"),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = paused.and_then(|result| result) {
-            tracing::warn!(error = %format!("{error:#}"), "database capture not paused");
-        }
-    }
-
     pub(super) async fn reset(&self) -> Result<()> {
         let (reply, result) = oneshot::channel();
         self.send(Command::Reset { reply }).await?;
@@ -458,12 +436,6 @@ enum Command {
     Reset {
         reply: oneshot::Sender<()>,
     },
-    Rebind {
-        reply: oneshot::Sender<Result<()>>,
-    },
-    Pause {
-        reply: oneshot::Sender<Result<()>>,
-    },
     Park {
         reply: oneshot::Sender<Result<Option<crate::node_cache::SlotFile>>>,
     },
@@ -541,12 +513,6 @@ impl DatabaseService {
             Command::Reset { reply } => {
                 self.session.reset();
                 let _ = reply.send(());
-            }
-            Command::Rebind { reply } => {
-                let _ = reply.send(self.session.rebind().await);
-            }
-            Command::Pause { reply } => {
-                let _ = reply.send(self.session.pause().await);
             }
             Command::Park { reply } => {
                 let _ = reply.send(self.session.park().await);
