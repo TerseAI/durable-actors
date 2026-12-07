@@ -441,9 +441,15 @@ impl HostStorage {
     /// reopens that file and needs neither the base's snapshot nor its checkpoint.
     async fn activate(&self) -> Result<HostLease> {
         let claim = self.claim.as_ref().context("ownership claim missing")?;
+        let started = Instant::now();
         let cached = crate::bucket::CachedBase {
             parked: self.find_parked().await,
         };
+        tracing::info!(
+            event = "parked_database_checked",
+            parked = cached.parked.is_some(),
+            duration_ms = started.elapsed().as_secs_f64() * 1000.0
+        );
         let loaded = match self.runtime.adopt(claim, &cached).await {
             Ok(loaded) => loaded,
             Err(error) => {

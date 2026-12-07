@@ -320,6 +320,7 @@ async fn prepare_actor_host(
     let stop = CancellationToken::new();
     let credentials = stop.clone().drop_guard();
     let assignment = &config.assignment;
+    let storage_opened = Instant::now();
     let storage = Arc::new(
         super::storage::HostStorage::new(
             config.storage.clone(),
@@ -333,6 +334,10 @@ async fn prepare_actor_host(
         .await?
         .with_claim(assignment.claim.clone())
         .with_node_cache(node_cache.clone()),
+    );
+    tracing::info!(
+        event = "host_storage_opened",
+        duration_ms = storage_opened.elapsed().as_secs_f64() * 1000.0
     );
     if !assignment.claim.is_new() {
         prepare_slot(storage.as_ref(), node_cache.as_ref());

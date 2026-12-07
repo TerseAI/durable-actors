@@ -151,7 +151,7 @@ impl Vms {
         }
         tokio::spawn(self.disks.clone().restock());
         self.templates
-            .get(&self.config, VmShape::of(&self.config.default_resources))
+            .get(&self.config, self.shape(&self.config.default_resources))
             .await?;
         Ok(())
     }
@@ -167,7 +167,7 @@ impl Vms {
     }
 
     pub async fn create(self: &Arc<Self>, request: CreateVm) -> Result<SpareHandle, CreateError> {
-        let shape = VmShape::of(&request.resources);
+        let shape = self.shape(&request.resources);
         let (slot, warm) = self.reserve(&request, shape)?;
         let started = Instant::now();
         match self.start(&request, shape, slot, warm).await {
@@ -214,6 +214,10 @@ impl Vms {
                 }
             }
         }
+    }
+
+    fn shape(&self, resources: &crate::sandbox::ResourceLimits) -> VmShape {
+        VmShape::of(resources).uncapped(resources, self.config.uncapped_vcpus)
     }
 
     fn reserve(

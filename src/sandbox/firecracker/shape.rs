@@ -28,6 +28,15 @@ impl VmShape {
         }
     }
 
+    /// An actor with no CPU limit uses what the node has free, so its VM gets `vcpus` of the
+    /// node's.
+    pub fn uncapped(mut self, resources: &ResourceLimits, vcpus: u32) -> Self {
+        if resources.cpu_limit_millis.is_none() {
+            self.vcpus = self.vcpus.max(vcpus);
+        }
+        self
+    }
+
     /// Names the shape's template directory.
     pub fn key(self) -> String {
         format!("v{}-m{}", self.vcpus, self.memory_mib)

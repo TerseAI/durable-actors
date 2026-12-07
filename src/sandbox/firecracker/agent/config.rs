@@ -26,6 +26,8 @@ pub(super) struct AgentConfig {
     pub huge_pages: bool,
     /// With huge pages, loads all of a restored VM's memory behind it, not only what it asks for.
     pub preload_memory: bool,
+    /// The vCPUs of a VM whose actor has no CPU limit.
+    pub uncapped_vcpus: u32,
     pub ready_timeout: Duration,
     pub parked_retention: Duration,
     /// Parked databases are evicted, oldest first, above this share of the disk.
@@ -85,6 +87,10 @@ impl AgentConfig {
             numa_pin: or("FC_AGENT_NUMA_PIN", "0") == "1",
             huge_pages: or("FC_AGENT_HUGE_PAGES", "0") == "1",
             preload_memory: or("FC_AGENT_PRELOAD_MEMORY", "1") == "1",
+            uncapped_vcpus: match std::env::var("FC_AGENT_UNCAPPED_VCPUS") {
+                Ok(vcpus) => vcpus.parse()?,
+                Err(_) => node_vcpus()?,
+            },
             ready_timeout: Duration::from_millis(or("FC_AGENT_READY_TIMEOUT_MS", "60000").parse()?),
             parked_retention: Duration::from_secs(
                 or("FC_AGENT_PARKED_RETENTION_SECONDS", "259200").parse()?,
@@ -142,4 +148,9 @@ impl AgentConfig {
     pub fn stock(&self) -> PathBuf {
         self.directory.join("stock")
     }
+}
+
+/// Firecracker runs at most 32 vCPUs in a VM.
+fn node_vcpus() -> Result<u32> {
+    Ok((std::thread::available_parallelism()?.get() as u32).min(32))
 }

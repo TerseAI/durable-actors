@@ -32,3 +32,11 @@ fn cpu_rounds_up_to_whole_vcpus_from_the_limit_when_one_is_set() {
 fn memory_rounds_up_to_the_next_step() {
     assert_eq!(VmShape::of(&resources(250, None, 1000)).memory_mib, 1152);
 }
+
+#[test]
+fn only_an_actor_without_a_cpu_limit_gets_the_nodes_vcpus() {
+    let unlimited = resources(250, None, 256);
+    assert_eq!(VmShape::of(&unlimited).uncapped(&unlimited, 16).vcpus, 16);
+    let limited = resources(250, Some(500), 256);
+    assert_eq!(VmShape::of(&limited).uncapped(&limited, 16).vcpus, 1);
+}

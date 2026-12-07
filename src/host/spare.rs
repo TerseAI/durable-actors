@@ -45,13 +45,12 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     let runtime = executor_runtime(None, configured_runtime.as_deref())?;
     let mut javascript = spawn_executor_process(true, &mut ipc, runtime)?;
     let resumes = std::env::var_os("DURABLE_ACTORS_SPARE_RESUME_FILE");
-    let (executor, storage, control_plane, node_cache, guest_keys, token, prepared) = match resumes
-    {
+    let (executor, storage, mut connections, node_cache, token, prepared) = match resumes {
         Some(resume) => warm_across_snapshot(ipc, &ready, resume.into()).await?,
         None => warm(ipc).await?,
     };
     ensure!(token.len() >= 32, "spare token is too short");
-    let (send, receive) = tokio::sync::oneshot::channel();
+    let (send, mut receive) = tokio::sync::oneshot::channel();
     let stop = tokio_util::sync::CancellationToken::new();
     let stop_guard = stop.clone().drop_guard();
     let mut server = tokio::spawn(async move {
@@ -62,19 +61,36 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     });
     tokio::fs::write(&ready, b"ready\n").await?;
     tokio::pin!(shutdown);
-    let assigned = tokio::select! {
-        value = receive => value?,
-        result = &mut server => anyhow::bail!("spare assignment server stopped: {result:?}"),
-        status = javascript.wait() => anyhow::bail!("generic actor executor exited: {}", status?),
-        () = &mut shutdown => return Ok(()),
-        () = storage.keep_warm() => unreachable!("storage warmup stopped"),
-        () = async {
-            match &node_cache {
-                Some(cache) => cache.keep_warm().await,
-                None => std::future::pending().await,
+    let assigned = {
+        let reconnecting = reconnect(node_cache.as_ref());
+        tokio::pin!(reconnecting);
+        let assigned = loop {
+            tokio::select! {
+                value = &mut receive => break value?,
+                opened = &mut reconnecting, if connections.is_none() => connections = Some(opened?),
+                result = &mut server => anyhow::bail!("spare assignment server stopped: {result:?}"),
+                status = javascript.wait() => anyhow::bail!("generic actor executor exited: {}", status?),
+                () = &mut shutdown => return Ok(()),
+                () = storage.keep_warm() => unreachable!("storage warmup stopped"),
+                () = async {
+                    match &node_cache {
+                        Some(cache) => cache.keep_warm().await,
+                        None => std::future::pending().await,
+                    }
+                } => unreachable!("node cache warmup stopped"),
             }
-        } => unreachable!("node cache warmup stopped"),
+        };
+        let awaited = std::time::Instant::now();
+        if connections.is_none() {
+            connections = Some(reconnecting.await?);
+            tracing::info!(
+                event = "spare_connections_awaited",
+                duration_ms = awaited.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        assigned
     };
+    let (control_plane, guest_keys) = connections.context("spare connections missing")?;
     tokio::fs::remove_file(&ready).await?;
     let timings = HostStartupTimings::start();
     let configured = assigned_config(&assigned.environment, runtime).and_then(|config| {
@@ -111,12 +127,17 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     result
 }
 
+/// `None` while a restored VM's are still opening.
+type Connections = (
+    Option<WarmControlPlane>,
+    Option<crate::node_cache::GuestSlotKeys>,
+);
+
 type Warmed = (
     WarmExecutor,
     WarmStorage,
-    Option<WarmControlPlane>,
+    Option<Connections>,
     Option<crate::node_cache::NodeCacheConnection>,
-    Option<crate::node_cache::GuestSlotKeys>,
     String,
     Option<String>,
 );
@@ -141,9 +162,8 @@ async fn warm(ipc: ActorExecutorListener) -> Result<Warmed> {
     Ok((
         executor,
         storage,
-        Some(control_plane?),
+        Some((Some(control_plane?), None)),
         node_cache?,
-        None,
         token,
         None,
     ))
@@ -151,7 +171,8 @@ async fn warm(ipc: ActorExecutorListener) -> Result<Warmed> {
 
 /// A spare inside a VM template warms what survives a restore, writes `parked` to its ready file
 /// and waits for the snapshot. Each VM restored from a template gets its own token in `resume`,
-/// and only then opens connections, which a snapshot can't carry.
+/// and only then opens connections, which a snapshot can't carry: [`reconnect`] does while the
+/// spare already takes its assignment.
 async fn warm_across_snapshot(
     ipc: ActorExecutorListener,
     ready: &str,
@@ -168,6 +189,12 @@ async fn warm_across_snapshot(
     let (token, prepared) = wait_for_token(&resume, &mut executor, ready).await?;
     // A resumed clone reports ready before its first storage connection, which takes longer.
     storage.preconnect_in_background();
+    Ok((executor, storage, None, node_cache, token, prepared))
+}
+
+async fn reconnect(
+    node_cache: Option<&crate::node_cache::NodeCacheConnection>,
+) -> Result<Connections> {
     let resumed = std::time::Instant::now();
     let ms = |since: std::time::Instant| since.elapsed().as_secs_f64() * 1000.0;
     let (control_plane, cache) = tokio::join!(
@@ -178,14 +205,14 @@ async fn warm_across_snapshot(
         },
         async {
             let code = async {
-                if let Some(cache) = &node_cache {
+                if let Some(cache) = node_cache {
                     cache.preconnect_code().await;
                 }
             };
             let (slot, ()) = tokio::join!(serve_guest_slot(), code);
             let (keys, mount_ms) = slot?;
             let slot_ms = ms(resumed);
-            if let Some(cache) = &node_cache {
+            if let Some(cache) = node_cache {
                 cache.preconnect().await;
             }
             anyhow::Ok((keys, mount_ms, slot_ms, ms(resumed)))
@@ -201,15 +228,7 @@ async fn warm_across_snapshot(
         cache_ms,
         duration_ms = ms(resumed)
     );
-    Ok((
-        executor,
-        storage,
-        Some(control_plane?),
-        node_cache,
-        keys,
-        token,
-        prepared,
-    ))
+    Ok((Some(control_plane?), keys))
 }
 
 /// A host in its own VM keeps its database on the VM's slot disk, beside the node cache that serves
@@ -221,8 +240,9 @@ async fn serve_guest_slot() -> Result<(Option<crate::node_cache::GuestSlotKeys>,
         return Ok((None, 0.0));
     };
     if let Some(mounted) = std::env::var_os("DURABLE_ACTORS_GUEST_SLOT_MOUNTED") {
+        let mut arrivals = FileArrivals::watch(Path::new(&mounted))?;
         while !tokio::fs::try_exists(&mounted).await? {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            arrivals.next().await;
         }
     }
     let mount_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -239,6 +259,7 @@ async fn wait_for_token(
 ) -> Result<(String, Option<String>)> {
     let prepare = std::env::var_os("DURABLE_ACTORS_SPARE_PREPARE_FILE");
     let mut prepared = None;
+    let mut arrivals = FileArrivals::watch(resume)?;
     loop {
         if let Some(token) = read_if_present(resume).await? {
             return Ok((token.trim().to_owned(), prepared));
@@ -250,7 +271,7 @@ async fn wait_for_token(
             tokio::fs::remove_file(path).await?;
             tokio::fs::write(ready, b"prepared\n").await?;
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        arrivals.next().await;
     }
 }
 
@@ -277,6 +298,41 @@ async fn install_prepared(code: &str, executor: &mut WarmExecutor) -> Result<Str
         .prepare(&format!("/customer/{}", bundle.entrypoint()?))
         .await?;
     Ok(bundle.key())
+}
+
+/// Files init leaves beside `path`: the spare is woken by the files themselves and polls only as
+/// a fallback.
+struct FileArrivals(tokio::sync::mpsc::UnboundedReceiver<()>);
+
+impl FileArrivals {
+    fn watch(path: &Path) -> Result<Self> {
+        let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
+        #[cfg(target_os = "linux")]
+        {
+            use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+            let directory = path.parent().context("watched file has no directory")?;
+            let changes = Inotify::init(InitFlags::IN_CLOEXEC)?;
+            changes.add_watch(
+                directory,
+                AddWatchFlags::IN_MOVED_TO | AddWatchFlags::IN_CLOSE_WRITE,
+            )?;
+            std::thread::spawn(
+                move || {
+                    while changes.read_events().is_ok() && arrived.send(()).is_ok() {}
+                },
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (path, arrived);
+        Ok(Self(arrivals))
+    }
+
+    async fn next(&mut self) {
+        // Without a watcher this is the poll it replaces.
+        if let Ok(None) = tokio::time::timeout(Duration::from_millis(20), self.0.recv()).await {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
 }
 
 async fn read_if_present(path: &std::path::Path) -> Result<Option<String>> {
