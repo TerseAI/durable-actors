@@ -535,8 +535,10 @@ fn firecracker_config(
             .map_or(Ok(default), |value| value.parse())
             .with_context(|| format!("{name} must be an integer"))
     };
+    let namespace = required(get, "DURABLE_ACTORS_FIRECRACKER_NAMESPACE")?;
     Ok(crate::sandbox::firecracker::FirecrackerConfig {
-        namespace: required(get, "DURABLE_ACTORS_FIRECRACKER_NAMESPACE")?,
+        capacity: firecracker_capacity(get, &namespace)?,
+        namespace,
         agent_selector: required(get, "DURABLE_ACTORS_FIRECRACKER_AGENT_SELECTOR")?,
         agent_port: number(
             get("DURABLE_ACTORS_FIRECRACKER_AGENT_PORT"),
@@ -545,6 +547,33 @@ fn firecracker_config(
         )? as u16,
         agent_token: required(get, "DURABLE_ACTORS_FIRECRACKER_AGENT_TOKEN")?,
     })
+}
+
+/// The node pool is sized only where its placeholder Deployment is named.
+fn firecracker_capacity(
+    get: &mut impl FnMut(&str) -> Option<String>,
+    namespace: &str,
+) -> Result<Option<crate::sandbox::firecracker::capacity::CapacityConfig>> {
+    use crate::sandbox::firecracker::capacity::{CapacityConfig, Limits};
+    let Some(deployment) = get("DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_DEPLOYMENT")
+        .filter(|deployment| !deployment.is_empty())
+    else {
+        return Ok(None);
+    };
+    let limits = Limits {
+        min_nodes: pool_number(get, "DURABLE_ACTORS_FIRECRACKER_MIN_NODES", 2, 1, 1000)?,
+        max_nodes: pool_number(get, "DURABLE_ACTORS_FIRECRACKER_MAX_NODES", 24, 1, 1000)?,
+    };
+    ensure!(
+        limits.min_nodes <= limits.max_nodes,
+        "DURABLE_ACTORS_FIRECRACKER_MIN_NODES must not exceed DURABLE_ACTORS_FIRECRACKER_MAX_NODES"
+    );
+    Ok(Some(CapacityConfig {
+        namespace: get("DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_NAMESPACE")
+            .unwrap_or_else(|| namespace.into()),
+        deployment,
+        limits,
+    }))
 }
 
 /// Runs the one replica that fills, trims and cleans up the warm pool for every serving replica.
@@ -596,6 +625,12 @@ pub async fn serve_pool_manager(
         .await
         .context("bind durable-actors pool manager")?;
     let housekeeping = tokio::spawn(pool.run(registry, stop.clone()));
+    if let SandboxBackend::Firecracker(firecracker) = &config.sandbox_provider.backend {
+        tokio::spawn(crate::sandbox::firecracker::capacity::run(
+            firecracker.clone(),
+            stop.clone(),
+        ));
+    }
     let sweep = history_sweep(&config.storage, &database, stop.clone())?;
     info!(bind = %config.bind, "durable-actors pool manager is ready");
     axum::serve(listener, routes)

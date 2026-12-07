@@ -95,6 +95,11 @@ pub(super) struct ParkedImage {
     pub bytes: u64,
 }
 
+/// The bytes the parked actors under `directory` hold on disk.
+pub(super) fn held_bytes(directory: &Path) -> Result<u64> {
+    Ok(actors(directory)?.iter().map(|actor| actor.bytes).sum())
+}
+
 /// Each parked actor's directory, its last park time and the bytes its files hold on disk.
 fn actors(directory: &Path) -> Result<Vec<ParkedImage>> {
     let Ok(entries) = std::fs::read_dir(directory) else {
