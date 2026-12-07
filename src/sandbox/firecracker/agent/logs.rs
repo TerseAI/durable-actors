@@ -3,11 +3,14 @@
 //! serial console, when the guest has one, carries the kernel's lines. Init names why the guest
 //! stopped on both.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
-    net::UnixListener,
+    net::{UnixListener, UnixStream},
     process::Child,
 };
 
@@ -20,6 +23,10 @@ use crate::actor::ActorKey;
 /// growing the agent's buffer.
 const MAX_LINE: u64 = 1 << 20;
 const MAX_CONNECTIONS: usize = 8;
+/// What the agent prints of one VM's lines, so no guest fills the node's log pipeline.
+const LINES_PER_SECOND: u32 = 2_000;
+/// A connection that stops in the middle of a line holds one of the VM's few and its buffer.
+const PARTIAL_LINE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What the guest's init printed last before it powered off, as `FC_EXIT <reason>`.
 #[derive(Clone, Default)]
@@ -65,27 +72,94 @@ pub(super) fn relay_host_logs(
     // Firecracker connects as the VM's user.
     jail.give(&name)?;
     let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let relay = Relay {
+        sandbox: source
+            .as_ref()
+            .map_or_else(|| jail.id.clone(), |source| source.sandbox.clone()),
+        source,
+        note,
+        limit: Arc::new(Mutex::new(LineLimit::starting(Instant::now()))),
+    };
     Ok(tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             // Each connection buffers up to a line, and any guest process can open one.
             let Ok(connection) = connections.clone().try_acquire_owned() else {
                 continue;
             };
-            let (note, source) = (note.clone(), source.clone());
+            let relay = relay.clone();
             tokio::spawn(async move {
                 let _connection = connection;
-                let mut reader = BufReader::new(stream);
-                while let Some(line) = next_line(&mut reader).await {
-                    match line.trim().strip_prefix("FC_EXIT ") {
-                        Some(reason) => *note.0.lock().unwrap() = Some(reason.trim().to_owned()),
-                        None => {
-                            println!("{}", tagged(source.as_ref(), line.trim_end_matches('\n')))
-                        }
-                    }
-                }
+                relay.print(stream).await;
             });
         }
     }))
+}
+
+/// What the log connections of one VM share.
+#[derive(Clone)]
+struct Relay {
+    sandbox: String,
+    source: Option<LogSource>,
+    note: ExitNote,
+    limit: Arc<Mutex<LineLimit>>,
+}
+
+impl Relay {
+    async fn print(&self, stream: UnixStream) {
+        let mut reader = BufReader::new(stream);
+        while let Some(line) = next_log_line(&mut reader).await {
+            match line.trim().strip_prefix("FC_EXIT ") {
+                Some(reason) => *self.note.0.lock().unwrap() = Some(reason.trim().to_owned()),
+                None => self.print_line(line.trim_end_matches('\n')),
+            }
+        }
+    }
+
+    fn print_line(&self, line: &str) {
+        let mut limit = self.limit.lock().unwrap();
+        if let Some(dropped) = limit.dropped_before(Instant::now()) {
+            tracing::warn!(event = "firecracker_logs_dropped", sandbox_id = %self.sandbox, dropped);
+        }
+        if limit.admits() {
+            println!("{}", tagged(self.source.as_ref(), line));
+        }
+    }
+}
+
+/// One VM's allowance of [`LINES_PER_SECOND`], refilled every second.
+struct LineLimit {
+    second: Instant,
+    printed: u32,
+    dropped: u64,
+}
+
+impl LineLimit {
+    fn starting(now: Instant) -> Self {
+        Self {
+            second: now,
+            printed: 0,
+            dropped: 0,
+        }
+    }
+
+    /// Starts a new second once the last is over, and returns the lines that one lost, if any.
+    fn dropped_before(&mut self, now: Instant) -> Option<u64> {
+        if now.duration_since(self.second) < Duration::from_secs(1) {
+            return None;
+        }
+        let dropped = self.dropped;
+        *self = Self::starting(now);
+        (dropped > 0).then_some(dropped)
+    }
+
+    fn admits(&mut self) -> bool {
+        let admitted = self.printed < LINES_PER_SECOND;
+        match admitted {
+            true => self.printed += 1,
+            false => self.dropped += 1,
+        }
+        admitted
+    }
 }
 
 /// A template's VM has no actor yet, and its lines go out as they came.
@@ -121,6 +195,16 @@ impl LogSource {
         }
         Value::Object(event).to_string()
     }
+}
+
+/// The connection's next line, or none once it closed or stopped in the middle of one.
+async fn next_log_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
+    if reader.fill_buf().await.ok()?.is_empty() {
+        return None;
+    }
+    tokio::time::timeout(PARTIAL_LINE_TIMEOUT, next_line(reader))
+        .await
+        .ok()?
 }
 
 async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {

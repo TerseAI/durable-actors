@@ -2,12 +2,16 @@
 //! socket and the guest init's vsock port.
 
 use std::{
+    fs::File,
+    io,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use nix::libc;
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -248,6 +252,31 @@ impl Jail {
             .ancestors()
             .nth(3)
             .expect("a jail root is <base>/firecracker/<id>/root")
+    }
+}
+
+/// Moves a file a VM wrote out of its jail to `to`, as the agent's own and read-only: it is
+/// linked into other jails, whose VMs must not be able to change it.
+pub(super) async fn publish(from: PathBuf, to: PathBuf) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let file = open_guest_file(&from)?;
+        std::os::unix::fs::fchown(&file, Some(0), Some(0))?;
+        file.set_permissions(PermissionsExt::from_mode(0o444))?;
+        Ok(std::fs::rename(from, to)?)
+    })
+    .await?
+}
+
+/// Opens a file in a jail whose VM has run. The VM's user owns the directory and could have left
+/// a link or a pipe under the name, which is refused.
+pub(super) fn open_guest_file(path: &Path) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    match file.metadata()?.is_file() {
+        true => Ok(file),
+        false => Err(io::Error::other("not a regular file")),
     }
 }
 

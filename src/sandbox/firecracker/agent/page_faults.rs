@@ -11,6 +11,10 @@ use tokio::sync::oneshot;
 use super::jail::Jail;
 
 pub(super) const SOCKET: &str = "uffd.sock";
+/// Every VM of a snapshot is given the recorded pages before it runs, so the one that records
+/// them cannot make that all of its memory.
+#[cfg(any(target_os = "linux", test))]
+const MAX_HOT_BYTES: u64 = 256 << 20;
 
 pub(super) struct Loading {
     /// Copy the whole file in the background.
@@ -31,6 +35,24 @@ pub(super) fn serve(jail: &Jail, loading: Loading) -> Result<oneshot::Receiver<(
         jail.id,
         loading.preload
     )
+}
+
+/// File offsets of the pages a guest waited on first, up to [`MAX_HOT_BYTES`] of them.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct HotPages {
+    offsets: Vec<u64>,
+    bytes: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl HotPages {
+    fn add(&mut self, offset: u64, page_bytes: u64) {
+        if self.bytes + page_bytes <= MAX_HOT_BYTES {
+            self.offsets.push(offset);
+            self.bytes += page_bytes;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -61,7 +83,7 @@ mod linux {
 
     use tokio::sync::oneshot;
 
-    use super::{Jail, Loading, SOCKET};
+    use super::{HotPages, Jail, Loading, SOCKET};
 
     const CONNECT_TIMEOUT_MS: u16 = 30_000;
     const UFFDIO_COPY: libc::c_ulong = 0xC028_AA03;
@@ -102,7 +124,7 @@ mod linux {
             uffd,
             regions,
             memory,
-            waited_on: Mutex::new(recording.then(Vec::new)),
+            waited_on: Mutex::new(recording.then(HotPages::default)),
         });
         let background = guest.clone();
         let vm = vm.to_owned();
@@ -169,8 +191,8 @@ mod linux {
         uffd: OwnedFd,
         regions: Vec<Region>,
         memory: File,
-        /// File offsets of the pages the guest waited on, while those are being recorded.
-        waited_on: Mutex<Option<Vec<u64>>>,
+        /// The pages the guest waited on, while those are being recorded.
+        waited_on: Mutex<Option<HotPages>>,
     }
 
     impl Guest {
@@ -220,7 +242,7 @@ mod linux {
                 return;
             };
             let pending = PathBuf::from(format!("{}.pending", path.display()));
-            let written = serde_json::to_vec(&waited_on)
+            let written = serde_json::to_vec(&waited_on.offsets)
                 .map_err(anyhow::Error::from)
                 .and_then(|list| Ok(std::fs::write(&pending, list)?))
                 .and_then(|()| Ok(std::fs::rename(&pending, path)?));
@@ -274,7 +296,7 @@ mod linux {
                     (address - region.base_host_virt_addr) / region.page_size * region.page_size;
                 self.copy(region, at, &mut page, false)?;
                 if let Some(waited_on) = self.waited_on.lock().unwrap().as_mut() {
-                    waited_on.push(region.offset + at);
+                    waited_on.add(region.offset + at, region.page_size);
                 }
             }
         }
@@ -343,3 +365,7 @@ mod linux {
         copied: i64,
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/page_faults.rs"]
+mod tests;

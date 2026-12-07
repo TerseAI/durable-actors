@@ -28,3 +28,34 @@ fn other_output_is_wrapped_in_an_event() {
     assert_eq!(tagged["line"], "hello");
     assert_eq!(tagged["actor_name"], "Counter");
 }
+
+#[test]
+fn lines_over_the_limit_are_dropped_and_counted_once_a_second() {
+    let start = Instant::now();
+    let mut limit = LineLimit::starting(start);
+
+    let printed = (0..LINES_PER_SECOND + 5).filter(|_| limit.admits()).count();
+
+    assert_eq!(printed, LINES_PER_SECOND as usize);
+    assert_eq!(
+        limit.dropped_before(start + Duration::from_millis(500)),
+        None
+    );
+    assert_eq!(
+        limit.dropped_before(start + Duration::from_secs(1)),
+        Some(5)
+    );
+    assert!(limit.admits());
+    assert_eq!(limit.dropped_before(start + Duration::from_secs(2)), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_stops_in_the_middle_of_a_line_is_closed() {
+    use tokio::io::AsyncWriteExt;
+    let (mut guest, agent) = tokio::io::duplex(64);
+    let mut reader = BufReader::new(agent);
+    guest.write_all(b"whole\nhalf").await.unwrap();
+
+    assert_eq!(next_log_line(&mut reader).await.as_deref(), Some("whole\n"));
+    assert_eq!(next_log_line(&mut reader).await, None);
+}

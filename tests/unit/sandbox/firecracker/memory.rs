@@ -21,3 +21,23 @@ async fn zero_pages_become_holes() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn links_left_in_place_of_the_files_are_not_followed() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let memory = directory.path().join("memory");
+    let other = directory.path().join("other");
+    std::fs::write(&memory, [0xAA; PAGE])?;
+    std::fs::write(&other, "kept")?;
+    std::os::unix::fs::symlink(&other, memory.with_extension("sparse"))?;
+
+    drop_zero_pages(memory.clone()).await?;
+
+    assert_eq!(std::fs::read(&memory)?, [0xAA; PAGE]);
+    assert_eq!(std::fs::read(&other)?, b"kept");
+
+    std::fs::remove_file(&memory)?;
+    std::os::unix::fs::symlink(&other, &memory)?;
+    assert!(drop_zero_pages(memory).await.is_err());
+    Ok(())
+}

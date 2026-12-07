@@ -14,7 +14,7 @@ use tokio::sync::OnceCell;
 
 use super::{
     config::AgentConfig,
-    jail::{Jail, Limits},
+    jail::{Jail, Limits, publish},
 };
 use crate::sandbox::firecracker::shape::VmShape;
 
@@ -82,10 +82,7 @@ async fn build(config: &AgentConfig, shape: VmShape) -> Result<PathBuf> {
     let result = boot_and_snapshot(config, shape, &jail).await;
     if result.is_ok() {
         for file in ["vmstate", "memory"] {
-            let to = directory.join(file);
-            tokio::fs::rename(jail.path(file), &to).await?;
-            tokio::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o444))
-                .await?;
+            publish(jail.path(file), directory.join(file)).await?;
         }
     }
     jail.remove().await;

@@ -19,24 +19,32 @@ use serde_json::json;
 
 use super::{
     config::AgentConfig,
-    jail::{Jail, Limits},
+    jail::{Jail, Limits, publish},
     templates::{TEMPLATE_SLOT, Template, Templates, link_images},
 };
 use crate::{bundle::ActorBundle, sandbox::firecracker::shape::VmShape};
 
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
+/// A deployment whose build failed gets another one after this long.
+const RETRY_AFTER: Duration = Duration::from_secs(600);
+/// Each snapshot is a VM's memory, so the least recently used go once they hold this much disk.
+const BUDGET_BYTES: u64 = 20 << 30;
+
+type Snapshots = HashMap<(VmShape, String), Snapshot>;
 
 pub(super) struct CodeSnapshots {
     root: PathBuf,
-    snapshots: Mutex<HashMap<(VmShape, String), Snapshot>>,
+    snapshots: Mutex<Snapshots>,
 }
 
 enum Snapshot {
-    /// Being built, or its build failed: either way no other VM starts another.
-    Unavailable,
+    /// Being built, or its build failed: either way no other VM starts another for
+    /// [`RETRY_AFTER`].
+    Unavailable { since: Instant },
     Built {
         directory: PathBuf,
         used: Instant,
+        bytes: u64,
     },
 }
 
@@ -59,8 +67,10 @@ impl CodeSnapshots {
     pub fn get(&self, shape: VmShape, key: &str) -> Option<Template> {
         let mut snapshots = self.snapshots.lock().unwrap();
         match snapshots.get_mut(&(shape, key.to_owned()))? {
-            Snapshot::Unavailable => None,
-            Snapshot::Built { directory, used } => {
+            Snapshot::Unavailable { .. } => None,
+            Snapshot::Built {
+                directory, used, ..
+            } => {
                 *used = Instant::now();
                 Some(Template::at(directory))
             }
@@ -69,10 +79,19 @@ impl CodeSnapshots {
 
     /// Whether the caller is the one to build the snapshot.
     pub fn claim(&self, shape: VmShape, key: &str) -> bool {
+        self.claim_at(shape, key, Instant::now())
+    }
+
+    fn claim_at(&self, shape: VmShape, key: &str, now: Instant) -> bool {
         let mut snapshots = self.snapshots.lock().unwrap();
-        let unclaimed = !snapshots.contains_key(&(shape, key.to_owned()));
+        let unclaimed = match snapshots.get(&(shape, key.to_owned())) {
+            None => true,
+            Some(Snapshot::Unavailable { since }) => now.duration_since(*since) >= RETRY_AFTER,
+            Some(Snapshot::Built { .. }) => false,
+        };
         if unclaimed {
-            snapshots.insert((shape, key.to_owned()), Snapshot::Unavailable);
+            let claimed = Snapshot::Unavailable { since: now };
+            snapshots.insert((shape, key.to_owned()), claimed);
         }
         unclaimed
     }
@@ -82,8 +101,10 @@ impl CodeSnapshots {
     }
 
     pub fn built(&self, shape: VmShape, key: &str) {
+        let directory = self.directory(shape, key);
         let built = Snapshot::Built {
-            directory: self.directory(shape, key),
+            bytes: disk_bytes(&directory),
+            directory,
             used: Instant::now(),
         };
         self.snapshots
@@ -92,24 +113,56 @@ impl CodeSnapshots {
             .insert((shape, key.to_owned()), built);
     }
 
-    /// Deletes snapshots no VM started from for `unused`.
+    /// Deletes snapshots no VM started from for `unused`, then the least recently used until the
+    /// rest fit in [`BUDGET_BYTES`].
     pub async fn collect(&self, unused: Duration) {
-        let stale: Vec<PathBuf> = {
-            let mut snapshots = self.snapshots.lock().unwrap();
-            let mut stale = Vec::new();
-            snapshots.retain(|_, snapshot| match snapshot {
-                Snapshot::Built { directory, used } if used.elapsed() > unused => {
-                    stale.push(directory.clone());
-                    false
-                }
-                _ => true,
-            });
-            stale
-        };
-        for directory in stale {
+        let evicted = evict(
+            &mut self.snapshots.lock().unwrap(),
+            Instant::now(),
+            unused,
+            BUDGET_BYTES,
+        );
+        for directory in evicted {
             let _ = tokio::fs::remove_dir_all(directory).await;
         }
     }
+}
+
+/// Forgets the built snapshots that are unused or over `budget` and returns their directories. One
+/// being built is not counted and stays.
+fn evict(snapshots: &mut Snapshots, now: Instant, unused: Duration, budget: u64) -> Vec<PathBuf> {
+    let mut built: Vec<_> = snapshots
+        .iter()
+        .filter_map(|(key, snapshot)| match snapshot {
+            Snapshot::Built { used, bytes, .. } => Some((*used, *bytes, key.clone())),
+            Snapshot::Unavailable { .. } => None,
+        })
+        .collect();
+    built.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
+    let mut kept_bytes = 0;
+    let mut evicted = Vec::new();
+    for (used, bytes, key) in built {
+        kept_bytes += bytes;
+        if now.duration_since(used) <= unused && kept_bytes <= budget {
+            continue;
+        }
+        if let Some(Snapshot::Built { directory, .. }) = snapshots.remove(&key) {
+            evicted.push(directory);
+        }
+    }
+    evicted
+}
+
+/// What the snapshot's files hold on disk: its memory file is sparse.
+fn disk_bytes(directory: &Path) -> u64 {
+    let Ok(files) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    files
+        .flatten()
+        .filter_map(|file| file.metadata().ok())
+        .map(|file| std::os::unix::fs::MetadataExt::blocks(&file) * 512)
+        .sum()
 }
 
 /// The bundle's files as a running VM's host installed them, in base64, each checked against the
@@ -154,10 +207,7 @@ pub(super) async fn build(
     if result.is_ok() {
         tokio::fs::create_dir_all(directory).await?;
         for (from, to) in [("code.vmstate", "vmstate"), ("code.memory", "memory")] {
-            let to = directory.join(to);
-            tokio::fs::rename(jail.path(from), &to).await?;
-            tokio::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o444))
-                .await?;
+            publish(jail.path(from), directory.join(to)).await?;
         }
     }
     jail.remove().await;
@@ -201,3 +251,7 @@ async fn restore_and_snapshot(
     logs.abort();
     super::memory::drop_zero_pages(jail.path("code.memory")).await
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/code_snapshots.rs"]
+mod tests;
