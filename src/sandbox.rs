@@ -288,6 +288,11 @@ pub(crate) fn actor_sandbox_name(session: &str) -> String {
     format!("do-actor-{session}")
 }
 
+/// The session whose host `sandbox` was started for; none for a spare started ahead of any actor.
+pub(crate) fn actor_sandbox_session(sandbox: &str) -> Option<&str> {
+    sandbox.strip_prefix("do-actor-")
+}
+
 #[derive(Clone)]
 pub struct HostSandboxRuntimeConfig {
     pub control_plane_url: String,

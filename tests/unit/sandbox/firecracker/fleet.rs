@@ -27,3 +27,27 @@ fn full_agents_are_skipped_and_the_emptiest_leads() {
     ]);
     assert_eq!(order(&agents, Some("node-a"), 384), ["c:7200", "b:7200"]);
 }
+
+fn vm(agent: &str, name: &str) -> SpareHandle {
+    SpareHandle {
+        node: String::new(),
+        name: name.into(),
+        resource_id: format!("{agent}/{name}"),
+        route: String::new(),
+        canonical_region: String::new(),
+        control_route: String::new(),
+        control_token: String::new(),
+    }
+}
+
+#[test]
+fn only_a_vm_missing_from_its_agents_inventory_stopped() -> Result<()> {
+    let spares = [
+        vm("a:7200", "do-actor-live"),
+        vm("a:7200", "do-actor-dead"),
+        vm("gone:7200", "do-actor-unknown"),
+    ];
+    let running = HashMap::from([("a:7200", HashSet::from(["do-actor-live".to_owned()]))]);
+    assert_eq!(stopped(&spares, &running)?, ["a:7200/do-actor-dead"]);
+    Ok(())
+}

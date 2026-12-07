@@ -102,6 +102,8 @@ struct Vm {
 pub(super) enum Exit {
     /// The host stopped; init unmounted the database, which can be parked.
     Unmounted,
+    /// The host failed; init still unmounted the database, which can be parked.
+    Failed,
     Retired,
     Killed(KillReason),
 }
@@ -564,15 +566,11 @@ impl Vms {
         );
         tracing::info!(event = "firecracker_vm_exited", vm = %sandbox, exit = ?exit);
         let kept = match &exit {
-            Exit::Unmounted => {
-                self.exclusively(&vm.actor, async {
-                    ensure!(
-                        !self.superseded(&sandbox, &vm.actor),
-                        "a newer VM of the actor started"
-                    );
-                    self.parked.park(&vm.actor, &vm.jail.path("slot.img")).await
-                })
-                .await
+            Exit::Unmounted => self.park(&vm, &sandbox).await,
+            Exit::Failed => {
+                self.telemetry
+                    .killed(&vm.actor, &sandbox, KillReason::Killed);
+                self.park(&vm, &sandbox).await
             }
             Exit::Killed(reason) => {
                 self.telemetry.killed(&vm.actor, &sandbox, *reason);
@@ -584,6 +582,17 @@ impl Vms {
             tracing::warn!(error = %format!("{error:#}"), vm = %sandbox, "idle actor not kept");
         }
         self.dispose(vm).await;
+    }
+
+    async fn park(&self, vm: &Vm, sandbox: &str) -> Result<()> {
+        self.exclusively(&vm.actor, async {
+            ensure!(
+                !self.superseded(sandbox, &vm.actor),
+                "a newer VM of the actor started"
+            );
+            self.parked.park(&vm.actor, &vm.jail.path("slot.img")).await
+        })
+        .await
     }
 
     async fn dispose(&self, mut vm: Vm) {
@@ -786,7 +795,10 @@ pub(super) fn classify(retiring: bool, note: Option<&str>, host_oom: bool) -> Ex
     }
     match note {
         Some(note) if note.starts_with("out_of_memory") => Exit::Killed(KillReason::OutOfMemory),
-        Some(note) if note.contains("unmounted") => Exit::Unmounted,
+        Some(note) if note.contains("unmounted") => match note.starts_with("failed") {
+            true => Exit::Failed,
+            false => Exit::Unmounted,
+        },
         Some(_) | None => Exit::Killed(KillReason::Killed),
     }
 }

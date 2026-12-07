@@ -9,10 +9,22 @@ fn a_clean_idle_exit_parks_the_database() {
 }
 
 #[test]
-fn a_host_failure_that_unmounted_still_parks() {
+fn a_host_failure_that_unmounted_parks_and_is_reported() {
     assert_eq!(
         classify(false, Some("failed:1 unmounted"), false),
-        Exit::Unmounted
+        Exit::Failed
+    );
+    assert_eq!(
+        classify(false, Some("failed:-9 unmounted"), false),
+        Exit::Failed
+    );
+}
+
+#[test]
+fn a_host_failure_that_did_not_unmount_was_killed() {
+    assert_eq!(
+        classify(false, Some("failed:1"), false),
+        Exit::Killed(KillReason::Killed)
     );
 }
 

@@ -270,10 +270,66 @@ impl SandboxCluster for Arc<Fleet> {
     }
 
     async fn retire_spare(&self, spare: &SpareHandle) -> Result<()> {
-        let agent = agent_of(&spare.resource_id)?;
+        if spare.resource_id.is_empty() {
+            // Its creation never answered, so the VM may be on any agent.
+            for agent in self.agents().await? {
+                self.delete_vm(&agent, &spare.name).await?;
+            }
+            return Ok(());
+        }
+        self.delete_vm(agent_of(&spare.resource_id)?, &spare.name)
+            .await
+    }
+
+    async fn stopped_spares(&self, spares: &[SpareHandle]) -> Result<Vec<String>> {
+        let listed = self.agents().await?;
+        let agents: HashSet<&str> = spares
+            .iter()
+            .map(|spare| agent_of(&spare.resource_id))
+            .collect::<Result<_>>()?;
+        let running = futures_util::future::join_all(
+            agents
+                .into_iter()
+                .filter(|agent| listed.contains(*agent))
+                .map(|agent| async move { (agent, self.inventory(agent).await) }),
+        )
+        .await
+        .into_iter()
+        .filter_map(|(agent, inventory)| match inventory {
+            Ok(inventory) => Some((agent, inventory.vms.into_iter().collect())),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), agent, "Firecracker agent unavailable");
+                None
+            }
+        })
+        .collect();
+        stopped(spares, &running)
+    }
+}
+
+/// The spares their agent no longer runs. VMs outlive an agent that is gone or doesn't answer, so
+/// only an agent's own inventory says one of its VMs stopped.
+fn stopped(
+    spares: &[SpareHandle],
+    running: &HashMap<&str, HashSet<String>>,
+) -> Result<Vec<String>> {
+    let mut stopped = Vec::new();
+    for spare in spares {
+        if running
+            .get(agent_of(&spare.resource_id)?)
+            .is_some_and(|vms| !vms.contains(&spare.name))
+        {
+            stopped.push(spare.resource_id.clone());
+        }
+    }
+    Ok(stopped)
+}
+
+impl Fleet {
+    async fn delete_vm(&self, agent: &str, name: &str) -> Result<()> {
         let response = self
             .http
-            .delete(format!("http://{agent}/vms/{}", spare.name))
+            .delete(format!("http://{agent}/vms/{name}"))
             .bearer_auth(&self.config.agent_token)
             .send()
             .await?;
@@ -281,36 +337,6 @@ impl SandboxCluster for Arc<Fleet> {
             response.error_for_status()?;
         }
         Ok(())
-    }
-
-    async fn stopped_spares(&self, spares: &[SpareHandle]) -> Result<Vec<String>> {
-        let agents = self.agents().await?;
-        let mut running = HashMap::<&str, Option<HashSet<String>>>::new();
-        let mut stopped = Vec::new();
-        for spare in spares {
-            let agent = agent_of(&spare.resource_id)?;
-            if !running.contains_key(agent) {
-                let vms = match agents.contains(agent) {
-                    true => match self.inventory(agent).await {
-                        Ok(inventory) => Some(inventory.vms.into_iter().collect()),
-                        Err(error) => {
-                            tracing::warn!(error = %format!("{error:#}"), agent, "Firecracker agent unavailable");
-                            continue;
-                        }
-                    },
-                    // The agent is gone, and its VMs with it.
-                    false => None,
-                };
-                running.insert(agent, vms);
-            }
-            if !running[agent]
-                .as_ref()
-                .is_some_and(|vms| vms.contains(&spare.name))
-            {
-                stopped.push(spare.resource_id.clone());
-            }
-        }
-        Ok(stopped)
     }
 }
 

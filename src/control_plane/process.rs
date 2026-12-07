@@ -482,6 +482,7 @@ async fn sandbox_provisioner(
         config.pool,
         Some(config.runtime_images.clone()),
         claims,
+        None,
     );
     pool.start(stop);
     Ok(super::service::SandboxHostProvisioner::new(
@@ -565,6 +566,8 @@ pub async fn serve_pool_manager(
         kills,
     )
     .await?;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let abandoned_leases = abandoned_leases(&config, &database, &stop).await?;
     // Serving replicas claim sandboxes; the pool manager only fills and trims the pool.
     let pool = crate::sandbox::pool::SparePool::with_runtime_images(
         database.clone(),
@@ -572,6 +575,7 @@ pub async fn serve_pool_manager(
         config.sandbox_provider.pool,
         Some(config.sandbox_provider.runtime_images),
         Arc::new(NoPlatformEvents),
+        abandoned_leases,
     );
     let stale_after = (pool.config.refill_interval * 3).max(Duration::from_secs(60));
     let health = pool.clone();
@@ -591,7 +595,6 @@ pub async fn serve_pool_manager(
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .context("bind durable-actors pool manager")?;
-    let stop = tokio_util::sync::CancellationToken::new();
     let housekeeping = tokio::spawn(pool.run(registry, stop.clone()));
     let sweep = history_sweep(&config.storage, &database, stop.clone())?;
     info!(bind = %config.bind, "durable-actors pool manager is ready");
@@ -605,6 +608,33 @@ pub async fn serve_pool_manager(
         sweep.await??;
     }
     Ok(())
+}
+
+/// Ends the lease of an actor whose Firecracker VM stopped. Only a Firecracker agent proves its
+/// VM's process is gone; a pod missing from the Kubernetes API may still run on a lost node.
+async fn abandoned_leases(
+    config: &ControlPlaneProcessConfig,
+    database: &PostgresDatabase,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Option<Arc<dyn crate::host_leases::AbandonedLeases>>> {
+    if !matches!(
+        config.sandbox_provider.backend,
+        SandboxBackend::Firecracker(_)
+    ) {
+        return Ok(None);
+    }
+    let authority = Arc::new(GcsBucket::new(&config.storage.bucket).await?);
+    // Ending a lease reads no snapshot, so the Rapid snapshot store is not built here.
+    let storage =
+        RuntimeStorageReader::new(authority.clone(), Arc::new(crate::clock::SystemClock))?
+            .with_persistence(
+                config.storage.persistence.clone(),
+                Arc::new(crate::bucket::BucketSnapshots(authority.clone())),
+            )?;
+    Ok(Some(Arc::new(crate::ownership::Ownerships::new(
+        ownership_store(config.storage.ownership, database, authority, stop),
+        Arc::new(storage),
+    ))))
 }
 
 /// The history sweep of a Rapid installation, which runs beside the pool's housekeeping because
