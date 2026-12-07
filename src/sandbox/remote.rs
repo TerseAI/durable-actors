@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -11,6 +15,8 @@ pub(crate) struct RemoteSandboxProvider {
     cluster: Arc<dyn SandboxCluster>,
     secrets: Arc<dyn SecretResolver>,
     assignment: Arc<dyn HostAssignment>,
+    /// Sandboxes started while their host's claim was made, by name.
+    prestarts: Mutex<HashMap<String, tokio::task::JoinHandle<Result<SpareHandle>>>>,
 }
 
 impl RemoteSandboxProvider {
@@ -25,7 +31,18 @@ impl RemoteSandboxProvider {
             cluster,
             secrets,
             assignment: Arc::new(HttpAssignment(connections)),
+            prestarts: Mutex::default(),
         })
+    }
+
+    /// The sandbox prestarted for `request`'s host, or a new one.
+    async fn started_spare(&self, request: &EnsureHostRequest) -> Result<SpareHandle> {
+        let name = actor_sandbox_name(&request.session_id);
+        let prestarted = self.prestarts.lock().unwrap().remove(&name);
+        match prestarted {
+            Some(task) => task.await?,
+            None => self.create_spare(&spare_request(request)).await,
+        }
     }
 
     async fn assign(
@@ -39,10 +56,19 @@ impl RemoteSandboxProvider {
         );
         let secrets = self.secrets.resolve(&request.secret_refs).await?;
         let environment = assignment_environment(request, spare, secrets)?;
-        let handle = self
-            .assignment
-            .assign(spare, environment, request.initial_operation.clone())
-            .await?;
+        let operation = request.initial_operation.clone();
+        let handle = match self.cluster.resumed(spare) {
+            true => {
+                self.assignment
+                    .resume(spare, environment, operation)
+                    .await?
+            }
+            false => {
+                self.assignment
+                    .assign(spare, environment, operation)
+                    .await?
+            }
+        };
         let validated = (|| -> Result<()> {
             let lease = handle
                 .lease
@@ -95,31 +121,67 @@ impl SandboxProvider for RemoteSandboxProvider {
         self.cluster.reap_finished().await
     }
 
+    fn prestart(&self, request: CreateSpareRequest) {
+        if !self.cluster.starts_for_actors() {
+            return;
+        }
+        if let Err(error) = validate_image(&request.image_ref) {
+            tracing::warn!(%error, "sandbox not prestarted");
+            return;
+        }
+        let cluster = self.cluster.clone();
+        let name = request.name.clone();
+        let task = tokio::spawn(async move { cluster.create_spare(&request).await });
+        self.prestarts.lock().unwrap().insert(name, task);
+    }
+
+    fn abandon_prestart(&self, name: &str) {
+        let Some(task) = self.prestarts.lock().unwrap().remove(name) else {
+            return;
+        };
+        let cluster = self.cluster.clone();
+        tokio::spawn(async move {
+            if let Ok(Ok(spare)) = task.await {
+                cluster.resumed(&spare);
+                if let Err(error) = cluster.retire_spare(&spare).await {
+                    tracing::warn!(%error, resource = %spare.resource_id, "failed to retire prestarted sandbox");
+                }
+            }
+        });
+    }
+
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle> {
         let started_at_ms = now_ms()?;
         let reused = request.spare.is_some();
         let spare = match &request.spare {
-            Some(spare) => spare.clone(),
-            None => {
-                self.create_spare(&CreateSpareRequest {
-                    control_plane_url: Some(request.control_plane_url.clone()),
-                    otlp_endpoint: request.otlp_endpoint.clone(),
-                    kind: SpareKind::Actor,
-                    name: format!("do-actor-{}", request.session_id),
-                    image_ref: request.image_ref.clone(),
-                    canonical_region: request.canonical_region.clone(),
-                    resources: request.resources.clone(),
-                })
-                .await?
+            Some(spare) => {
+                self.abandon_prestart(&actor_sandbox_name(&request.session_id));
+                spare.clone()
             }
+            None => self.started_spare(request).await?,
         };
+        let spare_ready_at_ms = now_ms()?;
         self.cluster.claimed(&spare);
-        let result = self.assign(request, &spare).await;
+        let mut spare = spare;
+        let mut result = self.assign(request, &spare).await;
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<assignment::ResumeRefused>())
+        {
+            // The suspended VM held an older state of the actor: start it on a ready VM instead.
+            if let Err(cleanup) = self.retire_spare(&spare).await {
+                tracing::warn!(%cleanup, resource = %spare.resource_id, "failed to retire refused VM");
+            }
+            // The same name: the agent replaces the refused VM, and the pool knows only this one.
+            spare = self.create_spare(&spare_request(request)).await?;
+            result = self.assign(request, &spare).await;
+        }
         match result {
             Ok(mut handle) => {
                 let completed_at_ms = now_ms()?;
                 handle.provisioning = Some(ActorHostProvisioning {
                     provider: self.name.into(),
+                    node: spare.node.clone(),
                     resource_id: spare.resource_id,
                     reused,
                     started_at_ms,
@@ -127,7 +189,7 @@ impl SandboxProvider for RemoteSandboxProvider {
                     input_parsed_at_ms: None,
                     sdk_loaded_at_ms: None,
                     resources_resolved_at_ms: None,
-                    sandbox_scheduled_at_ms: None,
+                    sandbox_scheduled_at_ms: Some(spare_ready_at_ms),
                     host_ready_observed_at_ms: Some(completed_at_ms),
                     route_read_at_ms: None,
                     command_spawned_at_ms: None,
@@ -232,6 +294,23 @@ fn assignment_environment(
     Ok(environment)
 }
 
+/// A sandbox started for this host, on the node that ran its actor last when it has room.
+fn spare_request(request: &EnsureHostRequest) -> CreateSpareRequest {
+    CreateSpareRequest {
+        control_plane_url: Some(request.control_plane_url.clone()),
+        otlp_endpoint: request.otlp_endpoint.clone(),
+        kind: SpareKind::Actor,
+        name: actor_sandbox_name(&request.session_id),
+        image_ref: request.image_ref.clone(),
+        canonical_region: request.canonical_region.clone(),
+        resources: request.resources.clone(),
+        placement: request.actor.clone().map(|actor| SparePlacement {
+            actor,
+            node: request.preferred_node.clone(),
+        }),
+    }
+}
+
 /// The host's token, naming the slot of a sandbox created for it now that its pod has a UID.
 fn host_token(request: &EnsureHostRequest, spare: &SpareHandle) -> Result<String> {
     match (
@@ -270,6 +349,14 @@ pub(super) trait SandboxCluster: Send + Sync {
     async fn create_spare(&self, request: &CreateSpareRequest) -> Result<SpareHandle>;
     /// Runs as `spare` is handed to an actor, without delaying the assignment.
     fn claimed(&self, _spare: &SpareHandle) {}
+    /// Whether every sandbox starts for its actor, so one can start before the actor is claimed.
+    fn starts_for_actors(&self) -> bool {
+        false
+    }
+    /// Whether `spare` is a suspended host of the actor, restored to be resumed.
+    fn resumed(&self, _spare: &SpareHandle) -> bool {
+        false
+    }
     async fn retire_spare(&self, spare: &SpareHandle) -> Result<()>;
 }
 
@@ -283,6 +370,15 @@ trait HostAssignment: Send + Sync {
         environment: HashMap<String, String>,
         operation: Option<assignment::InitialOperation>,
     ) -> Result<ActorHostHandle>;
+
+    async fn resume(
+        &self,
+        _spare: &SpareHandle,
+        _environment: HashMap<String, String>,
+        _operation: Option<assignment::InitialOperation>,
+    ) -> Result<ActorHostHandle> {
+        anyhow::bail!("this provider cannot resume hosts")
+    }
 }
 
 struct HttpAssignment(HostConnections);
@@ -302,11 +398,32 @@ impl HostAssignment for HttpAssignment {
         environment: HashMap<String, String>,
         operation: Option<assignment::InitialOperation>,
     ) -> Result<ActorHostHandle> {
+        self.post("assign", spare, environment, operation).await
+    }
+
+    async fn resume(
+        &self,
+        spare: &SpareHandle,
+        environment: HashMap<String, String>,
+        operation: Option<assignment::InitialOperation>,
+    ) -> Result<ActorHostHandle> {
+        self.post("resume", spare, environment, operation).await
+    }
+}
+
+impl HttpAssignment {
+    async fn post(
+        &self,
+        path: &str,
+        spare: &SpareHandle,
+        environment: HashMap<String, String>,
+        operation: Option<assignment::InitialOperation>,
+    ) -> Result<ActorHostHandle> {
         let request = self
             .0
             .client
             .post(format!(
-                "{}/assign",
+                "{}/{path}",
                 spare.control_route.trim_end_matches('/')
             ))
             .bearer_auth(&spare.control_token)
@@ -326,6 +443,9 @@ impl HostAssignment for HttpAssignment {
             }
         })?;
         let status = response.status();
+        if path == "resume" && status == reqwest::StatusCode::CONFLICT {
+            return Err(assignment::ResumeRefused.into());
+        }
         ensure!(
             !assignment::declined_before_execution(status),
             "spare declined the assignment before running it: {status}"

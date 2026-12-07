@@ -82,6 +82,8 @@ pub(crate) struct SqliteCapture {
     txid: u64,
     published: u64,
     hold: Option<CheckpointHold>,
+    /// Whether a paused capture left an empty WAL that the next session's capture can resume on.
+    paused: Option<bool>,
 }
 
 /// Where the database lives: a temporary directory, or a node slot whose `db` directory outlives
@@ -202,6 +204,58 @@ impl SqliteCapture {
         .await?
     }
 
+    /// Restarts capture on the open database for a new session: a delta at the current transaction
+    /// with `resume`, otherwise a new history whose first commit holds every page.
+    pub(crate) async fn restart(
+        &mut self,
+        full_snapshots: Option<Duration>,
+        resume: bool,
+    ) -> Result<()> {
+        if self.paused.is_none() {
+            self.pause().await?;
+        }
+        let resume = resume && self.paused.take().unwrap_or(false);
+        let path = self.path();
+        let position = self
+            .replication
+            .register(
+                &path,
+                &self.replica(),
+                full_snapshots,
+                resume.then_some(self.txid),
+            )
+            .await?;
+        self.registered = true;
+        self.txid = position;
+        self.published = position;
+        Ok(())
+    }
+
+    /// Stops capture on the open database. A host does this before it suspends, so the session it
+    /// resumes into restarts capture without writing to the disk.
+    pub(crate) async fn pause(&mut self) -> Result<()> {
+        let path = self.path();
+        let captured = self.replication.sync(&path).await? == self.txid;
+        self.registered = false;
+        self.replication.unregister(&path).await?;
+        self.paused = Some(captured && self.fold().await);
+        Ok(())
+    }
+
+    // Capture resumes only on a database with an empty WAL. A fold that fails costs a new history.
+    async fn fold(&self) -> bool {
+        let path = self.path();
+        let folded = tokio::task::spawn_blocking(move || fold_wal(&path)).await;
+        match folded {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                tracing::warn!(error = %format!("{error:#}"), "open database WAL not folded");
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
     pub(crate) fn in_slot(&self) -> bool {
         matches!(self.directory, Some(CaptureDirectory::Slot { .. }))
     }
@@ -264,6 +318,7 @@ impl SqliteCapture {
             txid: 0,
             published: 0,
             hold: None,
+            paused: None,
         };
         if let Some(copied) = copied {
             capture.hold = Some(CheckpointHold::start(capture.path(), copied).await?);

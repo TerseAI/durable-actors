@@ -204,6 +204,9 @@ async fn host_storage(bucket: Arc<MemoryBucket>) -> Result<HostStorage> {
         fence: Mutex::new(LeaseFence::default()),
         lease: Mutex::new(None),
         renewal: tokio::sync::Mutex::new(()),
+        credentials: None,
+        sealed: Mutex::new(None),
+        resumed: Mutex::new(None),
     })
 }
 

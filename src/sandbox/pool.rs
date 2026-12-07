@@ -195,7 +195,7 @@ impl SparePool {
         config_key: &str,
         actor: Option<&ActorKey>,
     ) -> Result<()> {
-        let name = format!("do-actor-{session}");
+        let name = super::actor_sandbox_name(session);
         let [project_id, actor_name, actor_id] = claims::columns(actor);
         self.store.0.execute(
             "INSERT INTO durable_actors_spares (name, pool_key, status, host_id, host_config_key, project_id, actor_name, actor_id, expires_at) \
@@ -508,6 +508,7 @@ impl SparePool {
             canonical_region: region.clone(),
             resources: tier.resources.clone(),
             kind: self.config.kind,
+            placement: None,
         };
         let handle = tokio::time::timeout(
             Duration::from_secs(110),

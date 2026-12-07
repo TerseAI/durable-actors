@@ -158,7 +158,7 @@ impl Reporter {
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result)
         {
-            tracing::warn!(?kind, %error, "host lifecycle report failed");
+            tracing::warn!(?kind, error = %format!("{error:#}"), "host lifecycle report failed");
         }
     }
 

@@ -21,10 +21,12 @@ use super::{
 };
 
 const CONTROL_PLANE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PREWARM_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
+const PREWARM_ATTEMPTS: u32 = 5;
 
 #[derive(Clone)]
 pub struct ControlPlaneClient {
-    client: ActorControlPlaneServiceClient<Channel>,
+    client: Arc<RwLock<ActorControlPlaneServiceClient<Channel>>>,
     authorization: Arc<RwLock<MetadataValue<tonic::metadata::Ascii>>>,
 }
 
@@ -193,13 +195,35 @@ impl ControlPlaneClient {
         Self::from_channel(channel, token.as_ref())
     }
 
+    /// Connects a spare before its assignment. A lost connect is retried on a new socket after a
+    /// short timeout rather than waiting out the whole connect timeout on one.
     pub(crate) async fn prewarm(endpoint: &str) -> Result<Self> {
-        let channel = control_plane_endpoint(endpoint)?
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .keep_alive_while_idle(true)
-            .connect()
-            .await
-            .context("prewarm actor control-plane connection")?;
+        let started = std::time::Instant::now();
+        let mut attempts = 0;
+        let channel = loop {
+            attempts += 1;
+            let connected = control_plane_endpoint(endpoint)?
+                .connect_timeout(PREWARM_ATTEMPT_TIMEOUT)
+                .http2_keep_alive_interval(Duration::from_secs(30))
+                .keep_alive_while_idle(true)
+                .connect()
+                .await;
+            match connected {
+                Ok(channel) => break channel,
+                Err(error) if attempts < PREWARM_ATTEMPTS => {
+                    tracing::warn!(event = "control_plane_prewarm_retried", attempts, error = %error);
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::new(error)
+                        .context("prewarm actor control-plane connection"));
+                }
+            }
+        };
+        tracing::info!(
+            event = "control_plane_prewarmed",
+            attempts,
+            duration_ms = started.elapsed().as_secs_f64() * 1000.0
+        );
         Self::from_channel(channel, "unassigned-spare")
     }
 
@@ -210,11 +234,30 @@ impl ControlPlaneClient {
 
     fn from_channel(channel: Channel, token: &str) -> Result<Self> {
         Ok(Self {
-            client: ActorControlPlaneServiceClient::new(channel)
-                .max_decoding_message_size(MAX_CONTROL_PLANE_MESSAGE_BYTES)
-                .max_encoding_message_size(MAX_CONTROL_PLANE_MESSAGE_BYTES),
+            client: Arc::new(RwLock::new(service_client(channel))),
             authorization: Arc::new(RwLock::new(bearer_authorization(token)?)),
         })
+    }
+
+    /// Opens a new connection for every later command. A host resumed from a VM snapshot holds a
+    /// connection the snapshot froze, on a network path that no longer exists. The connection
+    /// opens now, while the host resumes, and replaces the lazy one once it is up.
+    pub(crate) fn reconnect(&self, endpoint: &str) -> Result<()> {
+        let endpoint = control_plane_endpoint(endpoint)?;
+        *self
+            .client
+            .write()
+            .map_err(|_| anyhow::anyhow!("actor control-plane client lock poisoned"))? =
+            service_client(endpoint.connect_lazy());
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            if let Ok(channel) = endpoint.connect().await
+                && let Ok(mut current) = client.write()
+            {
+                *current = service_client(channel);
+            }
+        });
+        Ok(())
     }
 }
 
@@ -307,9 +350,12 @@ impl ControlPlaneClient {
                 .map_err(|_| anyhow::anyhow!("actor authorization lock poisoned"))?
                 .clone(),
         );
-        let reply = self
+        let mut client = self
             .client
-            .clone()
+            .read()
+            .map_err(|_| anyhow::anyhow!("actor control-plane client lock poisoned"))?
+            .clone();
+        let reply = client
             .execute(request)
             .await
             .context("execute actor control-plane command")?
@@ -317,7 +363,7 @@ impl ControlPlaneClient {
         decode_reply(reply).context("decode actor control-plane reply")
     }
 
-    fn replace_token(&self, token: &str) -> Result<()> {
+    pub(crate) fn replace_token(&self, token: &str) -> Result<()> {
         *self
             .authorization
             .write()
@@ -325,6 +371,12 @@ impl ControlPlaneClient {
             bearer_authorization(token)?;
         Ok(())
     }
+}
+
+fn service_client(channel: Channel) -> ActorControlPlaneServiceClient<Channel> {
+    ActorControlPlaneServiceClient::new(channel)
+        .max_decoding_message_size(MAX_CONTROL_PLANE_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_CONTROL_PLANE_MESSAGE_BYTES)
 }
 
 fn control_plane_endpoint(endpoint: &str) -> Result<Endpoint> {

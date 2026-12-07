@@ -218,6 +218,28 @@ impl HostDatabase {
             .context("database service stopped during hydration")?
     }
 
+    pub(super) async fn rebind(&self) -> Result<()> {
+        let (reply, result) = oneshot::channel();
+        self.send(Command::Rebind { reply }).await?;
+        result
+            .await
+            .context("database service stopped while resuming")?
+    }
+
+    /// Best effort: a capture left running is paused when its host resumes.
+    pub(super) async fn pause(&self) {
+        let (reply, result) = oneshot::channel();
+        let paused = match self.send(Command::Pause { reply }).await {
+            Ok(()) => result
+                .await
+                .context("database service stopped while pausing"),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = paused.and_then(|result| result) {
+            tracing::warn!(error = %format!("{error:#}"), "database capture not paused");
+        }
+    }
+
     pub(super) async fn reset(&self) -> Result<()> {
         let (reply, result) = oneshot::channel();
         self.send(Command::Reset { reply }).await?;
@@ -436,6 +458,12 @@ enum Command {
     Reset {
         reply: oneshot::Sender<()>,
     },
+    Rebind {
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Pause {
+        reply: oneshot::Sender<Result<()>>,
+    },
     Park {
         reply: oneshot::Sender<Result<Option<crate::node_cache::SlotFile>>>,
     },
@@ -513,6 +541,12 @@ impl DatabaseService {
             Command::Reset { reply } => {
                 self.session.reset();
                 let _ = reply.send(());
+            }
+            Command::Rebind { reply } => {
+                let _ = reply.send(self.session.rebind().await);
+            }
+            Command::Pause { reply } => {
+                let _ = reply.send(self.session.pause().await);
             }
             Command::Park { reply } => {
                 let _ = reply.send(self.session.park().await);
@@ -630,4 +664,38 @@ impl DatabaseService {
         let _ = completion.reply.send(result);
         success
     }
+}
+
+/// Runs a scratch database at `path` through the actor database engine, so a VM restored from a
+/// snapshot has met SQLite's code before it reopens an actor's database.
+pub(crate) async fn warm_sqlite(path: std::path::PathBuf) -> Result<()> {
+    struct Discard;
+    impl RowSink for Discard {
+        fn columns(&mut self, _: &[&str]) -> Result<()> {
+            Ok(())
+        }
+        fn row(&mut self, _: &[crate::actor::SqlCell<'_>]) -> Result<()> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let _ = tokio::fs::remove_file(&path).await;
+    let database = sqlite::SqliteDatabase::open(path.clone()).await?;
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS warm (x)",
+        "INSERT INTO warm VALUES (1)",
+        "SELECT count(*) FROM warm",
+    ] {
+        let call = DatabaseCall::Exec {
+            sql: sql.into(),
+            bindings: Vec::new(),
+            immediate: true,
+        };
+        database.call(call, Box::new(Discard)).await?.result?;
+    }
+    drop(database);
+    let _ = tokio::fs::remove_file(&path).await;
+    Ok(())
 }

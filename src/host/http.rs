@@ -21,6 +21,7 @@ use crate::{
 pub(crate) struct ActorHostHttpService {
     host: Arc<ActorHost>,
     data: Arc<ActorData>,
+    host_id: HostId,
     session_id: String,
     auth: ActorJwtVerifier,
     sockets: Arc<HostSockets>,
@@ -35,12 +36,20 @@ impl ActorHostHttpService {
         sockets: Arc<HostSockets>,
     ) -> Self {
         Self {
+            host_id: host.id().clone(),
             host,
             data,
             session_id,
             auth,
             sockets,
         }
+    }
+
+    /// A host resumed from a VM snapshot serves its actor under the identity the resume gave it,
+    /// which invocation tickets name.
+    pub(crate) fn with_host_id(mut self, host_id: HostId) -> Self {
+        self.host_id = host_id;
+        self
     }
 
     pub(crate) fn router(self) -> Router {
@@ -171,7 +180,7 @@ impl ActorHostHttpService {
         actor.validate().map_err(bad_request)?;
         validate_host_request(
             principal,
-            self.host.id(),
+            &self.host_id,
             &self.session_id,
             actor,
             owner_epoch,

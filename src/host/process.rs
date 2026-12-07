@@ -66,6 +66,7 @@ pub(super) async fn serve_assigned_host(
 ) -> Result<()> {
     let readiness = warm.as_mut().and_then(|warm| warm.readiness.take());
     let operation = warm.as_mut().and_then(|warm| warm.operation.take());
+    let suspension = warm.as_mut().and_then(|warm| warm.suspension.take());
     let host_id = &config.identity.host_id;
     let prepared = match prepare_actor_host(&config, &mut timings, warm).await {
         Ok(prepared) => prepared,
@@ -104,6 +105,7 @@ pub(super) async fn serve_assigned_host(
     );
     let mut started = false;
     let initialized = async {
+        let activation = Instant::now();
         let owner_epoch = initialize_executor(
             &executor_connection,
             &host,
@@ -127,6 +129,7 @@ pub(super) async fn serve_assigned_host(
             tokio::fs::write(&temporary, serde_json::to_vec(&ready)?).await?;
             tokio::fs::rename(temporary, path).await?;
         }
+        let initialized_ms = activation.elapsed().as_secs_f64() * 1000.0;
         ready.initial_reply = match operation {
             Some(operation) => {
                 started = true;
@@ -138,6 +141,11 @@ pub(super) async fn serve_assigned_host(
             }
             None => None,
         };
+        tracing::info!(
+            event = "host_activation_marks",
+            initialized_ms,
+            initial_call_ms = activation.elapsed().as_secs_f64() * 1000.0 - initialized_ms
+        );
         ready.lease = storage.current_lease()?;
         anyhow::Ok(ready)
     }
@@ -154,53 +162,113 @@ pub(super) async fn serve_assigned_host(
             return Err(error);
         }
     };
-    let lifecycle = super::lifecycle::HostLifecycle::start(
-        control_plane,
-        ready.owner_epoch,
-        config.resources.clone(),
-        executor_connection.executor(),
-        database.clone(),
-        host.status(),
-    )?;
+    let owner_epoch = ready.owner_epoch;
     let session_started = Instant::now();
     if let Some(readiness) = readiness {
         let _ = readiness.send(Ok(ready));
     }
     timings.executor_notified_at_ms = Some(timings.elapsed_ms());
+    let mut lifecycle = Some(super::lifecycle::HostLifecycle::start(
+        control_plane.clone(),
+        owner_epoch,
+        config.resources.clone(),
+        executor_connection.executor(),
+        database.clone(),
+        host.status(),
+    )?);
+    let executor = executor_connection.executor();
     log_startup(host_id, &timings, "ready", None);
     let executor_stop = CancellationToken::new();
-    let server_stop = CancellationToken::new();
-    let serving = server_stop.clone();
-    let routes = service.router();
-    let mut server = Box::pin(async move {
-        axum::serve(listener, routes)
-            .with_graceful_shutdown(async move { serving.cancelled().await })
-            .await
-            .context("serve actor host endpoints")
-    });
+    let mut server_stop = CancellationToken::new();
+    let mut server = serve_endpoints(listener, service.router(), server_stop.clone());
     let mut executor_task = Box::pin(executor_connection.run(executor_stop.clone()).fuse());
+    let requested = std::sync::atomic::AtomicBool::new(false);
     let shutdown = async {
         tokio::select! { () = shutdown => {}, () = storage.stop.cancelled() => {} }
+        requested.store(true, std::sync::atomic::Ordering::SeqCst);
     };
     tokio::pin!(shutdown);
+    let mut lease = lease;
+    let mut renewal = Some(renewal);
+    let mut idle_timeout = config.idle_timeout;
+    let running = RunningCode::of(&config);
 
     info!(%host_id, route, "durable-actors host is ready");
-    let stop_result = wait_for_host_stop(
-        server.as_mut(),
-        executor_task.as_mut(),
-        &mut javascript,
-        shutdown.as_mut(),
-        &mut lease_lost,
-        &mut status,
-        config.idle_timeout,
-    )
-    .await;
+    let stop_result = loop {
+        let stopped = wait_for_host_stop(
+            server.as_mut(),
+            executor_task.as_mut(),
+            &mut javascript,
+            shutdown.as_mut(),
+            &mut lease_lost,
+            &mut status,
+            idle_timeout,
+            suspension.as_ref().map(|suspension| &*suspension.evict),
+        )
+        .await;
+        let idle = stopped.is_ok() && !requested.load(std::sync::atomic::Ordering::SeqCst);
+        let Some(suspension) = suspension.as_ref().filter(|_| idle) else {
+            break stopped;
+        };
+        let suspending = Instant::now();
+        if let Some(lifecycle) = &lifecycle {
+            lifecycle.draining();
+        }
+        server_stop.cancel();
+        let _ = tokio::time::timeout(HOST_TASK_SHUTDOWN_TIMEOUT, server.as_mut()).await;
+        // Frees the host port, which the resumed session binds again.
+        drop(std::mem::replace(&mut server, Box::pin(async { Ok(()) })));
+        let released = storage
+            .finish(tokio::time::Instant::now() + Duration::from_secs(28))
+            .await;
+        // Reported once ownership is sealed, so the control plane keeps the sealed owner for the
+        // actor's next wake.
+        if let Some(lifecycle) = lifecycle.take() {
+            lifecycle.stop().await;
+        }
+        if let Some(renewal) = renewal.take() {
+            let _ = renewal.shutdown().await;
+        }
+        if let Err(error) = released {
+            stop_executor(&host, &executor_stop, executor_task).await;
+            return Err(error.context("suspending host could not release its actor"));
+        }
+        database.pause().await;
+        info!(
+            event = "host_suspendable",
+            duration_ms = suspending.elapsed().as_secs_f64() * 1000.0
+        );
+        let resumed = suspend_until_resumed(
+            suspension,
+            &running,
+            Resident {
+                storage: &storage,
+                control_plane: &control_plane,
+                host: &host,
+                database: &database,
+                sockets: &sockets,
+                executor: &executor,
+            },
+            executor_task.as_mut(),
+            &mut javascript,
+        )
+        .await?;
+        lease = resumed.lease;
+        lease_lost = resumed.renewal.lease_lost();
+        renewal = Some(resumed.renewal);
+        lifecycle = Some(resumed.lifecycle);
+        idle_timeout = resumed.idle_timeout;
+        server_stop = CancellationToken::new();
+        server = serve_endpoints(resumed.listener, resumed.routes, server_stop.clone());
+    };
     let shutdown_started = Instant::now();
     let shutdown_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     // Keep answering until the actor is released: calls routed here meanwhile get a refusal they
     // can retry, rather than a reset whose outcome is unknown.
     let unregister_result = serve_during(server.as_mut(), async {
-        lifecycle.draining();
+        if let Some(lifecycle) = &lifecycle {
+            lifecycle.draining();
+        }
         stop_executor(&host, &executor_stop, executor_task).await;
         drop(javascript);
         let result = storage
@@ -209,13 +277,19 @@ pub(super) async fn serve_assigned_host(
         if result.is_ok() {
             database.park(PARK_BUDGET).await;
         }
-        lifecycle.stop().await;
+        if let Some(lifecycle) = lifecycle.take() {
+            lifecycle.stop().await;
+        }
         result
     })
     .await;
     server_stop.cancel();
     let _ = tokio::time::timeout(HOST_TASK_SHUTDOWN_TIMEOUT, server).await;
-    let renewal_result = renewal.shutdown().await;
+    let renewal_result = match renewal {
+        Some(renewal) => renewal.shutdown().await,
+        None => Ok(()),
+    };
+    drop(lease);
     info!(
         event = "host_shutdown",
         project_id = %host.actor().project_id,
@@ -236,6 +310,254 @@ pub(super) async fn serve_assigned_host(
     stop_result?;
     renewal_result?;
     unregister_result
+}
+
+type Endpoints = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+fn serve_endpoints(
+    listener: TcpListener,
+    routes: axum::Router,
+    stop: CancellationToken,
+) -> Endpoints {
+    Box::pin(async move {
+        axum::serve(crate::entrypoint::accept_options(listener), routes)
+            .with_graceful_shutdown(async move { stop.cancelled().await })
+            .await
+            .context("serve actor host endpoints")
+    })
+}
+
+/// How a host that suspends instead of exiting when idle is resumed: the VM's agent snapshots it
+/// once it reports `suspendable`, and the control plane later posts a new claim to `/resume`.
+pub(super) struct Suspension {
+    pub resume: super::assignment::ResumeSlot,
+    pub ready_file: std::path::PathBuf,
+    pub runtime: ActorRuntime,
+    /// Asks the spare's control server to drop its connections, and its answer.
+    pub reconnect: Arc<tokio::sync::Notify>,
+    pub reconnected: Arc<tokio::sync::Notify>,
+    /// The VM's agent needs the room: an idle host suspends now rather than at its timeout.
+    pub evict: Arc<tokio::sync::Notify>,
+    pub guest_keys: Option<crate::node_cache::GuestSlotKeys>,
+}
+
+/// The code and customer environment a host runs, which a resumed snapshot must still match.
+#[derive(PartialEq)]
+struct RunningCode {
+    entrypoint: Option<String>,
+    bundle: Option<String>,
+    environment: std::collections::HashMap<String, String>,
+}
+
+impl RunningCode {
+    fn of(config: &ActorHostConfig) -> Self {
+        Self {
+            entrypoint: config.executor.entrypoint.clone(),
+            bundle: config
+                .executor
+                .bundle
+                .as_ref()
+                .and_then(|bundle| serde_json::to_string(bundle).ok()),
+            environment: config.executor.environment.clone(),
+        }
+    }
+}
+
+/// What a suspended host keeps across the suspension: the executor with its resident actor and the
+/// open database.
+struct Resident<'a> {
+    storage: &'a Arc<super::storage::HostStorage>,
+    control_plane: &'a Arc<ControlPlaneClient>,
+    host: &'a Arc<ActorHost>,
+    database: &'a Arc<super::HostDatabase>,
+    sockets: &'a Arc<super::sockets::HostSockets>,
+    executor: &'a Arc<dyn crate::actor::ActorExecutor>,
+}
+
+struct ResumedSession {
+    listener: TcpListener,
+    routes: axum::Router,
+    lease: Arc<HostLeaseMaintainer>,
+    renewal: LeaseRenewalTask,
+    lifecycle: super::lifecycle::HostLifecycle,
+    idle_timeout: Duration,
+}
+
+/// Waits, after ownership was released, for the control plane to resume this host with a new
+/// claim. A claim that does not build on the checkpoint the host sealed is refused, and the host
+/// exits.
+async fn suspend_until_resumed<ExecutorFuture>(
+    suspension: &Suspension,
+    running: &RunningCode,
+    resident: Resident<'_>,
+    mut executor_task: std::pin::Pin<&mut ExecutorFuture>,
+    javascript: &mut tokio::process::Child,
+) -> Result<ResumedSession>
+where
+    ExecutorFuture: Future<Output = Result<()>> + ?Sized,
+{
+    let (send, receive) = tokio::sync::oneshot::channel();
+    *suspension.resume.lock().await = Some(send);
+    suspension.reconnect.notify_one();
+    let _ = tokio::time::timeout(
+        HOST_TASK_SHUTDOWN_TIMEOUT,
+        suspension.reconnected.notified(),
+    )
+    .await;
+    let temporary = suspension.ready_file.with_extension("suspending");
+    tokio::fs::write(&temporary, b"suspendable\n").await?;
+    tokio::fs::rename(&temporary, &suspension.ready_file).await?;
+    let assigned = tokio::select! {
+        assigned = receive => assigned.context("resume channel closed")?,
+        result = executor_task.as_mut() => anyhow::bail!("executor stopped while suspended: {result:?}"),
+        status = javascript.wait() => anyhow::bail!("executor exited while suspended: {}", status?),
+    };
+    let started = Instant::now();
+    let frozen_connections = super::frozen_connections::shut();
+    let readiness = Some(assigned.ready);
+    let resumed = resume(
+        suspension,
+        running,
+        &resident,
+        assigned.environment,
+        assigned.operation,
+        started,
+    )
+    .await;
+    match resumed {
+        Ok((session, ready)) => {
+            if let Some(readiness) = readiness {
+                let _ = readiness.send(Ok(ready));
+            }
+            info!(
+                event = "host_frozen_connections_shut",
+                count = frozen_connections
+            );
+            Ok(session)
+        }
+        Err(error) => {
+            let stale = error.is::<super::storage::StaleSuspension>();
+            info!(event = "host_resume_refused", stale, error = %format!("{error:#}"),
+                duration_ms = started.elapsed().as_secs_f64() * 1000.0);
+            super::assignment::decline(readiness);
+            Err(error)
+        }
+    }
+}
+
+/// Leases need the guest's clock, which stopped at the snapshot. The node's agent sets it while
+/// the control plane's resume travels, then init marks the ready file `resumed`.
+async fn wait_for_guest_clock(ready_file: &std::path::Path, started: Instant) -> Result<()> {
+    while tokio::fs::read_to_string(ready_file)
+        .await
+        .is_ok_and(|state| state.trim() == "suspendable")
+    {
+        anyhow::ensure!(
+            started.elapsed() < Duration::from_secs(5),
+            "the guest clock was not set after the resume"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    Ok(())
+}
+
+async fn resume(
+    suspension: &Suspension,
+    running: &RunningCode,
+    resident: &Resident<'_>,
+    environment: std::collections::HashMap<String, String>,
+    operation: Option<crate::sandbox::assignment::InitialOperation>,
+    started: Instant,
+) -> Result<(ResumedSession, HostReadiness)> {
+    let ms = |at: Instant| at.elapsed().as_secs_f64() * 1000.0;
+    let config = super::spare::assigned_config(&environment, suspension.runtime)?;
+    anyhow::ensure!(
+        config.assignment.actor == *resident.host.actor(),
+        "suspended host holds another actor"
+    );
+    // A deploy or a secret change leaves the actor's data as it was, but the snapshot still runs
+    // the old code with the old environment.
+    if RunningCode::of(&config) != *running {
+        return Err(super::storage::StaleSuspension.into());
+    }
+    if let Some(keys) = &suspension.guest_keys {
+        keys.set(&config.invocation_auth.public_keys)?;
+    }
+    let identity = &config.identity;
+    resident.storage.resume(
+        config.assignment.claim.clone(),
+        identity.host_id.clone(),
+        identity.session_id.clone(),
+        config.storage.tokens.clone(),
+    )?;
+    resident
+        .control_plane
+        .reconnect(&config.control_plane.url)?;
+    resident
+        .control_plane
+        .replace_token(&config.control_plane.host_token)?;
+    let configured_ms = ms(started);
+    let (listener, route, endpoint) =
+        bind_host_listener(&config.network, &identity.host_id, None).await?;
+    wait_for_guest_clock(&suspension.ready_file, started).await?;
+    let clock_ms = ms(started);
+    let (lease, renewal) = prepare_storage(
+        &identity.session_id,
+        &config.lease,
+        &endpoint,
+        resident.storage.clone(),
+    )
+    .await?;
+    let leased_ms = ms(started);
+    resident.database.rebind().await?;
+    let owner_epoch = resident.host.activate().await?.owner_epoch;
+    let activated_ms = ms(started);
+    let service = ActorHostHttpService::new(
+        resident.host.clone(),
+        Arc::new(super::data::ActorData::new(resident.database.clone())),
+        identity.session_id.clone(),
+        invocation_verifier(&config.invocation_auth)?,
+        resident.sockets.clone(),
+    )
+    .with_host_id(identity.host_id.clone());
+    let initial_reply = match operation {
+        Some(operation) => Some(
+            service
+                .execute_initial(operation, owner_epoch, ms(started))
+                .await?,
+        ),
+        None => None,
+    };
+    let lifecycle = super::lifecycle::HostLifecycle::start(
+        resident.control_plane.clone(),
+        owner_epoch,
+        config.resources.clone(),
+        resident.executor.clone(),
+        resident.database.clone(),
+        resident.host.status(),
+    )?;
+    info!(event = "host_resumed", host_id = %identity.host_id, owner_epoch, configured_ms, clock_ms,
+        leased_ms, activated_ms, duration_ms = ms(started));
+    let ready = HostReadiness {
+        initial_reply,
+        host_id: identity.host_id.clone(),
+        session_id: identity.session_id.clone(),
+        route,
+        canonical_region: config.storage.region.clone(),
+        owner_epoch,
+        lease: resident.storage.current_lease()?,
+    };
+    Ok((
+        ResumedSession {
+            listener,
+            routes: service.router(),
+            lease,
+            renewal,
+            lifecycle,
+            idle_timeout: config.idle_timeout,
+        },
+        ready,
+    ))
 }
 
 async fn initialize_executor(
@@ -584,6 +906,7 @@ async fn wait_for_host_stop<ServerFuture, ExecutorFuture, ShutdownFuture>(
     lease_lost: &mut tokio::sync::watch::Receiver<bool>,
     status: &mut tokio::sync::watch::Receiver<ActorStatus>,
     idle_timeout: Duration,
+    evict: Option<&tokio::sync::Notify>,
 ) -> Result<()>
 where
     ServerFuture: Future<Output = Result<()>> + ?Sized,
@@ -617,7 +940,17 @@ where
                 if status.has_changed().unwrap_or(true) { continue; }
                 break Ok(());
             },
+            () = evicted(evict) => {
+                if idle_since.is_some() && !status.has_changed().unwrap_or(true) { break Ok(()); }
+            },
         }
+    }
+}
+
+async fn evicted(evict: Option<&tokio::sync::Notify>) {
+    match evict {
+        Some(evict) => evict.notified().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -628,8 +961,8 @@ async fn idle_elapsed(idle_since: Option<tokio::time::Instant>, timeout: Duratio
     }
 }
 
-async fn serve_during<T>(
-    server: std::pin::Pin<&mut impl Future>,
+async fn serve_during<T, ServerFuture: Future + ?Sized>(
+    server: std::pin::Pin<&mut ServerFuture>,
     work: impl Future<Output = T>,
 ) -> T {
     tokio::pin!(work);

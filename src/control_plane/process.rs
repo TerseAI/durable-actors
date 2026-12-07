@@ -134,6 +134,7 @@ pub struct SandboxProviderConfig {
 pub(crate) enum SandboxBackend {
     Gke(GkeConfig),
     Modal(ModalConfig),
+    Firecracker(crate::sandbox::firecracker::FirecrackerConfig),
 }
 
 impl ControlPlaneProcessConfig {
@@ -172,10 +173,13 @@ async fn serve_routes(
     routes: tonic::service::Routes,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    axum::serve(listener, routes.into_axum_router())
-        .with_graceful_shutdown(shutdown)
-        .await
-        .context("serve durable-actors control plane")
+    axum::serve(
+        crate::entrypoint::accept_options(listener),
+        routes.into_axum_router(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .context("serve durable-actors control plane")
 }
 
 async fn control_plane_routes(
@@ -504,6 +508,9 @@ async fn sandbox_provider(
         SandboxBackend::Gke(gke) => {
             crate::sandbox::gke::provider(gke.clone(), secrets, connections, kills).await?
         }
+        SandboxBackend::Firecracker(firecracker) => {
+            crate::sandbox::firecracker::provider(firecracker.clone(), secrets, connections)?
+        }
         SandboxBackend::Modal(modal) => {
             crate::sandbox::modal::provider(
                 modal.clone(),
@@ -517,6 +524,50 @@ async fn sandbox_provider(
             .await?
         }
     }))
+}
+
+fn firecracker_config(
+    get: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<crate::sandbox::firecracker::FirecrackerConfig> {
+    let number = |value: Option<String>, name: &str, default: u64| -> Result<u64> {
+        value
+            .map_or(Ok(default), |value| value.parse())
+            .with_context(|| format!("{name} must be an integer"))
+    };
+    let capacity = match get("DURABLE_ACTORS_FIRECRACKER_HOST_MEMORY_MIB") {
+        Some(memory) => Some(crate::sandbox::firecracker::capacity::CapacityConfig {
+            node_memory_mib: number(
+                Some(memory),
+                "DURABLE_ACTORS_FIRECRACKER_HOST_MEMORY_MIB",
+                0,
+            )?,
+            headroom_mib: number(
+                get("DURABLE_ACTORS_FIRECRACKER_HEADROOM_MIB"),
+                "DURABLE_ACTORS_FIRECRACKER_HEADROOM_MIB",
+                8192,
+            )?,
+            min_nodes: pool_number(get, "DURABLE_ACTORS_FIRECRACKER_MIN_HOSTS", 1, 0, 1000)?,
+            max_nodes: pool_number(get, "DURABLE_ACTORS_FIRECRACKER_MAX_HOSTS", 1, 1, 1000)?,
+            interval: Duration::from_secs(10),
+        }),
+        None => None,
+    };
+    Ok(crate::sandbox::firecracker::FirecrackerConfig {
+        hosts: crate::sandbox::firecracker::compute::HostGroup {
+            project: required(get, "DURABLE_ACTORS_FIRECRACKER_PROJECT")?,
+            zone: required(get, "DURABLE_ACTORS_FIRECRACKER_ZONE")?,
+            group: required(get, "DURABLE_ACTORS_FIRECRACKER_HOST_GROUP")?,
+            label: get("DURABLE_ACTORS_FIRECRACKER_HOST_LABEL")
+                .unwrap_or_else(|| "durable-actors-firecracker".into()),
+        },
+        agent_port: number(
+            get("DURABLE_ACTORS_FIRECRACKER_AGENT_PORT"),
+            "DURABLE_ACTORS_FIRECRACKER_AGENT_PORT",
+            7200,
+        )? as u16,
+        agent_token: required(get, "DURABLE_ACTORS_FIRECRACKER_AGENT_TOKEN")?,
+        capacity,
+    })
 }
 
 /// Runs the one replica that fills, trims and cleans up the warm pool for every serving replica.
@@ -566,6 +617,12 @@ pub async fn serve_pool_manager(
         .context("bind durable-actors pool manager")?;
     let stop = tokio_util::sync::CancellationToken::new();
     let housekeeping = tokio::spawn(pool.run(registry, stop.clone()));
+    if let SandboxBackend::Firecracker(firecracker) = &config.sandbox_provider.backend {
+        tokio::spawn(crate::sandbox::firecracker::capacity::run(
+            firecracker.clone(),
+            stop.clone(),
+        ));
+    }
     let sweep = history_sweep(&config.storage, &database, stop.clone())?;
     info!(bind = %config.bind, "durable-actors pool manager is ready");
     axum::serve(listener, routes)
@@ -1111,6 +1168,10 @@ fn sandbox_backend(
                 regions,
             ))
         }
+        "firecracker" => Ok((
+            SandboxBackend::Firecracker(firecracker_config(get)?),
+            placement_zones(get)?.into_keys().collect(),
+        )),
         "modal" => {
             let url = reqwest::Url::parse(control_plane_url)?;
             ensure!(

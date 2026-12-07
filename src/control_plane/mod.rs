@@ -73,7 +73,7 @@ pub(crate) use self::{
 };
 pub use crate::request_traces::persistence::clickhouse::ClickHouseConfig;
 
-mod platform_telemetry;
+pub(crate) mod platform_telemetry;
 mod socket_bus;
 pub(crate) mod socket_gateway;
 mod socket_inventory;

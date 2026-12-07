@@ -78,6 +78,7 @@ async fn prewarmed_assignment_uses_ready_host_without_creating_a_pod() -> Result
         retires: AtomicUsize::new(0),
     });
     let provider = RemoteSandboxProvider {
+        prestarts: Default::default(),
         name: "gke",
         cluster: cluster.clone(),
         secrets: Arc::new(Secrets),
@@ -128,6 +129,7 @@ fn request() -> Result<EnsureHostRequest> {
         session_id: uuid::Uuid::new_v4().to_string(),
         host_token: "host-jwt".into(),
         slot_token: None,
+        preferred_node: None,
         jwt_public_keys: "{}".into(),
         otlp_endpoint: None,
         control_plane_url: "http://control:7100".into(),
@@ -199,6 +201,7 @@ impl HostAssignment for ExpiredAssignment {
 #[tokio::test]
 async fn assignment_rejects_a_host_whose_lease_expired_before_its_reply() -> Result<()> {
     let provider = RemoteSandboxProvider {
+        prestarts: Default::default(),
         name: "gke",
         secrets: Arc::new(Secrets),
         cluster: Arc::new(Cluster {
@@ -220,6 +223,7 @@ async fn modal_assignment_failure_retires_the_claimed_spare() -> Result<()> {
         retires: AtomicUsize::new(0),
     });
     let provider = RemoteSandboxProvider {
+        prestarts: Default::default(),
         name: "modal",
         secrets: Arc::new(Secrets),
         cluster: cluster.clone(),

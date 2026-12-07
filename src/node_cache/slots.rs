@@ -75,6 +75,8 @@ pub(super) enum SlotLayout {
     /// A directory per local host, named by the token's host ID. The local runtime creates it and
     /// deletes it when the host exits.
     Hosts(PathBuf),
+    /// The one slot of a host inside its own VM, on the disk that also holds this node cache.
+    Guest(PathBuf),
 }
 
 impl SqliteSlots {
@@ -164,6 +166,7 @@ impl SqliteSlots {
         match self.layout.as_ref()? {
             SlotLayout::Kubelet(_) => host.slot.as_deref(),
             SlotLayout::Hosts(_) => Some(host.host_id.as_str()),
+            SlotLayout::Guest(_) => Some("guest"),
         }
     }
 
@@ -195,6 +198,7 @@ impl SqliteSlots {
                 ensure!(uid.hyphenated().to_string() == name, "invalid slot");
                 Ok(pods.join(name).join("volumes/kubernetes.io~empty-dir/slot"))
             }
+            SlotLayout::Guest(slot) => Ok(slot.clone()),
             SlotLayout::Hosts(hosts) => {
                 ensure!(
                     !name.is_empty()

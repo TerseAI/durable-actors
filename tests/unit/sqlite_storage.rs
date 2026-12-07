@@ -124,6 +124,46 @@ async fn resumed_restore_captures_the_next_write_as_a_delta() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_restarted_open_database_captures_the_next_write_as_a_delta() -> Result<()> {
+    let replication = Arc::new(Litestream::default());
+    let mut capture =
+        SqliteCapture::new(CaptureDirectory::temporary()?, replication.clone(), None).await?;
+    let db = rusqlite::Connection::open(capture.path())?;
+    db.execute_batch(
+        "CREATE TABLE entries(value BLOB);
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 64)
+        INSERT INTO entries SELECT zeroblob(4000) FROM n;",
+    )?;
+    let first = replication.sync(&capture.path()).await?;
+    let mut files = capture.capture(first).await?;
+    capture.pause().await?;
+    capture.restart(None, true).await?;
+    assert_eq!(capture.txid(), first);
+    db.execute("INSERT INTO entries VALUES (x'01')", [])?;
+    let second = replication.sync(&capture.path()).await?;
+    let delta = capture.capture(second).await?;
+    assert_eq!(delta.first().map(|file| file.first), Some(first + 1));
+    let full: usize = files.iter().map(|file| file.data.len()).sum();
+    assert!(delta.iter().map(|file| file.data.len()).sum::<usize>() * 8 < full);
+    files.extend(delta);
+    let restored = SqliteCapture::restore(
+        CaptureDirectory::temporary()?,
+        replication,
+        &files,
+        second,
+        None,
+        false,
+    )
+    .await?;
+    let db = rusqlite::Connection::open(restored.path())?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM entries", [], |r| r.get::<_, i64>(0))?,
+        65
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_closed_slot_database_reopens_in_place_and_resumes_its_history() -> Result<()> {
     let replication = Arc::new(Litestream::default());
     let slot = tempfile::tempdir()?;

@@ -42,6 +42,9 @@ async fn run(cli: Cli) -> Result<()> {
         }
         "socket_edge" => serve_socket_edge(SocketEdgeConfig::from_env()?, shutdown).await,
         "node_cache" => durable_actors::node_cache::serve_node_cache(shutdown).await,
+        "firecracker_agent" => {
+            Box::pin(durable_actors::sandbox::firecracker::agent::serve(shutdown)).await
+        }
         role => durable_actors::host::serve_role(role, shutdown).await,
     }
 }

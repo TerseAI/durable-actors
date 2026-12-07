@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path"
 import { z } from "zod"
 
 import { ActorSession, connectSocket, parseHostSettings } from "./actor-host.js"
+import { warmUp } from "./warmup.js"
 
 /** Starts before it is known whose code it will run, so that the runtime is already loaded when it is told. */
 async function runGenericHost(): Promise<never> {
@@ -10,6 +11,12 @@ async function runGenericHost(): Promise<never> {
     const socket = await connectSocket(settings.socketPath)
     const assignment = readAssignment(socket)
     await prepareForAssignment()
+    const warmupArtifact = process.env.DURABLE_ACTORS_EXECUTOR_WARMUP
+    if (warmupArtifact) {
+        await warmUp(warmupArtifact)
+        // VMs restored from one snapshot share the engine's Math.random state; each call now draws fresh entropy.
+        Math.random = randomFromCrypto
+    }
     socket.write(`${JSON.stringify({ type: "warm", protocol: 34 })}\n`)
     const { entrypoint, environment } = await assignment
     Object.assign(process.env, environment)
@@ -52,6 +59,11 @@ function readAssignment(socket: Socket): Promise<z.infer<typeof assignmentSchema
 async function prepareForAssignment(): Promise<void> {
     assignmentSchema.parse({ type: "load", entrypoint: "/", environment: {} })
     await import("durable-actors")
+}
+
+function randomFromCrypto(): number {
+    const [high = 0, low = 0] = crypto.getRandomValues(new Uint32Array(2))
+    return ((high >>> 5) * 67_108_864 + (low >>> 6)) / 9_007_199_254_740_992
 }
 
 const assignmentSchema = z.object({
