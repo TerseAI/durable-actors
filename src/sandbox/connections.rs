@@ -6,6 +6,12 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 use super::SpareHandle;
 
+/// A sandbox that is gone may answer nothing, not even with a reset, so a request to one fails
+/// only when a ping goes unanswered: the interval plus the timeout after the sandbox last sent
+/// anything. A live host answers pings while its calls run.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 pub(crate) struct HostConnections {
     pub client: reqwest::Client,
@@ -24,8 +30,8 @@ impl HostConnections {
             client: reqwest::Client::builder()
                 .dns_resolver(resolver.clone())
                 .http2_prior_knowledge()
-                .http2_keep_alive_interval(Duration::from_secs(20))
-                .http2_keep_alive_timeout(Duration::from_secs(5))
+                .http2_keep_alive_interval(KEEP_ALIVE_INTERVAL)
+                .http2_keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
                 .http2_keep_alive_while_idle(true)
                 .pool_idle_timeout(Duration::from_secs(60))
                 .pool_max_idle_per_host(1)

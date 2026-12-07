@@ -53,6 +53,19 @@ fn a_retired_vm_is_no_kill_even_if_it_ran_out_of_memory() {
     assert_eq!(classify(true, None, true), Exit::Retired);
 }
 
+#[test]
+fn a_retired_vm_whose_host_stopped_parks_the_database() {
+    assert_eq!(
+        classify(true, Some("idle unmounted"), false),
+        Exit::Unmounted
+    );
+    assert_eq!(
+        classify(true, Some("failed:-15 unmounted"), false),
+        Exit::Unmounted
+    );
+    assert_eq!(classify(true, Some("failed:1"), false), Exit::Retired);
+}
+
 fn config() -> AgentConfig {
     use crate::sandbox::firecracker::agent::config::{GuestSettings, Images};
     AgentConfig {
@@ -127,5 +140,77 @@ async fn a_draining_agent_starts_no_vm_and_reports_no_free_memory() -> Result<()
     vms.undrain();
     assert!(vms.reserve(&request("do-actor-one"), shape).is_ok());
     assert!(vms.inventory().free_mib() > 0);
+    Ok(())
+}
+
+async fn vms() -> Result<Arc<Vms>> {
+    Ok(Vms::new(
+        Arc::new(config()),
+        Telemetry::connect(None, "node-a").await?,
+    ))
+}
+
+/// Reserves a VM and gives it a process whose guest never answers.
+fn running(vms: &Vms, name: &str) -> Result<u32> {
+    let (slot, _) = vms
+        .reserve(&request(name), vms.shape(&Default::default()))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let process = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()?;
+    vms.attach(name, process, ExitNote::default(), Vec::new())?;
+    Ok(slot)
+}
+
+async fn exited(vms: &Vms, slot: u32) -> bool {
+    let exited = tokio::time::timeout(Duration::from_secs(5), async {
+        while vms.runs_retired(slot) {
+            tokio::time::sleep(KILL_POLL).await;
+        }
+    });
+    exited.await.is_ok()
+}
+
+#[tokio::test]
+async fn retiring_a_vm_the_agent_does_not_run_is_unknown() -> Result<()> {
+    assert_eq!(vms().await?.retire("do-actor-one").await, Retired::Unknown);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retired_vm_that_cannot_be_asked_to_stop_is_killed_at_once() -> Result<()> {
+    let vms = vms().await?;
+    running(&vms, "do-actor-one")?;
+    let retired = tokio::time::timeout(Duration::from_secs(5), vms.retire("do-actor-one"));
+    assert_eq!(retired.await?, Retired::Stopped);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_vm_asked_to_stop_is_killed_once_its_grace_is_over() -> Result<()> {
+    let vms = vms().await?;
+    let slot = running(&vms, "do-actor-one")?;
+    let (_, asked) = vms.retiring("do-actor-one").context("VM missing")?;
+    assert!(asked.is_some());
+
+    vms.kill_overdue(Instant::now() + STOP_GRACE - Duration::from_secs(1));
+    assert!(vms.runs_retired(slot));
+
+    vms.kill_overdue(Instant::now() + STOP_GRACE);
+    assert!(exited(&vms, slot).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_vm_is_asked_to_stop_only_once() -> Result<()> {
+    let vms = vms().await?;
+    running(&vms, "do-actor-one")?;
+    let asked = |vms: &Vms| {
+        vms.retiring("do-actor-one")
+            .map(|(_, asked)| asked.is_some())
+    };
+    assert_eq!(asked(&vms), Some(true));
+    assert_eq!(asked(&vms), Some(false));
     Ok(())
 }

@@ -44,8 +44,9 @@ const VMM_OVERHEAD_MIB: u32 = 64;
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
 /// A guest too busy to answer in time misses one usage sample.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a host asked to stop gets to seal its actor and exit before its VM is killed.
-const STOP_GRACE: Duration = Duration::from_secs(30);
+/// How long a host asked to stop gets to exit before its VM is killed. The host has 28 s to seal
+/// its actor and release its lease, then 10 s to park its database.
+const STOP_GRACE: Duration = Duration::from_secs(45);
 /// How long a killed VM's process gets to exit.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 const KILL_POLL: Duration = Duration::from_millis(10);
@@ -98,6 +99,8 @@ struct Vm {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     /// The platform asked for it to stop, so its exit is no kill.
     retiring: bool,
+    /// When the reaper kills it, if its host was asked to stop and still runs.
+    kill_at: Option<Instant>,
     cpu_usec: Option<(u64, Instant)>,
     /// The slot cgroup's out-of-memory kills before this VM started.
     oom_kills: u64,
@@ -195,13 +198,20 @@ impl Vms {
         }
     }
 
-    /// Kills a VM the platform no longer wants and waits for its process to exit, so the answer
-    /// says the host is gone; the reaper cleans it up.
+    /// Stops a VM the platform no longer wants and waits for its process to exit, so the answer
+    /// says the host is gone; the reaper cleans it up. Its host is asked to stop as on a drain,
+    /// and the reaper kills a VM still running after [`STOP_GRACE`], whether or not the caller
+    /// still waits. A VM that cannot be asked is killed at once.
     pub async fn retire(&self, name: &str) -> Retired {
-        let Some(slot) = self.kill(name) else {
+        let Some((slot, asked)) = self.retiring(name) else {
             return Retired::Unknown;
         };
-        let exited = tokio::time::timeout(KILL_WAIT, async {
+        if let Some(jail) = asked
+            && !stop_host(name, &jail).await
+        {
+            self.kill_retired(slot);
+        }
+        let exited = tokio::time::timeout(STOP_GRACE + KILL_WAIT, async {
             while self.runs_retired(slot) {
                 tokio::time::sleep(KILL_POLL).await;
             }
@@ -259,7 +269,10 @@ impl Vms {
         loop {
             tokio::select! {
                 _ = capacity.tick() => super::node_capacity::report(self.config.clone(), self.inventory()),
-                _ = reap.tick() => self.reap().await,
+                _ = reap.tick() => {
+                    self.kill_overdue(Instant::now());
+                    self.reap().await;
+                }
                 _ = usage.tick() => self.report_usage().await,
                 _ = collect.tick() => {
                     self.code.collect(CODE_SNAPSHOT_UNUSED).await;
@@ -271,14 +284,45 @@ impl Vms {
         }
     }
 
-    fn kill(&self, name: &str) -> Option<u32> {
+    /// Marks a VM retired and returns its slot. The first time, a VM whose process runs gets
+    /// [`STOP_GRACE`], and its jail is returned for its host to be asked to stop.
+    fn retiring(&self, name: &str) -> Option<(u32, Option<Jail>)> {
         let mut state = self.state.lock().unwrap();
         let vm = state.vms.get_mut(name)?;
+        let asked = (!vm.retiring && vm.vmm.is_some()).then(|| vm.jail.clone());
         vm.retiring = true;
-        if let Some(vmm) = vm.vmm.as_mut() {
-            let _ = vmm.start_kill();
+        if asked.is_some() {
+            vm.kill_at = Some(Instant::now() + STOP_GRACE);
         }
-        Some(vm.slot)
+        Some((vm.slot, asked))
+    }
+
+    /// Kills the retired VM in `slot` now.
+    fn kill_retired(&self, slot: u32) {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let retired = state.vms.values_mut();
+        for vm in retired.filter(|vm| vm.slot == slot && vm.retiring) {
+            vm.kill_at = Some(now);
+        }
+        drop(state);
+        self.kill_overdue(now);
+    }
+
+    /// Kills the retired VMs whose time to stop is up.
+    fn kill_overdue(&self, now: Instant) {
+        let mut state = self.state.lock().unwrap();
+        for (name, vm) in &mut state.vms {
+            if vm.kill_at.is_none_or(|at| at > now) {
+                continue;
+            }
+            vm.kill_at = None;
+            if let Some(vmm) = vm.vmm.as_mut() {
+                tracing::warn!(event = "firecracker_vm_stop_killed", vm = %name,
+                    "retired VM killed before its host stopped");
+                let _ = vmm.start_kill();
+            }
+        }
     }
 
     /// Whether the retired VM in `slot` still has a running process. One that was still starting
@@ -307,20 +351,13 @@ impl Vms {
         emptied
     }
 
-    /// Asks each VM's init to stop its host, which seals its actor and exits as an idle one does.
     async fn stop_hosts(&self) {
         let running = self.running();
         tracing::info!(
             event = "firecracker_agent_stopping_hosts",
             vms = running.len()
         );
-        join_all(running.into_iter().map(|(vm, jail)| async move {
-            let asked = tokio::time::timeout(USAGE_TIMEOUT, jail.guest(json!({"op": "stop"})));
-            if !matches!(asked.await, Ok(Ok(_))) {
-                tracing::warn!(vm, "host not asked to stop");
-            }
-        }))
-        .await;
+        join_all(running.iter().map(|(vm, jail)| stop_host(vm, jail))).await;
     }
 
     fn kill_all(&self) {
@@ -389,6 +426,7 @@ impl Vms {
                 exit: ExitNote::default(),
                 tasks: Vec::new(),
                 retiring: false,
+                kill_at: None,
                 cpu_usec: None,
                 oom_kills: 0,
                 furnished: false,
@@ -697,7 +735,8 @@ impl Vms {
             vm.exit.reason().as_deref(),
             telemetry::oom_kills(&vm.jail.cgroup()) > vm.oom_kills,
         );
-        tracing::info!(event = "firecracker_vm_exited", vm = %sandbox, exit = ?exit);
+        tracing::info!(event = "firecracker_vm_exited", vm = %sandbox, exit = ?exit,
+            retired = vm.retiring);
         let kept = match &exit {
             Exit::Unmounted => self.park(&vm, &sandbox).await,
             Exit::Failed => {
@@ -798,9 +837,10 @@ impl Vms {
 }
 
 /// What became of a VM the platform retired.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Retired {
     Stopped,
-    /// Its process outlived [`KILL_WAIT`].
+    /// Its process outlived its kill by [`KILL_WAIT`].
     Running,
     Unknown,
 }
@@ -930,9 +970,23 @@ pub(super) fn entropy() -> Result<String> {
     Ok(entropy.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// Asks a VM's init to stop its host, which seals its actor and exits as an idle one does.
+async fn stop_host(vm: &str, jail: &Jail) -> bool {
+    let asked = tokio::time::timeout(USAGE_TIMEOUT, jail.guest(json!({"op": "stop"})));
+    let asked = matches!(asked.await, Ok(Ok(_)));
+    if !asked {
+        tracing::warn!(vm, "host not asked to stop");
+    }
+    asked
+}
+
 pub(super) fn classify(retiring: bool, note: Option<&str>, host_oom: bool) -> Exit {
     if retiring {
-        return Exit::Retired;
+        // A retired VM whose host stopped when asked left its disk as an idle one does.
+        return match note.is_some_and(|note| note.contains("unmounted")) {
+            true => Exit::Unmounted,
+            false => Exit::Retired,
+        };
     }
     if host_oom {
         return Exit::Killed(KillReason::OutOfMemory);
