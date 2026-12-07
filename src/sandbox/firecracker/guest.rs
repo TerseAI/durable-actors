@@ -270,13 +270,18 @@ fn forward_logs(output: impl Read + Send + 'static) {
     }
 }
 
-fn watch_ready_file() -> Result<Inotify> {
+/// One watch for init's lifetime: closing an inotify waits ~18 ms on a kernel grace period.
+fn ready_file_changes() -> Result<&'static Inotify> {
+    static CHANGES: std::sync::OnceLock<Inotify> = std::sync::OnceLock::new();
+    if let Some(changes) = CHANGES.get() {
+        return Ok(changes);
+    }
     let changes = Inotify::init(InitFlags::IN_CLOEXEC)?;
     changes.add_watch(
         "/tmp",
         AddWatchFlags::IN_MOVED_TO | AddWatchFlags::IN_CLOSE_WRITE,
     )?;
-    Ok(changes)
+    Ok(CHANGES.get_or_init(|| changes))
 }
 
 fn connect_node(port: u32) -> Result<File> {
@@ -516,7 +521,7 @@ fn mount_slot() -> Result<()> {
 
 /// Waits for the host to write one of `states` to its ready file, woken by each write in /tmp.
 fn await_state(states: &[&str], timeout: Duration) -> Result<String> {
-    let changes = watch_ready_file()?;
+    let changes = ready_file_changes()?;
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(state) = read_state().filter(|state| states.contains(&state.as_str())) {
@@ -526,7 +531,7 @@ fn await_state(states: &[&str], timeout: Duration) -> Result<String> {
             bail!("the host did not reach {states:?}");
         };
         let mut poll = libc::pollfd {
-            fd: std::os::fd::AsRawFd::as_raw_fd(&std::os::fd::AsFd::as_fd(&changes)),
+            fd: std::os::fd::AsRawFd::as_raw_fd(&std::os::fd::AsFd::as_fd(changes)),
             events: libc::POLLIN,
             revents: 0,
         };
