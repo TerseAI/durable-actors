@@ -64,6 +64,11 @@ impl Templates {
             .await?;
         Ok(Template::at(directory))
     }
+
+    /// Held by whoever uses the network namespace templates and snapshots are built in.
+    pub async fn building(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.building.lock().await
+    }
 }
 
 async fn build(config: &AgentConfig, shape: VmShape) -> Result<PathBuf> {
@@ -121,7 +126,7 @@ async fn boot_and_snapshot(config: &AgentConfig, shape: VmShape, jail: &Jail) ->
 }
 
 /// Every path is relative to the jail, so VMs restored in their own jails open their own copies.
-async fn link_images(config: &AgentConfig, jail: &Jail) -> Result<()> {
+pub(super) async fn link_images(config: &AgentConfig, jail: &Jail) -> Result<()> {
     let local = config.local_images();
     jail.link(&local.join("vmlinux"), "vmlinux").await?;
     jail.link(&local.join("rootfs.ext4"), "rootfs.ext4").await?;

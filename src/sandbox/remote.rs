@@ -284,6 +284,7 @@ fn spare_request(request: &EnsureHostRequest) -> CreateSpareRequest {
         placement: request.actor.clone().map(|actor| SparePlacement {
             actor,
             node: request.preferred_node.clone(),
+            code: request.code_snapshot.clone(),
         }),
     }
 }

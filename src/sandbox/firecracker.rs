@@ -239,6 +239,7 @@ impl SandboxCluster for Arc<Fleet> {
             name: request.name.clone(),
             actor: placement.actor.clone(),
             resources: request.resources.clone(),
+            code: placement.code.clone(),
         };
         let mut last = anyhow::anyhow!("no Firecracker agent has room for the VM");
         for agent in self

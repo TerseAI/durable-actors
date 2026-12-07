@@ -16,6 +16,7 @@ use serde_json::json;
 use tokio::{process::Child, sync::Semaphore};
 
 use super::{
+    code_snapshots::{self, CodeSnapshots},
     config::AgentConfig,
     disks::EmptyDisks,
     jail::{Jail, Limits},
@@ -27,6 +28,7 @@ use super::{
 };
 use crate::{
     actor::ActorKey,
+    bundle::ActorBundle,
     platform_events::sandboxes::KillReason,
     sandbox::{
         SpareHandle,
@@ -42,10 +44,14 @@ const VMM_OVERHEAD_MIB: u32 = 64;
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
 /// A guest too busy to answer in time misses one usage sample.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
+const CODE_SNAPSHOT_UNUSED: Duration = Duration::from_secs(6 * 60 * 60);
+/// How long a deployment's first VM is given to install its code before a snapshot is built.
+const CODE_INSTALL_CHECKS: u32 = 60;
 
 pub(super) struct Vms {
     config: Arc<AgentConfig>,
     templates: Arc<Templates>,
+    code: CodeSnapshots,
     parked: ParkedDatabases,
     disks: Arc<EmptyDisks>,
     restores: Semaphore,
@@ -110,6 +116,7 @@ impl Vms {
         );
         Arc::new(Self {
             templates: Arc::new(Templates::new()),
+            code: CodeSnapshots::new(config.templates().join("code")),
             parked: ParkedDatabases::new(
                 config.parked(),
                 config.parked_retention,
@@ -130,6 +137,7 @@ impl Vms {
     /// Builds the default size's template and fills the stock of empty disks.
     pub async fn prepare(&self) -> Result<()> {
         tokio::fs::create_dir_all(self.config.parked()).await?;
+        self.code.clear().await?;
         let cgroups = super::jail::create_slot_cgroups(
             (1..=self.config.slots).collect(),
             self.config.numa_pin,
@@ -166,6 +174,7 @@ impl Vms {
             Ok(vm) => {
                 tracing::info!(event = "firecracker_vm_started", vm = %request.name, shape = %shape.key(),
                     duration_ms = started.elapsed().as_secs_f64() * 1000.0);
+                self.snapshot_code_once(&request, shape);
                 Ok(vm)
             }
             Err(error) => {
@@ -198,6 +207,7 @@ impl Vms {
                 _ = reap.tick() => self.reap().await,
                 _ = usage.tick() => self.report_usage().await,
                 _ = collect.tick() => {
+                    self.code.collect(CODE_SNAPSHOT_UNUSED).await;
                     if let Err(error) = self.parked.collect().await {
                         tracing::warn!(error = %format!("{error:#}"), "parked actors not collected");
                     }
@@ -276,10 +286,11 @@ impl Vms {
             "rootfs.ext4",
         )
         .await?;
-        let hot = self
+        let code = snapshot_key(&request);
+        let template = self
             .exclusively(&request.actor, async {
                 let parked = self.parked.take(&request.actor);
-                let furnished = self.furnish(&jail, shape, parked).await;
+                let furnished = self.furnish(&jail, shape, parked, code.as_deref()).await;
                 self.parked.discard(&request.actor).await;
                 if let Some(vm) = self.state.lock().unwrap().vms.get_mut(&request.name) {
                     vm.furnished = true;
@@ -309,13 +320,14 @@ impl Vms {
         let tasks = vec![relay_host_logs(&jail, exit.clone(), Some(source))?];
         self.attach(&request.name, vmm, exit, tasks)?;
         let wired = marks.lap();
-        load_snapshot(&jail, &self.config, Some(hot)).await?;
+        let from_code = template.from_code;
+        load_snapshot(&jail, &self.config, Some(template.hot)).await?;
         let loaded = marks.lap();
         let steps = resume(&jail, &token, self.config.ready_timeout, &request.name).await?;
         let guest = marks.lap();
         tracing::info!(event = "firecracker_vm_marks", vm = %request.name,
             queued_ms = queued, prepared_ms = prepared, spawned_ms = spawned, wired_ms = wired,
-            loaded_ms = loaded, guest_ms = guest, guest_clock_ms = steps.clock_ms,
+            loaded_ms = loaded, guest_ms = guest, code_snapshot = from_code, guest_clock_ms = steps.clock_ms,
             guest_mount_ms = steps.mount_ms, guest_ready_ms = steps.ready_ms);
         Ok(self.handle(&request.name, slot, token))
     }
@@ -355,15 +367,22 @@ impl Vms {
         Ok(WarmVmm { slot, jail, vmm })
     }
 
-    /// Puts the files the VM restores from in its jail: its size's template, with the actor's
-    /// parked disk or an empty one. Returns where the template lists its hot pages.
+    /// Puts the files the VM restores from in its jail: the snapshot of its deployment's code when
+    /// the node built one, otherwise its size's template, with the actor's parked disk or an empty
+    /// one.
     async fn furnish(
         &self,
         jail: &Jail,
         shape: VmShape,
         parked: Option<PathBuf>,
-    ) -> Result<PathBuf> {
-        let template = self.templates.get(&self.config, shape).await?;
+        code: Option<&str>,
+    ) -> Result<Furnished> {
+        let snapshot = code.and_then(|key| self.code.get(shape, key));
+        let from_code = snapshot.is_some();
+        let template = match snapshot {
+            Some(snapshot) => snapshot,
+            None => self.templates.get(&self.config, shape).await?,
+        };
         jail.link(&template.vmstate, "vmstate").await?;
         jail.link(&template.memory, "memory").await?;
         let disk = match parked {
@@ -371,7 +390,82 @@ impl Vms {
             None => self.disks.take().await?,
         };
         jail.adopt(&disk, "slot.img").await?;
-        Ok(template.hot)
+        Ok(Furnished {
+            hot: template.hot,
+            from_code,
+        })
+    }
+
+    /// After a deployment's first VM here, builds the snapshot its next VMs start from.
+    fn snapshot_code_once(self: &Arc<Self>, request: &CreateVm, shape: VmShape) {
+        let Some(code) = request.code.clone() else {
+            return;
+        };
+        let Ok(bundle) = ActorBundle::decode(&code) else {
+            return;
+        };
+        let key = bundle.key();
+        if !self.code.claim(shape, &key) {
+            return;
+        }
+        let (vms, vm) = (self.clone(), request.name.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            match vms.snapshot_code(&vm, shape, &key, &code, &bundle).await {
+                Ok(()) => {
+                    vms.code.built(shape, &key);
+                    tracing::info!(event = "firecracker_code_snapshot_built", shape = %shape.key(),
+                        duration_ms = started.elapsed().as_secs_f64() * 1000.0);
+                }
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), vm, "code snapshot not built");
+                }
+            }
+        });
+    }
+
+    async fn snapshot_code(
+        &self,
+        vm: &str,
+        shape: VmShape,
+        key: &str,
+        code: &str,
+        bundle: &ActorBundle,
+    ) -> Result<()> {
+        let files = self.installed_code(vm, bundle).await?;
+        let directory = self.code.directory(shape, key);
+        code_snapshots::build(
+            &self.config,
+            &self.templates,
+            shape,
+            code,
+            files,
+            &directory,
+        )
+        .await
+    }
+
+    /// The code `vm`'s host installs once it is assigned its actor.
+    async fn installed_code(
+        &self,
+        vm: &str,
+        bundle: &ActorBundle,
+    ) -> Result<HashMap<String, String>> {
+        for _ in 0..CODE_INSTALL_CHECKS {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let jail = self
+                .state
+                .lock()
+                .unwrap()
+                .vms
+                .get(vm)
+                .map(|vm| vm.jail.clone());
+            let jail = jail.context("the VM stopped before its code was read")?;
+            if let Ok(files) = code_snapshots::read_code(&jail, bundle).await {
+                return Ok(files);
+            }
+        }
+        anyhow::bail!("the VM did not install its code")
     }
 
     /// Hands the running process to the VM's entry, so a failed start or a retirement kills it.
@@ -612,6 +706,18 @@ async fn load(jail: &Jail, memory: serde_json::Value) -> Result<()> {
         }),
     )
     .await
+}
+
+/// What a VM's jail was given to restore from.
+struct Furnished {
+    hot: PathBuf,
+    from_code: bool,
+}
+
+/// The snapshot a VM's code is in: one per bundle.
+fn snapshot_key(request: &CreateVm) -> Option<String> {
+    let bundle = ActorBundle::decode(request.code.as_deref()?).ok()?;
+    Some(bundle.key())
 }
 
 /// How long each step of a template VM's start took inside the guest.

@@ -44,6 +44,7 @@ use serde_json::{Value, json};
 const UID: u32 = 10000;
 const READY: &str = "/tmp/spare-ready";
 const RESUME: &str = "/tmp/spare-resume";
+const PREPARE: &str = "/tmp/spare-prepare";
 /// Written once the actor's disk is mounted, which init does after handing over the token.
 const SLOT_MOUNTED: &str = "/tmp/slot-mounted";
 const HOST_CID: u32 = 2;
@@ -146,6 +147,7 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
         ("DURABLE_ACTORS_PROCESS_ROLE", "spare"),
         ("DURABLE_ACTORS_CONTROL_PLANE_URL", control_plane.as_str()),
         ("DURABLE_ACTORS_SPARE_RESUME_FILE", RESUME),
+        ("DURABLE_ACTORS_SPARE_PREPARE_FILE", PREPARE),
         ("DURABLE_ACTORS_SPARE_READY_FILE", READY),
         ("DURABLE_ACTORS_GUEST_SLOT_MOUNTED", SLOT_MOUNTED),
         ("DURABLE_ACTORS_EXECUTOR_SOCKET", "/tmp/executor.sock"),
@@ -327,6 +329,8 @@ fn handle(line: &str) -> Result<Value> {
     let request: Value = serde_json::from_str(line)?;
     match request["op"].as_str() {
         Some("resume") => resume(&request),
+        Some("prepare") => prepare(&request),
+        Some("read") => read_code(&request),
         Some("clock") => {
             set_clock(&request)?;
             Ok(json!({}))
@@ -361,6 +365,28 @@ fn resume(request: &Value) -> Result<Value> {
         "ready_ms": elapsed_ms(started) - mounted_ms,
         "realtime_ns": now_ns()?,
     }))
+}
+
+/// Hands a VM its deployment's code before a snapshot of it is taken, with its own clock and
+/// randomness for whatever the code draws while it loads. Replies once the executor imported it.
+fn prepare(request: &Value) -> Result<Value> {
+    set_clock_and_entropy(request)?;
+    let pending = format!("{PREPARE}.pending");
+    fs::write(&pending, request["code"].to_string())?;
+    give(&pending)?;
+    fs::rename(&pending, PREPARE)?;
+    let timeout = request["await_s"].as_f64().context("await_s missing")?;
+    await_state(&["prepared"], Duration::from_secs_f64(timeout))?;
+    Ok(json!({}))
+}
+
+/// One file of the code the host installed, for the agent to check and build a snapshot from.
+fn read_code(request: &Value) -> Result<Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let path = request["path"].as_str().context("path missing")?;
+    crate::bundle::validate_path(path)?;
+    let bytes = fs::read(std::path::Path::new("/customer").join(path))?;
+    Ok(json!({"data": STANDARD.encode(bytes)}))
 }
 
 /// What the actor's processes hold and have used, measured in the guest so the kernel's file cache

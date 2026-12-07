@@ -337,6 +337,24 @@ pub(crate) struct WarmExecutor {
 }
 
 impl WarmExecutor {
+    /// Has the executor import the customer's module ahead of `load`, which then finds it loaded.
+    pub(crate) async fn prepare(&mut self, entrypoint: &str) -> Result<()> {
+        let mut bytes =
+            serde_json::to_vec(&serde_json::json!({"type": "prepare", "entrypoint": entrypoint}))?;
+        bytes.push(b'\n');
+        self.writer.write_all(&bytes).await?;
+        ensure!(
+            matches!(
+                read_client_message(&mut self.reader).await?,
+                Some(ActorExecutorClientMessage::Warm {
+                    protocol: ACTOR_EXECUTOR_PROTOCOL_VERSION
+                })
+            ),
+            "generic executor did not import the customer's module"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn load(
         mut self,
         entrypoint: &str,

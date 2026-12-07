@@ -17,6 +17,7 @@ use axum::{
 use super::api::{CreateVm, Inventory};
 use crate::sandbox::SpareHandle;
 
+mod code_snapshots;
 mod config;
 mod disks;
 mod jail;

@@ -288,6 +288,7 @@ async fn prepare_actor_host(
     timings.replication_ready_at_ms = Some(timings.elapsed_ms());
     let invocation_auth = invocation_verifier(&config.invocation_auth)?;
     timings.authentication_ready_at_ms = Some(timings.elapsed_ms());
+    let prepared = warm.as_ref().and_then(|warm| warm.prepared.clone());
     let (warm_listener, warm_executor, warm_storage, warm_control_plane, warm_node_cache) =
         match warm {
             Some(warm) => (
@@ -362,8 +363,13 @@ async fn prepare_actor_host(
         result
     };
     let executor_ready = async {
-        if let Some(bundle) = &config.executor.bundle {
-            storage.install_code(bundle, node_cache.as_ref()).await?;
+        match (&config.executor.bundle, &prepared) {
+            (Some(bundle), Some(key)) => anyhow::ensure!(
+                *key == bundle.key(),
+                "the VM's snapshot holds another deployment's code"
+            ),
+            (Some(bundle), None) => storage.install_code(bundle, node_cache.as_ref()).await?,
+            (None, _) => {}
         }
         let result = if let Some((executor, javascript)) = warm_executor {
             let entrypoint = config

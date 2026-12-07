@@ -19,6 +19,8 @@ pub(super) struct WarmHost {
     pub control_plane: Option<WarmControlPlane>,
     pub node_cache: Option<crate::node_cache::NodeCacheConnection>,
     pub replication: Arc<dyn Replicator>,
+    /// The key of the bundle the VM's snapshot already holds, installed and imported.
+    pub prepared: Option<String>,
 }
 
 pub(super) struct WarmControlPlane {
@@ -43,7 +45,8 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     let runtime = executor_runtime(None, configured_runtime.as_deref())?;
     let mut javascript = spawn_executor_process(true, &mut ipc, runtime)?;
     let resumes = std::env::var_os("DURABLE_ACTORS_SPARE_RESUME_FILE");
-    let (executor, storage, control_plane, node_cache, guest_keys, token) = match resumes {
+    let (executor, storage, control_plane, node_cache, guest_keys, token, prepared) = match resumes
+    {
         Some(resume) => warm_across_snapshot(ipc, &ready, resume.into()).await?,
         None => warm(ipc).await?,
     };
@@ -92,6 +95,7 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
                 control_plane,
                 node_cache,
                 replication,
+                prepared,
             };
             let timings = timings.configuration_loaded();
             serve_assigned_host(config, timings, Some(warm), shutdown).await
@@ -114,6 +118,7 @@ type Warmed = (
     Option<crate::node_cache::NodeCacheConnection>,
     Option<crate::node_cache::GuestSlotKeys>,
     String,
+    Option<String>,
 );
 
 async fn warm(ipc: ActorExecutorListener) -> Result<Warmed> {
@@ -140,6 +145,7 @@ async fn warm(ipc: ActorExecutorListener) -> Result<Warmed> {
         node_cache?,
         None,
         token,
+        None,
     ))
 }
 
@@ -151,7 +157,7 @@ async fn warm_across_snapshot(
     ready: &str,
     resume: std::path::PathBuf,
 ) -> Result<Warmed> {
-    let (executor, storage, ()) = tokio::try_join!(
+    let (mut executor, storage, ()) = tokio::try_join!(
         async { tokio::time::timeout(Duration::from_secs(30), ipc.accept_warm()).await? },
         WarmStorage::new(),
         super::actor_database::warm_sqlite("/tmp/warm.sqlite3".into()),
@@ -159,7 +165,7 @@ async fn warm_across_snapshot(
     // Built before the snapshot: every restored VM would otherwise load the trust roots again.
     let node_cache = crate::node_cache::NodeCacheConnection::from_env()?;
     tokio::fs::write(ready, b"parked\n").await?;
-    let token = wait_for_token(&resume).await?;
+    let (token, prepared) = wait_for_token(&resume, &mut executor, ready).await?;
     // A resumed clone reports ready before its first storage connection, which takes longer.
     storage.preconnect_in_background();
     let resumed = std::time::Instant::now();
@@ -202,6 +208,7 @@ async fn warm_across_snapshot(
         node_cache,
         keys,
         token,
+        prepared,
     ))
 }
 
@@ -223,13 +230,53 @@ async fn serve_guest_slot() -> Result<(Option<crate::node_cache::GuestSlotKeys>,
     Ok((Some(keys), mount_ms))
 }
 
-async fn wait_for_token(resume: &Path) -> Result<String> {
+/// Waits for the VM's token. A VM that a deployment's snapshot is taken from is first handed the
+/// deployment's code: it installs it, has the executor import it and reports `prepared`.
+async fn wait_for_token(
+    resume: &Path,
+    executor: &mut WarmExecutor,
+    ready: &str,
+) -> Result<(String, Option<String>)> {
+    let prepare = std::env::var_os("DURABLE_ACTORS_SPARE_PREPARE_FILE");
+    let mut prepared = None;
     loop {
         if let Some(token) = read_if_present(resume).await? {
-            return Ok(token.trim().to_owned());
+            return Ok((token.trim().to_owned(), prepared));
+        }
+        if let (None, Some(path)) = (&prepared, &prepare)
+            && let Some(code) = read_if_present(Path::new(path)).await?
+        {
+            prepared = Some(install_prepared(&code, executor).await?);
+            tokio::fs::remove_file(path).await?;
+            tokio::fs::write(ready, b"prepared\n").await?;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+}
+
+#[derive(serde::Deserialize)]
+struct PreparedCode {
+    bundle: String,
+    /// Each file's bytes in base64, by its path in the bundle.
+    files: std::collections::HashMap<String, String>,
+}
+
+async fn install_prepared(code: &str, executor: &mut WarmExecutor) -> Result<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let code: PreparedCode = serde_json::from_str(code)?;
+    let bundle = crate::bundle::ActorBundle::decode(&code.bundle)?;
+    let contents = code
+        .files
+        .into_iter()
+        .map(|(path, bytes)| Ok((path, STANDARD.decode(bytes)?)))
+        .collect::<Result<_>>()?;
+    bundle
+        .install_from(Path::new("/customer"), &contents)
+        .await?;
+    executor
+        .prepare(&format!("/customer/{}", bundle.entrypoint()?))
+        .await?;
+    Ok(bundle.key())
 }
 
 async fn read_if_present(path: &std::path::Path) -> Result<Option<String>> {

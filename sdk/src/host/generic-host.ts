@@ -9,7 +9,6 @@ import { warmUp } from "./warmup.js"
 async function runGenericHost(): Promise<never> {
     const settings = parseHostSettings(process.env)
     const socket = await connectSocket(settings.socketPath)
-    const assignment = readAssignment(socket)
     await prepareForAssignment()
     const warmupArtifact = process.env.DURABLE_ACTORS_EXECUTOR_WARMUP
     if (warmupArtifact) {
@@ -17,8 +16,8 @@ async function runGenericHost(): Promise<never> {
         // VMs restored from one snapshot share the engine's Math.random state; each call now draws fresh entropy.
         Math.random = randomFromCrypto
     }
-    socket.write(`${JSON.stringify({ type: "warm", protocol: 34 })}\n`)
-    const { entrypoint, environment } = await assignment
+    socket.write(warmLine)
+    const { entrypoint, environment } = await assignment(socket)
     Object.assign(process.env, environment)
     const session = new ActorSession({ ...settings, actorEntrypoint: entrypoint }, undefined, socket)
     await session.start()
@@ -26,7 +25,17 @@ async function runGenericHost(): Promise<never> {
     throw new Error("Rust host disconnected")
 }
 
-function readAssignment(socket: Socket): Promise<z.infer<typeof assignmentSchema>> {
+/** The assignment, after importing any module the host asks for ahead of it. */
+async function assignment(socket: Socket): Promise<z.infer<typeof assignmentSchema>> {
+    for (;;) {
+        const message = messageSchema.parse(JSON.parse(await readLine(socket)))
+        if (message.type === "load") return message
+        await import(message.entrypoint)
+        socket.write(warmLine)
+    }
+}
+
+function readLine(socket: Socket): Promise<string> {
     return new Promise((resolve, reject) => {
         let buffer = ""
         const fail = (error: Error) => {
@@ -37,14 +46,10 @@ function readAssignment(socket: Socket): Promise<z.infer<typeof assignmentSchema
         const closed = () => fail(new Error("Rust host disconnected before assignment"))
         const read = (chunk: Buffer) => {
             buffer += chunk.toString("utf8")
-            if (!buffer.includes("\n")) return
-            try {
-                const assignment = assignmentSchema.parse(JSON.parse(buffer))
-                cleanup()
-                resolve(assignment)
-            } catch (error) {
-                fail(error instanceof Error ? error : new Error(String(error)))
-            }
+            const end = buffer.indexOf("\n")
+            if (end < 0) return
+            cleanup()
+            resolve(buffer.slice(0, end))
         }
         const cleanup = () => {
             socket.off("data", read)
@@ -66,10 +71,17 @@ function randomFromCrypto(): number {
     return ((high >>> 5) * 67_108_864 + (low >>> 6)) / 9_007_199_254_740_992
 }
 
+const warmLine = `${JSON.stringify({ type: "warm", protocol: 34 })}\n`
+
 const assignmentSchema = z.object({
     type: z.literal("load"),
     entrypoint: z.string().refine(isAbsolute, "entrypoint must be absolute"),
     environment: z.record(z.string(), z.string())
 })
+
+const messageSchema = z.discriminatedUnion("type", [
+    assignmentSchema,
+    z.object({ type: z.literal("prepare"), entrypoint: z.string().refine(isAbsolute, "entrypoint must be absolute") })
+])
 
 export { runGenericHost }

@@ -12,6 +12,9 @@ pub(crate) struct CreateVm {
     pub name: String,
     pub actor: ActorKey,
     pub resources: ResourceLimits,
+    /// The actor's code bundle, encoded; VMs for it start from a snapshot that holds it loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

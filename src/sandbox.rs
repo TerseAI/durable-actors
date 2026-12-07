@@ -111,6 +111,8 @@ pub struct CreateSpareRequest {
 pub struct SparePlacement {
     pub actor: crate::actor::ActorKey,
     pub node: Option<String>,
+    /// The actor's encoded code bundle.
+    pub code: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
