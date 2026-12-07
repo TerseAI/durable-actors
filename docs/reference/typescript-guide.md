@@ -228,7 +228,7 @@ curl -X POST "$CONTROL_PLANE_URL/v1/projects/$PROJECT_ID/actors/Document/doc-42/
   -d '{"method": "saveHtml", "args": ["<h1>Hello</h1>"]}'
 ```
 
-The reply is `{"outcome": {"type": "completed", "result": ...}}`, or an outcome such as `{"type": "failed", "code": "actor_error", "message": ...}`. `requestId` is optional and labels the call in request history; the server generates one when it is missing. Browsers can make the same call from any origin.
+The reply is `{"outcome": {"type": "completed", "result": ...}}`, or an outcome such as `{"type": "failed", "code": "actor_error", "message": ...}`. The code is `out_of_memory` when the actor used more memory than its limit. `requestId` is optional and labels the call in request history; the server generates one when it is missing. Browsers can make the same call from any origin.
 
 A method reads the session's `subject` and `metadata` from `this.caller`, which is `undefined` for calls from your backend:
 
@@ -509,7 +509,7 @@ export class BankAccount extends Actor {
 }
 ```
 
-`cpu` and `memoryMiB` are requests; `cpuLimit` and `memoryLimitMiB` cap them and must be at least the request. An omitted limit inherits the server default, which may leave CPU uncapped, and is raised to fit your request. The server rejects deployments outside its configured range. Actors without `@Compute` resources start on prewarmed sandboxes, as do sizes the server keeps a spare tier for; other sizes start a new sandbox.
+`cpu` and `memoryMiB` are requests; `cpuLimit` and `memoryLimitMiB` cap them and must be at least the request. An omitted limit inherits the server default, which may leave CPU uncapped, and is raised to fit your request. The server rejects deployments outside its configured range. An actor that uses more memory than its limit is stopped: the call in flight fails with the code `out_of_memory`, and the next call starts the actor again from its saved state. Actors without `@Compute` resources start on prewarmed sandboxes, as do sizes the server keeps a spare tier for; other sizes start a new sandbox.
 
 
 ## Using Unchecked<> 

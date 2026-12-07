@@ -31,6 +31,7 @@ use super::{
         ActorActivation, CommitOrigin, DatabaseInvocation, HostDatabase, PreparedActivation,
         PreparedInvocation, PublicationError,
     },
+    out_of_memory::OUT_OF_MEMORY,
     telemetry::TraceRecorder,
 };
 
@@ -805,10 +806,10 @@ async fn commit_outcome(
             } else {
                 Recovery::Reset
             };
-            let code = if failure.code == "resource_exhausted" {
-                "resource_exhausted"
-            } else {
-                "actor_error"
+            let code = match failure.code.as_str() {
+                "resource_exhausted" => "resource_exhausted",
+                OUT_OF_MEMORY => OUT_OF_MEMORY,
+                _ => "actor_error",
             };
             return (Ok(failed(code, failure.message)), recovery);
         }

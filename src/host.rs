@@ -7,6 +7,7 @@ pub(crate) mod http;
 mod lease_maintenance;
 mod lifecycle;
 mod memory;
+mod out_of_memory;
 mod persistence;
 mod process;
 pub(crate) mod sockets;

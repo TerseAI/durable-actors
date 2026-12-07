@@ -41,6 +41,9 @@ pub(crate) struct RequestTrace {
     #[serde(default)]
     pub host_state: HostState,
     pub outcome: RequestOutcome,
+    /// Why a failed request failed, such as `actor_error` or `out_of_memory`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
 }

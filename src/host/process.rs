@@ -24,6 +24,7 @@ use super::{
     ActorHost, HostEndpoint, HostId, HostLeaseMaintainer, LeaseRenewalTask,
     actor_host::{ActorPhase, ActorStatus},
     config::{ActorHostConfig, ExecutorConfig, HostNetwork, InvocationAuth, LeaseTiming},
+    out_of_memory::{KernelMemoryKills, MemoryWatchedExecutor},
     telemetry::HostTelemetry,
 };
 
@@ -415,10 +416,15 @@ async fn prepare_actor_host(
         control_plane.clone(),
     ));
     let telemetry = HostTelemetry::from_env(control_plane.authorization())?;
+    let executor = MemoryWatchedExecutor::new(
+        executor_connection.executor(),
+        Arc::new(KernelMemoryKills),
+        config.resources.memory_limit_mib,
+    );
     let mut host = ActorHost::new(
         endpoint,
         assignment.actor.clone(),
-        executor_connection.executor(),
+        Arc::new(executor),
         database.clone(),
         sockets.clone(),
     );

@@ -78,3 +78,7 @@ pub(super) fn nanos(elapsed: Duration) -> u64 {
 pub(super) fn millis(elapsed: Duration) -> f64 {
     elapsed.as_secs_f64() * 1_000.0
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/control_plane/request_outcome.rs"]
+mod tests;
