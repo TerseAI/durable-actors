@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 use tokio::sync::{RwLock, mpsc};
+use tokio_util::sync::CancellationToken;
 
 pub(crate) mod browser;
 pub(crate) mod operations;
@@ -84,6 +85,8 @@ struct RegisteredSocket {
     outbound: SocketSender,
     open: bool,
     state_ready: bool,
+    /// A session socket's subject, its session's issue time in seconds, and its revocation.
+    session: Option<(String, i64, CancellationToken)>,
 }
 
 /// Serialized once and shared: every recipient of a broadcast holds the same bytes.
@@ -181,6 +184,49 @@ impl SocketRegistry {
         }
     }
 
+    /// Closes the actor's session sockets held here whose session was issued before
+    /// `revoked_before_ms`: the subject's, or every subject's.
+    pub(crate) async fn close_sessions(
+        &self,
+        actor: &ActorKey,
+        subject: Option<&str>,
+        revoked_before_ms: i64,
+    ) {
+        let entries = self.entries.read().await;
+        let sessions = entries
+            .get(actor)
+            .into_iter()
+            .flat_map(|sockets| sockets.values())
+            .filter_map(|entry| entry.session.as_ref());
+        for (held, issued_at, revoked) in sessions {
+            if subject.is_none_or(|subject| subject == held) && issued_at * 1000 < revoked_before_ms
+            {
+                revoked.cancel();
+            }
+        }
+    }
+
+    /// Records the session a socket opened with; the token is cancelled when it is revoked.
+    pub(crate) async fn admit_session(
+        &self,
+        actor: &ActorKey,
+        connection_id: &str,
+        subject: String,
+        issued_at: i64,
+    ) -> CancellationToken {
+        let revoked = CancellationToken::new();
+        if let Some(entry) = self
+            .entries
+            .write()
+            .await
+            .get_mut(actor)
+            .and_then(|sockets| sockets.get_mut(connection_id))
+        {
+            entry.session = Some((subject, issued_at, revoked.clone()));
+        }
+        revoked
+    }
+
     pub(crate) async fn holds_any(
         &self,
         actor: &ActorKey,
@@ -211,6 +257,7 @@ impl SocketRegistry {
                 outbound,
                 open: false,
                 state_ready: false,
+                session: None,
             },
         );
         true

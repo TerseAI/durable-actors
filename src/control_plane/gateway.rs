@@ -193,6 +193,7 @@ fn session_admission(
         SocketSession {
             token: token.to_owned(),
             subject: session.subject,
+            issued_at: session.iat,
             expires_at_ms: session.expires_at.saturating_mul(1000),
             verifier: sessions.clone(),
         },

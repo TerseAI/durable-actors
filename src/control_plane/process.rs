@@ -355,7 +355,9 @@ async fn control_plane_routes(
     service.region = config.region;
     service.max_invoke_bytes = config.max_invoke_bytes;
     if let Some(events) = platform_events {
-        service = service.with_deployment_events(events);
+        service = service
+            .with_deployment_events(events.clone())
+            .with_session_events(events);
         republish_deployments(service.clone());
     }
     service.lifecycle.start_reconciliation(stop.clone());

@@ -474,6 +474,7 @@ async fn local_routes(
     )
     .with_runtime_access(storage.access.clone())
     .with_deployment_events(platform_events.clone())
+    .with_session_events(platform_events.clone())
     .with_alarm_store(alarm_store(storage, directory).await?)
     .with_local_builds(Arc::new(super::local_build::LocalBuilds::new(
         project.to_owned(),
