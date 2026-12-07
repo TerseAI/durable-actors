@@ -18,22 +18,31 @@ impl AgentPods {
         })
     }
 
-    /// The address of every agent that runs.
-    pub async fn addresses(&self) -> Result<Vec<String>> {
+    /// Every agent that runs, those being deleted included: their VMs still serve.
+    pub async fn running(&self) -> Result<Vec<Agent>> {
         let pods = self
             .pods
             .list(&ListParams::default().labels(&self.selector))
             .await
             .context("list Firecracker agents")?;
-        Ok(pods.items.iter().filter_map(address).collect())
+        Ok(pods.items.iter().filter_map(agent).collect())
     }
 }
 
-pub(super) fn address(pod: &Pod) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Agent {
+    pub address: String,
+    /// Its pod is being deleted, so it drains and takes no new VMs.
+    pub leaving: bool,
+}
+
+pub(super) fn agent(pod: &Pod) -> Option<Agent> {
     let status = pod.status.as_ref()?;
     let running = status.phase.as_deref() == Some("Running");
-    let leaving = pod.metadata.deletion_timestamp.is_some();
-    (running && !leaving).then(|| status.pod_ip.clone())?
+    Some(Agent {
+        address: running.then(|| status.pod_ip.clone())??,
+        leaving: pod.metadata.deletion_timestamp.is_some(),
+    })
 }
 
 #[cfg(test)]

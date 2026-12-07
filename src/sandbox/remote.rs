@@ -104,6 +104,10 @@ impl SandboxProvider for RemoteSandboxProvider {
         self.cluster.retire_spare(request).await
     }
 
+    fn retirement_proves_stop(&self) -> bool {
+        self.cluster.retirement_proves_stop()
+    }
+
     async fn stopped_spares(&self, spares: &[SpareHandle]) -> Result<Vec<String>> {
         self.cluster.stopped_spares(spares).await
     }
@@ -332,6 +336,10 @@ pub(super) trait SandboxCluster: Send + Sync {
         false
     }
     async fn retire_spare(&self, spare: &SpareHandle) -> Result<()>;
+    /// Whether a retired sandbox has stopped by the time [`Self::retire_spare`] returns.
+    fn retirement_proves_stop(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]

@@ -554,13 +554,20 @@ impl SparePool {
         tokio::time::timeout(Duration::from_secs(30), self.provider.retire_spare(&handle))
             .await
             .context("spare retirement timed out")??;
-        self.store
+        let retired = self
+            .store
             .0
-            .execute(
-                "DELETE FROM durable_actors_spares WHERE name = $1 AND status = 'retiring'",
+            .connection()
+            .await?
+            .query(
+                "DELETE FROM durable_actors_spares WHERE name = $1 AND status = 'retiring' \
+                 RETURNING name, host_id, project_id, actor_name, actor_id",
                 &[&handle.name],
             )
             .await?;
+        if self.provider.retirement_proves_stop() {
+            self.release_leases(&retired).await;
+        }
         Ok(())
     }
 

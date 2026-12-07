@@ -267,6 +267,11 @@ pub trait SandboxProvider: Send + Sync {
     async fn retire_spare(&self, _request: &SpareHandle) -> Result<()> {
         anyhow::bail!("provider does not support generic spares")
     }
+    /// Whether a retired sandbox has stopped by the time [`Self::retire_spare`] returns, so its
+    /// host's lease can end at once.
+    fn retirement_proves_stop(&self) -> bool {
+        false
+    }
     async fn stopped_spares(&self, spares: &[SpareHandle]) -> Result<Vec<String>>;
     /// Deletes finished sandboxes; providers whose sandboxes disappear on exit need nothing.
     async fn reap_finished(&self) -> Result<()> {

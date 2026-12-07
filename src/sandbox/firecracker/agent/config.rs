@@ -29,6 +29,8 @@ pub(super) struct AgentConfig {
     /// The vCPUs of a VM whose actor has no CPU limit.
     pub uncapped_vcpus: u32,
     pub ready_timeout: Duration,
+    /// How long a draining agent's VMs get to go idle before their hosts are stopped.
+    pub drain_deadline: Duration,
     pub parked_retention: Duration,
     /// Parked databases are evicted, oldest first, above this share of the disk.
     pub parked_disk_share: f64,
@@ -92,6 +94,7 @@ impl AgentConfig {
                 Err(_) => node_vcpus()?,
             },
             ready_timeout: Duration::from_millis(or("FC_AGENT_READY_TIMEOUT_MS", "60000").parse()?),
+            drain_deadline: Duration::from_secs(or("FC_AGENT_DRAIN_SECONDS", "900").parse()?),
             parked_retention: Duration::from_secs(
                 or("FC_AGENT_PARKED_RETENTION_SECONDS", "259200").parse()?,
             ),

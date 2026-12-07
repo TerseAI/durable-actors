@@ -25,10 +25,30 @@ pub(crate) struct Inventory {
     pub memory_mib: u64,
     pub used_mib: u64,
     pub vms: Vec<String>,
+    /// A draining agent starts no VMs, so its node can be removed once its VMs are gone.
+    #[serde(default)]
+    pub draining: bool,
 }
 
 impl Inventory {
     pub fn free_mib(&self) -> u64 {
-        self.memory_mib.saturating_sub(self.used_mib)
+        match self.draining {
+            true => 0,
+            false => self.memory_mib.saturating_sub(self.used_mib),
+        }
     }
+
+    /// An agent whose pod is being deleted takes no new VMs, whatever it reports.
+    pub fn leaving(mut self, leaving: bool) -> Self {
+        self.draining |= leaving;
+        self
+    }
+}
+
+/// Drains an agent: its VMs get `deadline_seconds` to go idle before their hosts are stopped.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Drain {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_seconds: Option<u64>,
 }

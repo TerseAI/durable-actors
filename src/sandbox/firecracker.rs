@@ -20,11 +20,13 @@ use super::{
 pub mod agent;
 mod agents;
 mod api;
+pub(crate) mod capacity;
 #[cfg(target_os = "linux")]
 pub mod guest;
+mod placeholders;
 mod shape;
 
-use api::{CreateVm, Inventory};
+use api::{CreateVm, Drain, Inventory};
 use shape::VmShape;
 
 /// Where the control plane finds the agents: the pods `agent_selector` matches in `namespace`,
@@ -35,6 +37,8 @@ pub(crate) struct FirecrackerConfig {
     pub agent_selector: String,
     pub agent_port: u16,
     pub agent_token: String,
+    /// Set where the pool manager sizes the node pool.
+    pub capacity: Option<capacity::CapacityConfig>,
 }
 
 pub(crate) async fn provider(
@@ -53,8 +57,9 @@ pub(crate) struct Fleet {
     view: Mutex<FleetView>,
     /// Held by the one survey running, which a burst's other placements wait for.
     surveying: tokio::sync::Mutex<()>,
-    /// The agents found by the last listing, which changes only as nodes come and go.
-    hosts: tokio::sync::Mutex<Option<(Instant, HashSet<String>)>>,
+    /// The agents found by the last listing, which changes only as nodes come and go, and whether
+    /// each is leaving.
+    hosts: tokio::sync::Mutex<Option<(Instant, HashMap<String, bool>)>>,
 }
 
 /// Each agent's free memory from the last survey, less the VMs placed since, so a burst costs one
@@ -133,11 +138,16 @@ impl Fleet {
     /// Every agent's inventory; one that doesn't answer is left out.
     async fn survey(&self) -> Result<HashMap<String, Inventory>> {
         let agents = self.agents().await?;
-        let surveyed = futures_util::future::join_all(
-            agents
-                .iter()
-                .map(|agent| async move { (agent.clone(), self.inventory(agent).await) }),
-        )
+        let surveyed = futures_util::future::join_all(agents.iter().map(|(agent, leaving)| {
+            let inventory = self.inventory(agent);
+            async move {
+                let inventory = inventory.await;
+                (
+                    agent.clone(),
+                    inventory.map(|inventory| inventory.leaving(*leaving)),
+                )
+            }
+        }))
         .await;
         Ok(surveyed
             .into_iter()
@@ -160,19 +170,22 @@ impl Fleet {
         }
     }
 
-    async fn agents(&self) -> Result<HashSet<String>> {
+    async fn agents(&self) -> Result<HashMap<String, bool>> {
         let mut hosts = self.hosts.lock().await;
         if let Some((listed, agents)) = hosts.as_ref()
             && listed.elapsed() < HOST_LISTING_INTERVAL
         {
             return Ok(agents.clone());
         }
-        let agents: HashSet<String> = self
+        let agents: HashMap<String, bool> = self
             .pods
-            .addresses()
+            .running()
             .await?
             .into_iter()
-            .map(|address| format!("{address}:{}", self.config.agent_port))
+            .map(|agent| {
+                let address = format!("{}:{}", agent.address, self.config.agent_port);
+                (address, agent.leaving)
+            })
             .collect();
         *hosts = Some((Instant::now(), agents.clone()));
         Ok(agents)
@@ -269,11 +282,15 @@ impl SandboxCluster for Arc<Fleet> {
         true
     }
 
+    fn retirement_proves_stop(&self) -> bool {
+        true
+    }
+
     async fn retire_spare(&self, spare: &SpareHandle) -> Result<()> {
         if spare.resource_id.is_empty() {
             // Its creation never answered, so the VM may be on any agent.
-            for agent in self.agents().await? {
-                self.delete_vm(&agent, &spare.name).await?;
+            for agent in self.agents().await?.keys() {
+                self.delete_vm(agent, &spare.name).await?;
             }
             return Ok(());
         }
@@ -290,7 +307,7 @@ impl SandboxCluster for Arc<Fleet> {
         let running = futures_util::future::join_all(
             agents
                 .into_iter()
-                .filter(|agent| listed.contains(*agent))
+                .filter(|agent| listed.contains_key(*agent))
                 .map(|agent| async move { (agent, self.inventory(agent).await) }),
         )
         .await
@@ -308,7 +325,7 @@ impl SandboxCluster for Arc<Fleet> {
 }
 
 /// The spares their agent no longer runs. VMs outlive an agent that is gone or doesn't answer, so
-/// only an agent's own inventory says one of its VMs stopped.
+/// only an agent's own inventory says one of its VMs stopped; a leaving agent still answers.
 fn stopped(
     spares: &[SpareHandle],
     running: &HashMap<&str, HashSet<String>>,
@@ -336,6 +353,31 @@ impl Fleet {
         if response.status() != reqwest::StatusCode::NOT_FOUND {
             response.error_for_status()?;
         }
+        Ok(())
+    }
+}
+
+impl Fleet {
+    /// Has `agent` take no more VMs and stop those still running after `deadline`.
+    pub async fn drain(&self, agent: &str, deadline: Duration) -> Result<()> {
+        let drain = Drain {
+            deadline_seconds: Some(deadline.as_secs()),
+        };
+        let request = self.http.post(format!("http://{agent}/drain")).json(&drain);
+        self.send(request).await
+    }
+
+    pub async fn undrain(&self, agent: &str) -> Result<()> {
+        self.send(self.http.delete(format!("http://{agent}/drain")))
+            .await
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<()> {
+        request
+            .bearer_auth(&self.config.agent_token)
+            .send()
+            .await?
+            .error_for_status()?;
         Ok(())
     }
 }

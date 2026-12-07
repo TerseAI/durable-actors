@@ -29,7 +29,7 @@ impl SparePool {
 
     /// A stopped host cannot give up its lease, which keeps its actor from starting elsewhere
     /// until the lease expires.
-    async fn release_leases(&self, forgotten: &[tokio_postgres::Row]) {
+    pub(super) async fn release_leases(&self, forgotten: &[tokio_postgres::Row]) {
         let Some(leases) = &self.abandoned_leases else {
             return;
         };

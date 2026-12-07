@@ -2,7 +2,7 @@
 //! VM `n` lives in network namespace `fc<n>`, reached on the agent's pod IP at ports `20000 + 2n`
 //! (host) and `20001 + 2n` (assignment).
 
-use std::{future::Future, sync::Arc};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -14,7 +14,7 @@ use axum::{
     routing::{delete, get, post},
 };
 
-use super::api::{CreateVm, Inventory};
+use super::api::{CreateVm, Drain, Inventory};
 use crate::sandbox::SpareHandle;
 
 mod code_snapshots;
@@ -23,6 +23,7 @@ mod disks;
 mod jail;
 mod logs;
 mod memory;
+mod node_capacity;
 mod page_faults;
 mod parked;
 mod telemetry;
@@ -30,7 +31,7 @@ mod templates;
 mod vms;
 
 use config::AgentConfig;
-use vms::{CreateError, Vms};
+use vms::{CreateError, Retired, Vms};
 
 pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Result<()> {
     let config = Arc::new(AgentConfig::from_env()?);
@@ -46,12 +47,20 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/inventory", get(inventory))
         .route("/vms", post(create))
         .route("/vms/{name}", delete(retire))
+        .route("/drain", post(drain).delete(undrain))
         .layer(middleware::from_fn_with_state(config.clone(), authorize))
-        .with_state(vms);
+        .with_state(vms.clone());
     axum::serve(listener, routes)
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(drained(vms, shutdown))
         .await?;
     Ok(())
+}
+
+/// The agent serves until it is told to stop and its VMs are gone, so a rolling update drains
+/// each node.
+async fn drained(vms: Arc<Vms>, shutdown: impl Future<Output = ()>) {
+    shutdown.await;
+    vms.drain(None).await;
 }
 
 /// Readies the node for VMs: KVM, a network namespace per VM slot, the VMs' parent cgroup, and
@@ -142,11 +151,22 @@ async fn create(
 }
 
 async fn retire(State(vms): State<Arc<Vms>>, Path(name): Path<String>) -> StatusCode {
-    if vms.retire(&name).await {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
+    match vms.retire(&name).await {
+        Retired::Stopped => StatusCode::NO_CONTENT,
+        Retired::Running => StatusCode::GATEWAY_TIMEOUT,
+        Retired::Unknown => StatusCode::NOT_FOUND,
     }
+}
+
+async fn drain(State(vms): State<Arc<Vms>>, request: Option<Json<Drain>>) -> StatusCode {
+    let deadline = request.and_then(|Json(drain)| drain.deadline_seconds);
+    vms.start_drain(deadline.map(Duration::from_secs));
+    StatusCode::ACCEPTED
+}
+
+async fn undrain(State(vms): State<Arc<Vms>>) -> StatusCode {
+    vms.undrain();
+    StatusCode::NO_CONTENT
 }
 
 /// VM names become jail directories and cgroups, so they stay plain.

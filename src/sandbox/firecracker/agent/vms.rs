@@ -44,6 +44,11 @@ const VMM_OVERHEAD_MIB: u32 = 64;
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
 /// A guest too busy to answer in time misses one usage sample.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a host asked to stop gets to seal its actor and exit before its VM is killed.
+const STOP_GRACE: Duration = Duration::from_secs(30);
+/// How long a killed VM's process gets to exit.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+const KILL_POLL: Duration = Duration::from_millis(10);
 const CODE_SNAPSHOT_UNUSED: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long a deployment's first VM is given to install its code before a snapshot is built.
 const CODE_INSTALL_CHECKS: u32 = 60;
@@ -69,6 +74,9 @@ struct State {
     /// ports, so the control plane never reuses a connection pooled to the stopped one.
     free_slots: VecDeque<u32>,
     used_mib: u64,
+    draining: bool,
+    /// The drain the control plane asked for, which it can call off.
+    drain: Option<tokio::task::JoinHandle<()>>,
     vms: HashMap<String, Vm>,
 }
 
@@ -165,6 +173,7 @@ impl Vms {
             memory_mib: self.config.memory_mib,
             used_mib: state.used_mib,
             vms: state.vms.keys().cloned().collect(),
+            draining: state.draining,
         }
     }
 
@@ -186,17 +195,59 @@ impl Vms {
         }
     }
 
-    /// Stops a VM the platform no longer wants; the reaper cleans it up.
-    pub async fn retire(&self, name: &str) -> bool {
-        let mut state = self.state.lock().unwrap();
-        let Some(vm) = state.vms.get_mut(name) else {
-            return false;
+    /// Kills a VM the platform no longer wants and waits for its process to exit, so the answer
+    /// says the host is gone; the reaper cleans it up.
+    pub async fn retire(&self, name: &str) -> Retired {
+        let Some(slot) = self.kill(name) else {
+            return Retired::Unknown;
         };
-        vm.retiring = true;
-        if let Some(vmm) = vm.vmm.as_mut() {
-            let _ = vmm.start_kill();
+        let exited = tokio::time::timeout(KILL_WAIT, async {
+            while self.runs_retired(slot) {
+                tokio::time::sleep(KILL_POLL).await;
+            }
+        });
+        match exited.await {
+            Ok(()) => Retired::Stopped,
+            Err(_) => Retired::Running,
         }
-        true
+    }
+
+    /// Drains in the background, in place of a drain already under way.
+    pub fn start_drain(self: &Arc<Self>, deadline: Option<Duration>) {
+        let vms = self.clone();
+        let drain = tokio::spawn(async move { vms.drain(deadline).await });
+        if let Some(earlier) = self.state.lock().unwrap().drain.replace(drain) {
+            earlier.abort();
+        }
+    }
+
+    pub fn undrain(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(drain) = state.drain.take() {
+            drain.abort();
+        }
+        state.draining = false;
+    }
+
+    /// Takes no more VMs and lets the running ones go idle until `deadline`, the configured one
+    /// by default. Hosts still running then are asked to stop, and VMs left after
+    /// [`STOP_GRACE`] are killed.
+    pub async fn drain(&self, deadline: Option<Duration>) {
+        let deadline = deadline.unwrap_or(self.config.drain_deadline);
+        self.state.lock().unwrap().draining = true;
+        tracing::info!(
+            event = "firecracker_agent_draining",
+            deadline_s = deadline.as_secs()
+        );
+        if self.emptied(deadline).await {
+            return;
+        }
+        self.stop_hosts().await;
+        if self.emptied(STOP_GRACE).await {
+            return;
+        }
+        self.kill_all();
+        self.emptied(KILL_WAIT).await;
     }
 
     /// Cleans up exited VMs, collects parked actors and reports usage, until the agent stops.
@@ -204,8 +255,10 @@ impl Vms {
         let mut reap = tokio::time::interval(REAP_INTERVAL);
         let mut usage = tokio::time::interval(telemetry::USAGE_INTERVAL);
         let mut collect = tokio::time::interval(Duration::from_secs(60));
+        let mut capacity = tokio::time::interval(super::node_capacity::INTERVAL);
         loop {
             tokio::select! {
+                _ = capacity.tick() => super::node_capacity::report(self.config.clone(), self.inventory()),
                 _ = reap.tick() => self.reap().await,
                 _ = usage.tick() => self.report_usage().await,
                 _ = collect.tick() => {
@@ -218,6 +271,77 @@ impl Vms {
         }
     }
 
+    fn kill(&self, name: &str) -> Option<u32> {
+        let mut state = self.state.lock().unwrap();
+        let vm = state.vms.get_mut(name)?;
+        vm.retiring = true;
+        if let Some(vmm) = vm.vmm.as_mut() {
+            let _ = vmm.start_kill();
+        }
+        Some(vm.slot)
+    }
+
+    /// Whether the retired VM in `slot` still has a running process. One that was still starting
+    /// has no guest yet, and its start fails.
+    fn runs_retired(&self, slot: u32) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state
+            .vms
+            .values_mut()
+            .filter(|vm| vm.slot == slot && vm.retiring)
+            .filter_map(|vm| vm.vmm.as_mut())
+            .any(|vmm| matches!(vmm.try_wait(), Ok(None)))
+    }
+
+    /// Whether every VM stopped and was cleaned up, its disk parked, within `wait`.
+    async fn emptied(&self, wait: Duration) -> bool {
+        let emptied = tokio::time::timeout(wait, async {
+            while self.state.lock().unwrap().used_mib > 0 {
+                tokio::time::sleep(REAP_INTERVAL).await;
+            }
+        });
+        let emptied = emptied.await.is_ok();
+        if emptied {
+            tracing::info!(event = "firecracker_agent_drained");
+        }
+        emptied
+    }
+
+    /// Asks each VM's init to stop its host, which seals its actor and exits as an idle one does.
+    async fn stop_hosts(&self) {
+        let running = self.running();
+        tracing::info!(
+            event = "firecracker_agent_stopping_hosts",
+            vms = running.len()
+        );
+        join_all(running.into_iter().map(|(vm, jail)| async move {
+            let asked = tokio::time::timeout(USAGE_TIMEOUT, jail.guest(json!({"op": "stop"})));
+            if !matches!(asked.await, Ok(Ok(_))) {
+                tracing::warn!(vm, "host not asked to stop");
+            }
+        }))
+        .await;
+    }
+
+    fn kill_all(&self) {
+        let mut state = self.state.lock().unwrap();
+        tracing::warn!(
+            event = "firecracker_agent_killing_vms",
+            vms = state.vms.len()
+        );
+        for vmm in state.vms.values_mut().filter_map(|vm| vm.vmm.as_mut()) {
+            let _ = vmm.start_kill();
+        }
+    }
+
+    fn running(&self) -> Vec<(String, Jail)> {
+        let state = self.state.lock().unwrap();
+        let running = state.vms.iter().filter(|(_, vm)| vm.vmm.is_some());
+        running
+            .map(|(name, vm)| (name.clone(), vm.jail.clone()))
+            .collect()
+    }
+
     fn shape(&self, resources: &crate::sandbox::ResourceLimits) -> VmShape {
         VmShape::of(resources).uncapped(resources, self.config.uncapped_vcpus)
     }
@@ -228,6 +352,9 @@ impl Vms {
         shape: VmShape,
     ) -> Result<(u32, Option<WarmVmm>), CreateError> {
         let mut state = self.state.lock().unwrap();
+        if state.draining {
+            return Err(CreateError::Unavailable("the node is draining"));
+        }
         if let Some(existing) = state.vms.get(&request.name) {
             if !existing.retiring {
                 return Err(CreateError::Exists);
@@ -612,14 +739,7 @@ impl Vms {
     }
 
     async fn report_usage(&self) {
-        let running: Vec<(String, Jail)> = {
-            let state = self.state.lock().unwrap();
-            let running = state.vms.iter().filter(|(_, vm)| vm.vmm.is_some());
-            running
-                .map(|(name, vm)| (name.clone(), vm.jail.clone()))
-                .collect()
-        };
-        let measured = join_all(running.into_iter().map(|(name, jail)| async move {
+        let measured = join_all(self.running().into_iter().map(|(name, jail)| async move {
             let usage = tokio::time::timeout(USAGE_TIMEOUT, jail.guest(json!({"op": "usage"})));
             Some((name, usage.await.ok()?.ok()?))
         }))
@@ -670,6 +790,14 @@ impl Vms {
             node: self.config.node.clone(),
         }
     }
+}
+
+/// What became of a VM the platform retired.
+pub(super) enum Retired {
+    Stopped,
+    /// Its process outlived [`KILL_WAIT`].
+    Running,
+    Unknown,
 }
 
 pub(super) enum CreateError {

@@ -6,7 +6,26 @@ fn agent(node: &str, memory_mib: u64, used_mib: u64) -> Inventory {
         memory_mib,
         used_mib,
         vms: Vec::new(),
+        draining: false,
     }
+}
+
+#[test]
+fn a_draining_or_leaving_agent_gets_no_vm_but_stays_in_the_fleet() {
+    let draining = Inventory {
+        draining: true,
+        ..agent("node-a", 1000, 0)
+    };
+    let agents = HashMap::from([
+        ("a:7200".to_owned(), draining),
+        ("b:7200".to_owned(), agent("node-b", 1000, 0).leaving(true)),
+        (
+            "c:7200".to_owned(),
+            agent("node-c", 1000, 900).leaving(false),
+        ),
+    ]);
+    assert_eq!(order(&agents, Some("node-a"), 100), ["c:7200"]);
+    assert_eq!(agents.len(), 3);
 }
 
 #[test]

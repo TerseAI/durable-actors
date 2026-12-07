@@ -29,6 +29,7 @@ use nix::{
     sys::{
         inotify::{AddWatchFlags, InitFlags, Inotify},
         reboot::{RebootMode, reboot},
+        signal::{Signal, kill},
         socket::{
             AddressFamily, Backlog, SockFlag, SockType, VsockAddr, accept4, bind, connect, listen,
             socket,
@@ -75,7 +76,7 @@ pub fn run() -> Result<()> {
     while read_state().as_deref() != Some("parked") {
         thread::sleep(Duration::from_millis(5));
     }
-    serve_agent()
+    serve_agent(host)
 }
 
 /// Without a console the kernel starts init with no standard streams; point them at /dev/null so
@@ -295,7 +296,7 @@ fn connect_node(port: u32) -> Result<File> {
     Ok(File::from(connection))
 }
 
-fn serve_agent() -> Result<()> {
+fn serve_agent(host: Pid) -> Result<()> {
     let listener = socket(
         AddressFamily::Vsock,
         SockType::Stream,
@@ -310,16 +311,16 @@ fn serve_agent() -> Result<()> {
     loop {
         let accepted = accept4(listener.as_raw_fd(), SockFlag::SOCK_CLOEXEC)?;
         let connection = unsafe { File::from_raw_fd(accepted) };
-        thread::spawn(move || serve(connection));
+        thread::spawn(move || serve(connection, host));
     }
 }
 
-fn serve(mut connection: File) {
+fn serve(mut connection: File, host: Pid) {
     let mut line = String::new();
     let reply = BufReader::new(&connection)
         .read_line(&mut line)
         .map_err(anyhow::Error::from)
-        .and_then(|_| handle(&line));
+        .and_then(|_| handle(&line, host));
     let reply = match reply {
         Ok(mut reply) => {
             reply["ok"] = true.into();
@@ -330,7 +331,7 @@ fn serve(mut connection: File) {
     let _ = connection.write_all(format!("{reply}\n").as_bytes());
 }
 
-fn handle(line: &str) -> Result<Value> {
+fn handle(line: &str, host: Pid) -> Result<Value> {
     let request: Value = serde_json::from_str(line)?;
     match request["op"].as_str() {
         Some("resume") => resume(&request),
@@ -341,6 +342,11 @@ fn handle(line: &str) -> Result<Value> {
             Ok(json!({}))
         }
         Some("usage") => usage(),
+        Some("stop") => {
+            // The host seals its actor and exits as when idle; `reap` then unmounts and powers off.
+            kill(host, Signal::SIGTERM).context("stop the host")?;
+            Ok(json!({}))
+        }
         Some("status") => Ok(json!({"ready": read_state().as_deref() == Some("ready")})),
         op => bail!("unknown op {op:?}"),
     }
