@@ -3,21 +3,22 @@ import { isAbsolute } from "node:path"
 import { z } from "zod"
 
 import { ActorSession, connectSocket, parseHostSettings } from "./actor-host.js"
+import { KernelRandom } from "./kernel-random.js"
 import { warmUp } from "./warmup.js"
 
 /** Starts before it is known whose code it will run, so that the runtime is already loaded when it is told. */
 async function runGenericHost(): Promise<never> {
     const settings = parseHostSettings(process.env)
     const socket = await connectSocket(settings.socketPath)
-    await prepareForAssignment()
     const warmupArtifact = process.env.DURABLE_ACTORS_EXECUTOR_WARMUP
-    if (warmupArtifact) {
-        await warmUp(warmupArtifact)
-        // VMs restored from one snapshot share the engine's Math.random state; each call now draws fresh entropy.
-        Math.random = randomFromCrypto
-    }
-    socket.write(warmLine)
-    const { entrypoint, environment } = await assignment(socket)
+    // Only a VM that snapshots are taken of is given the warm-up.
+    const random = warmupArtifact ? new KernelRandom().install() : undefined
+    await random?.verify()
+    await prepareForAssignment()
+    if (warmupArtifact) await warmUp(warmupArtifact)
+    socket.write(warmLine())
+    const { entrypoint, environment } = await assignment(socket, random)
+    random?.drawAhead()
     Object.assign(process.env, environment)
     const session = new ActorSession({ ...settings, actorEntrypoint: entrypoint }, undefined, socket)
     await session.start()
@@ -25,13 +26,17 @@ async function runGenericHost(): Promise<never> {
     throw new Error("Rust host disconnected")
 }
 
-/** The assignment, after importing any module the host asks for ahead of it. */
-async function assignment(socket: Socket): Promise<z.infer<typeof assignmentSchema>> {
+/**
+ * The assignment, after importing any module the host asks for ahead of it. A snapshot taken after such an
+ * import would repeat in every VM what the module made of the randomness it drew, so the host is told of it.
+ */
+async function assignment(socket: Socket, random?: KernelRandom): Promise<z.infer<typeof assignmentSchema>> {
     for (;;) {
         const message = messageSchema.parse(JSON.parse(await readLine(socket)))
         if (message.type === "load") return message
+        const drawn = random?.draws ?? 0
         await import(message.entrypoint)
-        socket.write(warmLine)
+        socket.write(warmLine((random?.draws ?? 0) - drawn))
     }
 }
 
@@ -66,12 +71,9 @@ async function prepareForAssignment(): Promise<void> {
     await import("durable-actors")
 }
 
-function randomFromCrypto(): number {
-    const [high = 0, low = 0] = crypto.getRandomValues(new Uint32Array(2))
-    return ((high >>> 5) * 67_108_864 + (low >>> 6)) / 9_007_199_254_740_992
+function warmLine(randomDraws = 0): string {
+    return `${JSON.stringify({ type: "warm", protocol: 34, random_draws: randomDraws })}\n`
 }
-
-const warmLine = `${JSON.stringify({ type: "warm", protocol: 34 })}\n`
 
 const assignmentSchema = z.object({
     type: z.literal("load"),

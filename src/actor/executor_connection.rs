@@ -307,7 +307,8 @@ impl ActorExecutorListener {
             matches!(
                 read_client_message(&mut reader).await?,
                 Some(ActorExecutorClientMessage::Warm {
-                    protocol: ACTOR_EXECUTOR_PROTOCOL_VERSION
+                    protocol: ACTOR_EXECUTOR_PROTOCOL_VERSION,
+                    ..
                 })
             ),
             "generic executor did not finish warming"
@@ -338,19 +339,23 @@ pub(crate) struct WarmExecutor {
 
 impl WarmExecutor {
     /// Has the executor import the customer's module ahead of `load`, which then finds it loaded.
+    /// Fails for a module that draws randomness as it loads: a snapshot taken of it would hand
+    /// every VM what it made of that.
     pub(crate) async fn prepare(&mut self, entrypoint: &str) -> Result<()> {
         let mut bytes =
             serde_json::to_vec(&serde_json::json!({"type": "prepare", "entrypoint": entrypoint}))?;
         bytes.push(b'\n');
         self.writer.write_all(&bytes).await?;
+        let Some(ActorExecutorClientMessage::Warm {
+            protocol: ACTOR_EXECUTOR_PROTOCOL_VERSION,
+            random_draws,
+        }) = read_client_message(&mut self.reader).await?
+        else {
+            anyhow::bail!("generic executor did not import the customer's module");
+        };
         ensure!(
-            matches!(
-                read_client_message(&mut self.reader).await?,
-                Some(ActorExecutorClientMessage::Warm {
-                    protocol: ACTOR_EXECUTOR_PROTOCOL_VERSION
-                })
-            ),
-            "generic executor did not import the customer's module"
+            random_draws == 0,
+            "the customer's module drew randomness {random_draws} times as it loaded"
         );
         Ok(())
     }
@@ -1254,6 +1259,9 @@ enum ActorExecutorClientMessage {
     },
     Warm {
         protocol: u32,
+        /// How often the module the executor just imported drew randomness.
+        #[serde(default)]
+        random_draws: u64,
     },
     Residency {
         resident: bool,
