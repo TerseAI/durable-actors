@@ -301,6 +301,67 @@ async fn secret_resolution_failure_retires_the_modal_spare_without_assignment() 
     Ok(())
 }
 
+#[derive(Default)]
+struct DeniedStore {
+    reads: AtomicUsize,
+}
+#[async_trait]
+impl secrets::SecretStore for DeniedStore {
+    async fn resolve(&self, _: &str) -> Result<CustomerSecrets> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        anyhow::bail!("403 Forbidden")
+    }
+}
+
+struct NoAssignment;
+#[async_trait]
+impl HostAssignment for NoAssignment {
+    async fn assign(
+        &self,
+        _: &SpareHandle,
+        _: HashMap<String, String>,
+        _: CustomerSecrets,
+        _: Option<assignment::InitialOperation>,
+    ) -> Result<ActorHostHandle> {
+        panic!("a host without its secrets is not assigned")
+    }
+}
+
+#[tokio::test]
+async fn a_failed_secret_read_assigns_no_sandbox_and_stops_the_next_wake_early() -> Result<()> {
+    let store = Arc::new(DeniedStore::default());
+    let cluster = Arc::new(Cluster {
+        creates: AtomicUsize::new(0),
+        claims: AtomicUsize::new(0),
+        retires: AtomicUsize::new(0),
+    });
+    let provider = RemoteSandboxProvider {
+        prestarts: Default::default(),
+        secret_fetches: Default::default(),
+        name: "firecracker",
+        cluster: cluster.clone(),
+        secrets: Arc::new(secrets::CachedSecrets::new(
+            store.clone(),
+            Arc::new(secrets::cache::MemorySecretCache::default()),
+            Arc::new(secrets::SecretKey::new(&[7; 32])?),
+        )),
+        assignment: Arc::new(NoAssignment),
+    };
+    let request = request()?;
+    let name = actor_sandbox_name(&request.session_id);
+
+    provider.prefetch_secrets(&name, "project", &request.secret_refs)?;
+    let failed = provider.ensure_host(&request).await.unwrap_err();
+    assert!(failed.is::<secrets::SecretsUnavailable>());
+
+    let next = provider.prefetch_secrets(&name, "project", &request.secret_refs);
+    assert!(next.is_err_and(|error| error.is::<secrets::SecretsUnavailable>()));
+    assert!(provider.secret_fetches.lock().unwrap().is_empty());
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(cluster.creates.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn unreadable_assignment_operation_reply_has_an_unknown_outcome() -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -386,11 +447,11 @@ async fn secrets_fetched_ahead_of_the_host_are_the_ones_assigned() -> Result<()>
     };
     let request = request()?;
     let name = actor_sandbox_name(&request.session_id);
-    provider.prefetch_secrets(&name, "project", &request.secret_refs);
+    provider.prefetch_secrets(&name, "project", &request.secret_refs)?;
     provider.ensure_host(&request).await?;
     assert_eq!(secrets.resolved.load(Ordering::SeqCst), 1);
 
-    provider.prefetch_secrets(&name, "project", &request.secret_refs);
+    provider.prefetch_secrets(&name, "project", &request.secret_refs)?;
     provider.abandon_prestart(&name);
     assert!(provider.secret_fetches.lock().unwrap().is_empty());
     Ok(())

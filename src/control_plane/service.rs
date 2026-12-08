@@ -1,6 +1,7 @@
 use crate::payload::JsonText;
 use crate::request_tracking::HostState;
 use crate::sandbox::assignment::{AssignmentOutcomeUnknown, InitialOperation};
+use crate::sandbox::secrets::SecretsUnavailable;
 use std::{sync::Arc, time::Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -888,7 +889,8 @@ impl ControlPlaneService {
                 Ok(target) => return Ok(target),
                 Err(error)
                     if error.is::<AssignmentOutcomeUnknown>()
-                        || error.is::<super::organization_limits::AdmissionFailure>() =>
+                        || error.is::<super::organization_limits::AdmissionFailure>()
+                        || error.is::<SecretsUnavailable>() =>
                 {
                     return Err(error);
                 }
@@ -935,7 +937,7 @@ impl ControlPlaneService {
         let node = owner_hint.and_then(OwnershipHint::node);
         let started = Instant::now();
         self.provisioner
-            .prestart(spec, &region, actor, &session, node);
+            .prestart(spec, &region, actor, &session, node)?;
         let prestarted = Prestarted {
             provisioner: &*self.provisioner,
             session: &session,
@@ -1263,7 +1265,7 @@ pub(crate) trait HostProvisioner: Send + Sync {
         Option<super::contracts::PublicActorContract>,
     )>;
     /// Starts the sandbox for the host of `session` while its claim is made; the host's
-    /// provisioning takes it.
+    /// provisioning takes it. Fails when the host could not be assigned, before it is claimed.
     fn prestart(
         &self,
         _spec: &HostLaunchSpec,
@@ -1271,7 +1273,8 @@ pub(crate) trait HostProvisioner: Send + Sync {
         _actor: &ActorKey,
         _session: &str,
         _node: Option<&str>,
-    ) {
+    ) -> Result<()> {
+        Ok(())
     }
     /// Retires the sandbox prestarted for `session`, unless a host took it.
     fn abandon_prestart(&self, _session: &str) {}
@@ -1427,16 +1430,17 @@ impl HostProvisioner for SandboxHostProvisioner {
         actor: &ActorKey,
         session: &str,
         node: Option<&str>,
-    ) {
+    ) -> Result<()> {
         self.provider.prefetch_secrets(
             &crate::sandbox::actor_sandbox_name(session),
             &spec.project_id,
             &spec.secret_refs,
-        );
+        )?;
         match self.spare_request(spec, region, actor, session, node) {
             Ok(request) => self.provider.prestart(request),
             Err(error) => warn!(error = %format!("{error:#}"), "sandbox not prestarted"),
         }
+        Ok(())
     }
 
     fn abandon_prestart(&self, session: &str) {
@@ -1675,6 +1679,10 @@ impl SandboxHostProvisioner {
             Err(error) => {
                 if let Some(pool) = &self.pool {
                     let _ = pool.failed(request.host_id.as_str()).await;
+                }
+                // Reported where the read failed; no host received the claim.
+                if error.is::<SecretsUnavailable>() {
+                    return Err(error.context(Unassigned));
                 }
                 warn!(
                     event = "actor_host_provisioning",

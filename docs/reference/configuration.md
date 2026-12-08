@@ -271,7 +271,9 @@ Both answer `204`. The routes exist only with the Postgres store.
 
 A deployment's `secretRefs` is the revision of the project's secret set: any list of strings that changes when the secrets do. Write the secrets first, then register the deployment with a new revision; actors that start afterwards receive the new set, and running actors keep theirs until they restart.
 
-Resolved sets are cached for five minutes per project and revision, encrypted with the key file, in Redis when `DURABLE_ACTORS_REDIS_URL` is set and in the process's memory otherwise. A cache that is unreachable, or an entry that does not decrypt, logs a `secret_cache_unavailable` warning and the secrets come from the store. The `actor_host_provisioning` log event carries the time the resolve took as `secrets_ms`. A store that cannot be read fails the actor's start.
+Resolved sets are cached for five minutes per project and revision, encrypted with the key file, in Redis when `DURABLE_ACTORS_REDIS_URL` is set and in the process's memory otherwise. A cache that is unreachable, or an entry that does not decrypt, logs a `secret_cache_unavailable` warning and the secrets come from the store. The `actor_host_provisioning` log event carries the time the resolve took as `secrets_ms`.
+
+A store that cannot be read fails the actor's start before a host is assigned: the caller receives `503` with code `secrets_unavailable`, and the control plane logs a `secret_store_unavailable` warning with the project and the cause. For the next five seconds, starts for that project and revision fail the same way without reading the store or starting a sandbox. A project whose secret does not exist has no secrets; any other failed read is an error.
 
 Names start with a letter or underscore and hold up to 255 letters, digits and underscores. A value holds up to 32 KiB and a project's names and values up to 64 KiB together. Names starting with `DURABLE_ACTORS_`, `DURABLE_OBJECT_`, `MODAL_`, `LD_` or `DYLD_`, and `NODE_OPTIONS`, `NODE_PATH` and `PATH`, belong to the runtime: the Postgres routes reject them and hosts never receive them.
 

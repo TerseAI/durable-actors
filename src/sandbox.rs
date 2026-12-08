@@ -288,8 +288,11 @@ pub trait SandboxProvider: Send + Sync {
     /// Retires the sandbox prestarted as `name`, unless a host took it.
     fn abandon_prestart(&self, _name: &str) {}
     /// Starts resolving the secrets of the host that sandbox `name` is for, before the host is
-    /// ensured; [`Self::ensure_host`] for that sandbox takes them.
-    fn prefetch_secrets(&self, _name: &str, _project_id: &str, _revision: &[String]) {}
+    /// ensured; [`Self::ensure_host`] for that sandbox takes them. Fails, starting nothing, while
+    /// the secrets are known to be unavailable.
+    fn prefetch_secrets(&self, _name: &str, _project_id: &str, _revision: &[String]) -> Result<()> {
+        Ok(())
+    }
 
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle>;
     async fn terminate_hosts(&self, request: &TerminateHostsRequest) -> Result<HostTermination>;

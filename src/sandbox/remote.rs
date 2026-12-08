@@ -168,12 +168,14 @@ impl SandboxProvider for RemoteSandboxProvider {
         self.prestarts.lock().unwrap().insert(name, task);
     }
 
-    fn prefetch_secrets(&self, name: &str, project_id: &str, revision: &[String]) {
+    fn prefetch_secrets(&self, name: &str, project_id: &str, revision: &[String]) -> Result<()> {
+        self.secrets.check(project_id, revision)?;
         let fetch = self.fetch_secrets(project_id, revision);
         self.secret_fetches
             .lock()
             .unwrap()
             .insert(name.to_owned(), fetch);
+        Ok(())
     }
 
     fn abandon_prestart(&self, name: &str) {

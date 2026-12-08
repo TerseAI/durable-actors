@@ -1148,7 +1148,7 @@ components:
                 application/json:
                     schema: { $ref: "#/components/schemas/Error" }
         Unavailable:
-            description: Temporarily unavailable (unavailable).
+            description: Temporarily unavailable. The code is unavailable, or secrets_unavailable when the project's secrets could not be read and no actor host was started. Retry shortly.
             content:
                 application/json:
                     schema: { $ref: "#/components/schemas/Error" }

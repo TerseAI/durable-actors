@@ -21,6 +21,7 @@ impl SecretStore for Store {
         self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(match project_id {
             "empty" => CustomerSecrets::default(),
+            "denied" => anyhow::bail!("403 Forbidden for https://store.example/denied"),
             _ => secrets(serde_json::json!({"API_KEY": project_id, "PATH": "/customer"})),
         })
     }
@@ -110,6 +111,24 @@ async fn an_entry_that_does_not_decrypt_falls_through_to_the_store() -> Result<(
     let resolved = resolve(&resolver, "team-a", &["first"]).await?;
     assert_eq!(resolved, secrets(serde_json::json!({"API_KEY": "team-a"})));
     assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_read_is_remembered_instead_of_read_again() -> Result<()> {
+    let store = Arc::new(Store::default());
+    let resolver = cached(&store, Arc::new(MemorySecretCache::default()));
+    assert!(resolver.check("denied", &["first".into()]).is_ok());
+
+    for _ in 0..2 {
+        let error = resolve(&resolver, "denied", &["first"]).await.unwrap_err();
+        assert!(error.is::<SecretsUnavailable>());
+        assert!(!format!("{error:#}").contains("store.example"));
+    }
+
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+    assert!(resolver.check("denied", &["first".into()]).is_err());
+    assert!(resolve(&resolver, "team-a", &["first"]).await.is_ok());
     Ok(())
 }
 

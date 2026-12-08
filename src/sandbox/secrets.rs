@@ -1,7 +1,11 @@
 //! Secret delivery for Firecracker microVMs: the control plane resolves a project's secrets
 //! while the actor's VM starts and sends them with the host's assignment.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Result, anyhow, ensure};
 use async_trait::async_trait;
@@ -17,6 +21,8 @@ pub(crate) use key::SecretKey;
 
 const MAX_PROJECT_BYTES: usize = 64 * 1024;
 const MAX_VALUE_BYTES: usize = 32 * 1024;
+/// How long a failed read keeps wakes from reading the store again.
+const FAILURE_TTL: Duration = Duration::from_secs(5);
 const RESERVED_PREFIXES: [&str; 5] = [
     "DURABLE_ACTORS_",
     "DURABLE_OBJECT_",
@@ -30,7 +36,25 @@ const RESERVED_NAMES: [&str; 3] = ["NODE_OPTIONS", "NODE_PATH", "PATH"];
 #[async_trait]
 pub(crate) trait SecretResolver: Send + Sync {
     async fn resolve(&self, project_id: &str, revision: &[String]) -> Result<CustomerSecrets>;
+
+    /// Fails while a failed read of this revision is remembered, before a wake starts anything.
+    fn check(&self, _project_id: &str, _revision: &[String]) -> Result<()> {
+        Ok(())
+    }
 }
+
+/// A project's secrets could not be read. The cause is logged where the read failed and is not
+/// carried here: this is what the caller of a wake is told.
+#[derive(Debug)]
+pub(crate) struct SecretsUnavailable;
+
+impl std::fmt::Display for SecretsUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the project's secrets are unavailable; retry shortly")
+    }
+}
+
+impl std::error::Error for SecretsUnavailable {}
 
 /// Where projects' secrets are kept. A project without secrets resolves to an empty set.
 #[async_trait]
@@ -59,6 +83,8 @@ pub(crate) struct CachedSecrets {
     store: Arc<dyn SecretStore>,
     cache: Arc<dyn SecretCache>,
     key: Arc<SecretKey>,
+    /// When each revision's last failed read stops being remembered.
+    failures: Mutex<HashMap<String, Instant>>,
 }
 
 impl CachedSecrets {
@@ -67,7 +93,35 @@ impl CachedSecrets {
         cache: Arc<dyn SecretCache>,
         key: Arc<SecretKey>,
     ) -> Self {
-        Self { store, cache, key }
+        Self {
+            store,
+            cache,
+            key,
+            failures: Mutex::default(),
+        }
+    }
+
+    fn available(&self, entry: &str) -> Result<()> {
+        let remembered = self.failures.lock().unwrap().get(entry).copied();
+        ensure!(
+            remembered.is_none_or(|until| until <= Instant::now()),
+            SecretsUnavailable
+        );
+        Ok(())
+    }
+
+    /// Reports why the store could not be read and keeps wakes off it for [`FAILURE_TTL`].
+    fn unavailable(&self, project_id: &str, entry: String, error: &anyhow::Error) {
+        tracing::warn!(
+            event = "secret_store_unavailable",
+            project_id,
+            error = %format!("{error:#}"),
+            "project secrets could not be read"
+        );
+        let now = Instant::now();
+        let mut failures = self.failures.lock().unwrap();
+        failures.retain(|_, until| *until > now);
+        failures.insert(entry, now + FAILURE_TTL);
     }
 
     /// A cache that fails or holds an entry that doesn't decrypt is a miss.
@@ -103,12 +157,25 @@ impl CachedSecrets {
 impl SecretResolver for CachedSecrets {
     async fn resolve(&self, project_id: &str, revision: &[String]) -> Result<CustomerSecrets> {
         let entry = cache_entry(project_id, revision);
+        self.available(&entry)?;
         if let Some(secrets) = self.cached(&entry).await {
             return Ok(secrets);
         }
-        let secrets = self.store.resolve(project_id).await?.deliverable()?;
-        self.remember(entry, &secrets);
-        Ok(secrets)
+        let read = self.store.resolve(project_id).await;
+        match read.and_then(CustomerSecrets::deliverable) {
+            Ok(secrets) => {
+                self.remember(entry, &secrets);
+                Ok(secrets)
+            }
+            Err(error) => {
+                self.unavailable(project_id, entry, &error);
+                Err(SecretsUnavailable.into())
+            }
+        }
+    }
+
+    fn check(&self, project_id: &str, revision: &[String]) -> Result<()> {
+        self.available(&cache_entry(project_id, revision))
     }
 }
 
