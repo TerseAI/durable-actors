@@ -39,6 +39,7 @@ pub(super) struct AgentConfig {
     /// Parked databases are evicted, oldest first, above this share of the disk.
     pub parked_disk_share: f64,
     pub default_resources: ResourceLimits,
+    pub io: IoLimits,
     pub images: Images,
     pub guest: GuestSettings,
     pub telemetry: Option<TelemetryConfig>,
@@ -120,6 +121,7 @@ impl AgentConfig {
                     .context("FC_AGENT_DEFAULT_RESOURCES must be resource limits JSON")?,
                 Err(_) => ResourceLimits::default(),
             },
+            io: IoLimits::from_settings(or)?,
             images: Images {
                 firecracker: work("FC_AGENT_FIRECRACKER", "firecracker"),
                 jailer: work("FC_AGENT_JAILER", "jailer"),
@@ -167,6 +169,70 @@ impl AgentConfig {
     pub fn stock(&self) -> PathBuf {
         self.directory.join("stock")
     }
+}
+
+/// What one VM may do to the node's disk and network. Every VM size has the same: an actor's I/O
+/// follows its database, not its memory, and one without a CPU limit has all the node's vCPUs.
+pub(super) struct IoLimits {
+    /// Bytes read from and written to the actor's disk.
+    pub slot_bytes: Limit,
+    /// Requests to the actor's disk.
+    pub slot_ops: Limit,
+    pub rx_bytes: Limit,
+    pub tx_bytes: Limit,
+}
+
+/// A rate a VM may keep up, and what it may use first, before the rate applies. A rate of 0 is
+/// no limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Limit {
+    pub per_second: u64,
+    pub burst: u64,
+}
+
+const MIB: u64 = 1 << 20;
+
+impl IoLimits {
+    /// `or` reads a setting, or takes the default it is given. The defaults leave a waking actor
+    /// room to restore its database: all of one up to 4 GiB before a rate applies.
+    pub fn from_settings(or: impl Fn(&str, &str) -> String) -> Result<Self> {
+        let limit = |rate: (&str, &str), burst: (&str, &str), unit: u64| -> Result<Limit> {
+            Ok(Limit {
+                per_second: whole(rate.0, &or(rate.0, rate.1))? * unit,
+                burst: whole(burst.0, &or(burst.0, burst.1))? * unit,
+            })
+        };
+        Ok(Self {
+            slot_bytes: limit(
+                ("FC_AGENT_SLOT_DISK_MIB_PER_S", "128"),
+                ("FC_AGENT_SLOT_DISK_BURST_MIB", "4096"),
+                MIB,
+            )?,
+            slot_ops: limit(
+                ("FC_AGENT_SLOT_DISK_OPS_PER_S", "32000"),
+                ("FC_AGENT_SLOT_DISK_BURST_OPS", "1000000"),
+                1,
+            )?,
+            rx_bytes: limit(
+                ("FC_AGENT_NET_RX_MIB_PER_S", "128"),
+                ("FC_AGENT_NET_RX_BURST_MIB", "4096"),
+                MIB,
+            )?,
+            tx_bytes: limit(
+                ("FC_AGENT_NET_TX_MIB_PER_S", "64"),
+                ("FC_AGENT_NET_TX_BURST_MIB", "256"),
+                MIB,
+            )?,
+        })
+    }
+}
+
+/// Read as a `u32`, so that no number of MiB overflows as bytes.
+fn whole(name: &str, value: &str) -> Result<u64> {
+    let value: u32 = value
+        .parse()
+        .with_context(|| format!("{name} must be a whole number"))?;
+    Ok(value.into())
 }
 
 /// Firecracker runs at most 32 vCPUs in a VM.

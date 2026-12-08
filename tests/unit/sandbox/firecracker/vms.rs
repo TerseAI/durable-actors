@@ -67,7 +67,9 @@ fn a_retired_vm_whose_host_stopped_parks_the_database() {
 }
 
 fn config() -> AgentConfig {
-    use crate::sandbox::firecracker::agent::config::{GuestSettings, Images, TicketConfig};
+    use crate::sandbox::firecracker::agent::config::{
+        GuestSettings, Images, IoLimits, TicketConfig,
+    };
     AgentConfig {
         bind: "0.0.0.0:7200".into(),
         tickets: TicketConfig {
@@ -90,6 +92,7 @@ fn config() -> AgentConfig {
         parked_retention: Duration::from_secs(1),
         parked_disk_share: 0.8,
         default_resources: Default::default(),
+        io: IoLimits::from_settings(|_, default| default.into()).unwrap(),
         images: Images {
             firecracker: "firecracker".into(),
             jailer: "jailer".into(),

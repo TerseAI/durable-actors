@@ -9,12 +9,12 @@ use std::{
 };
 
 use anyhow::{Result, bail, ensure};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
 use super::{
     code_disk,
-    config::AgentConfig,
+    config::{AgentConfig, IoLimits, Limit},
     jail::{Jail, Limits, publish},
 };
 use crate::sandbox::firecracker::shape::VmShape;
@@ -110,7 +110,7 @@ async fn boot_and_snapshot(config: &AgentConfig, shape: VmShape, jail: &Jail) ->
     let mut vmm = jail.spawn(&config.images, TEMPLATE_SLOT, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
     let logs = super::logs::relay_host_logs(jail, exit, None)?;
-    configure(jail, shape, config.huge_pages, &boot_args(config).await?).await?;
+    configure(jail, shape, config, &boot_args(config).await?).await?;
     let started = Instant::now();
     while jail.guest(json!({"op": "status"})).await.is_err() {
         if let Some(status) = vmm.try_wait()? {
@@ -160,8 +160,13 @@ pub(super) async fn link_images(config: &AgentConfig, jail: &Jail, code_disk: &P
     jail.adopt(&slot, "slot.img").await
 }
 
-async fn configure(jail: &Jail, shape: VmShape, huge_pages: bool, boot_args: &str) -> Result<()> {
-    let huge_pages = if huge_pages { "2M" } else { "None" };
+async fn configure(
+    jail: &Jail,
+    shape: VmShape,
+    config: &AgentConfig,
+    boot_args: &str,
+) -> Result<()> {
+    let huge_pages = if config.huge_pages { "2M" } else { "None" };
     for (method, path, body) in [
         (
             "PUT",
@@ -178,11 +183,7 @@ async fn configure(jail: &Jail, shape: VmShape, huge_pages: bool, boot_args: &st
             "/drives/rootfs",
             json!({"drive_id": "rootfs", "path_on_host": "rootfs.ext4", "is_root_device": true, "is_read_only": true}),
         ),
-        (
-            "PUT",
-            "/drives/slot",
-            json!({"drive_id": "slot", "path_on_host": "slot.img", "is_root_device": false, "is_read_only": false}),
-        ),
+        ("PUT", "/drives/slot", slot_drive(&config.io)),
         (
             "PUT",
             "/drives/code",
@@ -191,7 +192,7 @@ async fn configure(jail: &Jail, shape: VmShape, huge_pages: bool, boot_args: &st
         (
             "PUT",
             "/network-interfaces/eth0",
-            json!({"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": "06:00:ac:10:00:02"}),
+            network_interface(&config.io),
         ),
         (
             "PUT",
@@ -204,6 +205,47 @@ async fn configure(jail: &Jail, shape: VmShape, huge_pages: bool, boot_args: &st
         jail.api(method, path, body).await?;
     }
     Ok(())
+}
+
+/// The one disk a VM writes, and so the one limited. The root filesystem and the code are
+/// read-only images of a fixed size that the node's VMs read through its page cache.
+fn slot_drive(io: &IoLimits) -> Value {
+    json!({
+        "drive_id": "slot",
+        "path_on_host": "slot.img",
+        "is_root_device": false,
+        "is_read_only": false,
+        "rate_limiter": rate_limiter(io.slot_bytes, Some(io.slot_ops)),
+    })
+}
+
+fn network_interface(io: &IoLimits) -> Value {
+    json!({
+        "iface_id": "eth0",
+        "host_dev_name": "tap0",
+        "guest_mac": "06:00:ac:10:00:02",
+        "rx_rate_limiter": rate_limiter(io.rx_bytes, None),
+        "tx_rate_limiter": rate_limiter(io.tx_bytes, None),
+    })
+}
+
+/// Limiters are set here and nowhere else: a snapshot keeps them, with what is left in each
+/// bucket, so every VM restored from one is limited from its first request.
+fn rate_limiter(bytes: Limit, ops: Option<Limit>) -> Value {
+    let buckets = [("bandwidth", Some(bytes)), ("ops", ops)];
+    let limited = buckets
+        .into_iter()
+        .filter_map(|(kind, limit)| Some((kind.to_owned(), bucket(limit?)?)));
+    Value::Object(limited.collect())
+}
+
+/// Refills at the limit's rate and holds a second of it. The burst is Firecracker's one-time
+/// one, spent before the bucket: the VM a snapshot is taken from uses next to none of it, so
+/// each VM restored has it once.
+fn bucket(limit: Limit) -> Option<Value> {
+    (limit.per_second > 0).then(
+        || json!({"size": limit.per_second, "one_time_burst": limit.burst, "refill_time": 1000}),
+    )
 }
 
 async fn boot_args(config: &AgentConfig) -> Result<String> {
@@ -224,3 +266,7 @@ async fn boot_args(config: &AgentConfig) -> Result<String> {
     }
     Ok(args)
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/templates.rs"]
+mod tests;
