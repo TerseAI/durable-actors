@@ -20,6 +20,7 @@ use crate::{
 };
 
 const NODE: &str = "node-a";
+const CERTIFICATE: &str = "sha256-of-the-agents-certificate";
 const BODY: &str = r#"{"name":"do-actor-1"}"#;
 
 #[tokio::test]
@@ -62,6 +63,20 @@ async fn a_ticket_for_another_node_is_refused() -> Result<()> {
     assert_eq!(
         refusal(tickets(&issuer)?.admit(create(&ticket, BODY)?).await),
         Refusal::Ticket(Refused::Node)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_ticket_for_another_certificate_is_refused() -> Result<()> {
+    let issuer = issuer("key", "authority")?;
+    let ticket = issuer.issue_agent_ticket(&AgentRequest {
+        certificate: "sha256-of-another-certificate",
+        ..creation()
+    })?;
+    assert_eq!(
+        refusal(tickets(&issuer)?.admit(create(&ticket, BODY)?).await),
+        Refusal::Ticket(Refused::Certificate)
     );
     Ok(())
 }
@@ -165,7 +180,7 @@ async fn a_ticket_signed_with_an_unknown_key_brings_one_early_fetch() -> Result<
     });
     let keys = PublishedKeys::on_request(source.clone(), verifier);
     keys.set(verifier(&old.verifier_keys_json()?)?);
-    let tickets = Tickets::new(keys, NODE.into());
+    let tickets = Tickets::new(keys, NODE.into(), CERTIFICATE.into());
 
     let rotated = new.issue_agent_ticket(&creation())?;
     assert!(tickets.admit(create(&rotated, BODY)?).await.is_ok());
@@ -183,7 +198,7 @@ async fn a_ticket_signed_with_an_unknown_key_brings_one_early_fetch() -> Result<
 #[tokio::test]
 async fn an_agent_without_keys_is_unavailable() -> Result<()> {
     let issuer = issuer("key", "authority")?;
-    let tickets = Tickets::new(PublishedKeys::unloaded(), NODE.into());
+    let tickets = Tickets::new(PublishedKeys::unloaded(), NODE.into(), CERTIFICATE.into());
     let ticket = issuer.issue_agent_ticket(&creation())?;
     let refusal = refusal(tickets.admit(create(&ticket, BODY)?).await);
     assert_eq!(refusal, Refusal::NoKeys);
@@ -226,7 +241,11 @@ fn signing(key: &str, key_id: &str, authority_audience: &str) -> Result<ActorJwt
 
 fn tickets(issuer: &ActorJwtIssuer) -> Result<Tickets> {
     let verifier = verifier(&issuer.verifier_keys_json()?)?;
-    Ok(Tickets::new(PublishedKeys::fixed(verifier), NODE.into()))
+    Ok(Tickets::new(
+        PublishedKeys::fixed(verifier),
+        NODE.into(),
+        CERTIFICATE.into(),
+    ))
 }
 
 fn verifier(keys: &str) -> Result<AgentTicketVerifier> {
@@ -236,6 +255,7 @@ fn verifier(keys: &str) -> Result<AgentTicketVerifier> {
 fn creation() -> AgentRequest<'static> {
     AgentRequest {
         node: NODE,
+        certificate: CERTIFICATE,
         method: "POST",
         path: "/vms",
         body: BODY.as_bytes(),

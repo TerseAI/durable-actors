@@ -1,8 +1,7 @@
-//! Admits a request only with the control plane's ticket for it: signed for this node, the
-//! request's method and path, and its body.
+//! Admits a request only with the control plane's ticket for it: signed for this node and the
+//! certificate the agent serves with, the request's method and path, and its body.
 
 use std::{
-    net::SocketAddr,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -15,8 +14,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+use super::tls::Peer;
 use crate::control_plane::{
-    agent_ticket::{AgentTicket, AgentTicketVerifier, Refused},
+    agent_ticket::{AgentAddress, AgentTicket, AgentTicketVerifier, Refused},
     published_keys::PublishedKeys,
 };
 
@@ -29,6 +29,8 @@ pub(super) type TicketKeys = PublishedKeys<AgentTicketVerifier>;
 pub(super) struct Tickets {
     keys: Arc<TicketKeys>,
     node: String,
+    /// The SHA-256 of the certificate the agent serves with.
+    certificate: String,
 }
 
 pub(super) async fn authorize(
@@ -39,8 +41,8 @@ pub(super) async fn authorize(
     let (method, path) = (request.method().clone(), request.uri().path().to_owned());
     let peer = request
         .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(peer)| tracing::field::display(peer.ip()));
+        .get::<ConnectInfo<Peer>>()
+        .map(|ConnectInfo(Peer(peer))| tracing::field::display(peer.ip()));
     match tickets.admit(request).await {
         Ok(request) => next.run(request).await,
         Err(refusal) => {
@@ -52,8 +54,12 @@ pub(super) async fn authorize(
 }
 
 impl Tickets {
-    pub fn new(keys: Arc<TicketKeys>, node: String) -> Self {
-        Self { keys, node }
+    pub fn new(keys: Arc<TicketKeys>, node: String, certificate: String) -> Self {
+        Self {
+            keys,
+            node,
+            certificate,
+        }
     }
 
     async fn admit(&self, request: Request) -> Result<Request, Refusal> {
@@ -64,7 +70,11 @@ impl Tickets {
     async fn admit_at(&self, request: Request, now: i64) -> Result<Request, Refusal> {
         let (parts, body) = request.into_parts();
         let ticket = self.ticket(&parts, now).await?;
-        ticket.addressed(&self.node, parts.method.as_str(), parts.uri.path())?;
+        let agent = AgentAddress {
+            node: &self.node,
+            certificate: &self.certificate,
+        };
+        ticket.addressed(&agent, parts.method.as_str(), parts.uri.path())?;
         let body = to_bytes(body, MAX_BODY_BYTES)
             .await
             .map_err(|_| Refusal::BodyTooLarge)?;

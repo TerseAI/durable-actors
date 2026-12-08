@@ -76,6 +76,7 @@ fn config() -> AgentConfig {
             issuer: "issuer".into(),
             audience: "authority:firecracker-agent".into(),
         },
+        identity_token_file: "/var/run/secrets/identity/token".into(),
         node: "node-a".into(),
         pod_ip: "10.0.0.7".into(),
         directory: "/var/lib/fc-agent".into(),

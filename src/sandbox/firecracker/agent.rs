@@ -1,8 +1,9 @@
-//! The node agent: one per Firecracker node, it runs every VM on the node for the control plane.
+//! The node agent: one per Firecracker node, it runs every VM on the node for the control plane,
+//! which reaches it over TLS.
 //! VM `n` lives in network namespace `fc<n>`, reached on the agent's pod IP at ports `20000 + 2n`
 //! (host) and `20001 + 2n` (assignment).
 
-use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -13,7 +14,10 @@ use axum::{
     routing::{delete, get, post},
 };
 
-use super::api::{CreateVm, Drain, Inventory};
+use super::{
+    api::{CreateVm, Drain, Inventory},
+    identity::{IDENTITY_PATH, IdentityProof},
+};
 use crate::{
     control_plane::{
         agent_ticket::AgentTicketVerifier,
@@ -35,15 +39,22 @@ mod parked;
 mod telemetry;
 mod templates;
 mod tickets;
+mod tls;
 mod vms;
 
 use config::AgentConfig;
 use tickets::{TicketKeys, Tickets};
+use tls::{Peer, ServerIdentity};
 use vms::{CreateError, Retired, Vms};
 
 pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Result<()> {
     let config = Arc::new(AgentConfig::from_env()?);
-    let tickets = Arc::new(Tickets::new(ticket_keys(&config), config.node.clone()));
+    let identity = ServerIdentity::generate(&config.node)?;
+    let tickets = Arc::new(Tickets::new(
+        ticket_keys(&config),
+        config.node.clone(),
+        identity.certificate.clone(),
+    ));
     prepare_node(&config).await?;
     let telemetry = telemetry::Telemetry::connect(config.telemetry.as_ref(), &config.node).await?;
     let vms = Vms::new(config.clone(), telemetry);
@@ -57,10 +68,11 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/vms", post(create))
         .route("/vms/{name}", delete(retire))
         .route("/drain", post(drain).delete(undrain))
-        .layer(middleware::from_fn_with_state(tickets, tickets::authorize))
         .with_state(vms.clone())
-        .into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, routes)
+        .merge(identity_routes(config.identity_token_file.clone()))
+        .layer(middleware::from_fn_with_state(tickets, tickets::authorize))
+        .into_make_service_with_connect_info::<Peer>();
+    axum::serve(identity.listen(listener)?, routes)
         .with_graceful_shutdown(drained(vms, shutdown))
         .await?;
     Ok(())
@@ -77,6 +89,12 @@ fn ticket_keys(config: &AgentConfig) -> Arc<TicketKeys> {
         Arc::new(ControlPlaneKeySet::of(&config.guest.control_plane_url)),
         move |keys| AgentTicketVerifier::new(keys, &issuer, &audience),
     )
+}
+
+fn identity_routes(token_file: PathBuf) -> Router {
+    Router::new()
+        .route(IDENTITY_PATH, get(identity))
+        .with_state(token_file)
 }
 
 /// The agent serves until it is told to stop and its VMs are gone, so a rolling update drains
@@ -126,6 +144,22 @@ async fn prepare_node(config: &AgentConfig) -> Result<()> {
             .with_context(|| format!("make {} read-only", to.display()))?;
     }
     Ok(())
+}
+
+/// The service-account token of the agent's pod, which the kubelet keeps fresh. The ticket that
+/// admitted the request names the agent's certificate, so the token reaches only a control plane
+/// that sees that certificate.
+async fn identity(State(token_file): State<PathBuf>) -> Result<Json<IdentityProof>, StatusCode> {
+    match tokio::fs::read_to_string(&token_file).await {
+        Ok(token) => Ok(Json(IdentityProof {
+            token: token.trim().to_owned(),
+        })),
+        Err(error) => {
+            tracing::warn!(event = "firecracker_agent_identity_unreadable", %error,
+                "the agent's service-account token could not be read");
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
+    }
 }
 
 async fn inventory(State(vms): State<Arc<Vms>>) -> Json<Inventory> {

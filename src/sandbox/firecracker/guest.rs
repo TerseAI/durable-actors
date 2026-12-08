@@ -419,7 +419,7 @@ fn handle(line: &str, host: Pid) -> Result<Value> {
 }
 
 /// Gives a restored VM its own clock, kernel randomness, source ports and memory limit, lets the
-/// host go with its token, then mounts the actor's disk while the host connects. Replies once the
+/// host go with its token and the project's secrets, then mounts the actor's disk while the host connects. Replies once the
 /// host is ready, with the guest's clock so the agent can correct what this request's own delay put
 /// behind.
 fn resume(request: &Value) -> Result<Value> {
@@ -430,8 +430,9 @@ fn resume(request: &Value) -> Result<Value> {
     limit_memory(request)?;
     let limited_ms = elapsed_ms(started);
     let token = request["token"].as_str().context("token missing")?;
+    let resumed = json!({"token": token, "secrets": request["secrets"]});
     let pending = format!("{RESUME}.pending");
-    fs::write(&pending, token)?;
+    fs::write(&pending, resumed.to_string())?;
     give(&pending)?;
     fs::rename(&pending, RESUME)?;
     // The host looks for its code only after it has seen the slot mounted.

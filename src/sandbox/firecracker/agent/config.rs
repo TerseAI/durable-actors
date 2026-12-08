@@ -10,6 +10,11 @@ use crate::{
 pub(super) struct AgentConfig {
     pub bind: String,
     pub tickets: TicketConfig,
+    /// The pod's service-account token for [`TOKEN_AUDIENCE`], which says whose certificate the
+    /// agent serves with.
+    ///
+    /// [`TOKEN_AUDIENCE`]: crate::sandbox::firecracker::identity::TOKEN_AUDIENCE
+    pub identity_token_file: PathBuf,
     /// The Kubernetes node's name, which the control plane's tickets name.
     pub node: String,
     pub pod_ip: String,
@@ -96,6 +101,7 @@ impl AgentConfig {
                     DEFAULT_AUTHORITY_AUDIENCE,
                 )),
             },
+            identity_token_file: var("FC_AGENT_IDENTITY_TOKEN_FILE")?.into(),
             node: var("FC_AGENT_NODE")?,
             pod_ip: var("FC_AGENT_POD_IP")?,
             directory: or("FC_AGENT_DIR", "/var/lib/fc-agent").into(),

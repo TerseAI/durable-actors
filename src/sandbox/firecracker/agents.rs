@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 use k8s_openapi::api::core::v1::Pod;
 use kube::{Api, api::ListParams};
 
+use super::identity::ClusterKeySet;
+
 pub(crate) struct AgentPods {
     pods: Api<Pod>,
     selector: String,
@@ -27,10 +29,18 @@ impl AgentPods {
             .context("list Firecracker agents")?;
         Ok(pods.items.iter().filter_map(agent).collect())
     }
+
+    /// The keys the cluster signs its pods' service-account tokens with.
+    pub fn token_keys(&self) -> ClusterKeySet {
+        ClusterKeySet::of(self.pods.clone().into_client())
+    }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Agent {
+    /// The pod's name and UID, which the service-account token it shows names.
+    pub name: String,
+    pub uid: String,
     pub address: String,
     /// The Kubernetes node the agent runs on, which its tickets name.
     pub node: String,
@@ -42,6 +52,8 @@ pub(super) fn agent(pod: &Pod) -> Option<Agent> {
     let status = pod.status.as_ref()?;
     let running = status.phase.as_deref() == Some("Running");
     Some(Agent {
+        name: pod.metadata.name.clone()?,
+        uid: pod.metadata.uid.clone()?,
         address: running.then(|| status.pod_ip.clone())??,
         node: pod.spec.as_ref()?.node_name.clone()?,
         leaving: pod.metadata.deletion_timestamp.is_some(),

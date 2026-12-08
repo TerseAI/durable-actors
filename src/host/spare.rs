@@ -47,10 +47,11 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     let runtime = executor_runtime(None, configured_runtime.as_deref())?;
     let mut javascript = spawn_executor_process(true, &mut ipc, runtime)?;
     let resumes = std::env::var_os("DURABLE_ACTORS_SPARE_RESUME_FILE");
-    let (executor, storage, mut connections, node_cache, token, prepared) = match resumes {
+    let (executor, storage, mut connections, node_cache, resumed, prepared) = match resumes {
         Some(resume) => warm_across_snapshot(ipc, &ready, resume.into()).await?,
         None => warm(ipc).await?,
     };
+    let Resumed { token, secrets } = resumed;
     ensure!(token.len() >= 32, "spare token is too short");
     let (send, mut receive) = tokio::sync::oneshot::channel();
     let stop = tokio_util::sync::CancellationToken::new();
@@ -104,7 +105,7 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     let result = match configured {
         Ok(config) => {
             let warm = WarmHost {
-                secrets: assigned.secrets,
+                secrets: secrets.unwrap_or(assigned.secrets),
                 operation: assigned.operation,
                 readiness: Some(assigned.ready),
                 listener,
@@ -141,9 +142,18 @@ type Warmed = (
     WarmStorage,
     Option<Connections>,
     Option<crate::node_cache::NodeCacheConnection>,
-    String,
+    Resumed,
     Option<String>,
 );
+
+/// What a spare is started with. A VM's spare is handed its project's secrets as it resumes, so
+/// its assignment carries none; any other spare gets them with its assignment.
+#[derive(serde::Deserialize)]
+struct Resumed {
+    token: String,
+    #[serde(default)]
+    secrets: Option<crate::sandbox::secrets::CustomerSecrets>,
+}
 
 async fn warm(ipc: ActorExecutorListener) -> Result<Warmed> {
     let (warmed, control_plane, node_cache) = tokio::join!(
@@ -162,12 +172,16 @@ async fn warm(ipc: ActorExecutorListener) -> Result<Warmed> {
     );
     let (executor, storage) = warmed?;
     let token = std::env::var("DURABLE_ACTORS_SPARE_TOKEN").context("spare token missing")?;
+    let resumed = Resumed {
+        token,
+        secrets: None,
+    };
     Ok((
         executor,
         storage,
         Some((Some(control_plane?), None)),
         node_cache?,
-        token,
+        resumed,
         None,
     ))
 }
@@ -190,11 +204,11 @@ async fn warm_across_snapshot(
     // Built before the snapshot: every restored VM would otherwise load the trust roots again.
     let node_cache = crate::node_cache::NodeCacheConnection::from_env()?;
     tokio::fs::write(ready, b"parked\n").await?;
-    let (token, prepared) = wait_for_token(&resume, &mut executor, ready).await?;
+    let (resumed, prepared) = wait_for_resume(&resume, &mut executor, ready).await?;
     super::actor_database::reseed_sqlite();
     // A resumed clone reports ready before its first storage connection, which takes longer.
     storage.preconnect_in_background();
-    Ok((executor, storage, None, node_cache, token, prepared))
+    Ok((executor, storage, None, node_cache, resumed, prepared))
 }
 
 async fn reconnect(
@@ -257,20 +271,21 @@ async fn serve_guest_slot() -> Result<(Option<crate::node_cache::GuestSlotKeys>,
     Ok((Some(keys), mount_ms))
 }
 
-/// Waits for the VM's token. A VM that a deployment's snapshot is taken from is first handed the
-/// deployment's code on a disk and its project's secrets: it has the executor import the code
-/// with them and reports `prepared`, or `failed:` with the reason.
-async fn wait_for_token(
+/// Waits for the VM's token and its project's secrets. A VM that a deployment's snapshot is taken
+/// from is first handed the deployment's code on a disk and the secrets: it has the executor
+/// import the code with them and reports `prepared`, or `failed:` with the reason.
+async fn wait_for_resume(
     resume: &Path,
     executor: &mut WarmExecutor,
     ready: &str,
-) -> Result<(String, Option<String>)> {
+) -> Result<(Resumed, Option<String>)> {
     let prepare = std::env::var_os("DURABLE_ACTORS_SPARE_PREPARE_FILE");
     let mut prepared = None;
     let mut arrivals = FileArrivals::watch(resume)?;
     loop {
-        if let Some(token) = read_if_present(resume).await? {
-            return Ok((token.trim().to_owned(), prepared));
+        if let Some(resumed) = read_if_present(resume).await? {
+            tokio::fs::remove_file(resume).await?;
+            return Ok((resumed_with(&resumed)?, prepared));
         }
         if let (None, Some(path)) = (&prepared, &prepare)
             && let Some(code) = read_if_present(Path::new(path)).await?
@@ -286,6 +301,11 @@ async fn wait_for_token(
         }
         arrivals.next().await;
     }
+}
+
+fn resumed_with(resumed: &str) -> Result<Resumed> {
+    // The parser's own error can quote the text it rejects, which holds the secrets.
+    serde_json::from_str(resumed).map_err(|_| anyhow::anyhow!("the VM's resume is malformed"))
 }
 
 #[derive(serde::Deserialize)]

@@ -498,6 +498,7 @@ impl Vms {
         let loaded = marks.lap();
         let start = GuestStart {
             token: &token,
+            secrets: &request.secrets,
             memory_max_bytes: executor_memory_max_bytes(&request.resources),
             mount_code: code_on_disk && !from_code,
             timeout: self.config.ready_timeout,
@@ -933,6 +934,8 @@ struct Furnished {
 /// What a restored VM's init is given to start its host.
 struct GuestStart<'a> {
     token: &'a str,
+    /// The project's secrets, which the host holds from before it is assigned.
+    secrets: &'a crate::sandbox::secrets::CustomerSecrets,
     memory_max_bytes: u64,
     mount_code: bool,
     timeout: Duration,
@@ -949,9 +952,9 @@ struct GuestSteps {
 }
 
 /// Starts a VM restored from a template: init sets the clock, re-seeds the kernel's random pool,
-/// caps the executor's memory at the actor's limit, hands the spare its token and mounts the
-/// actor's disk, and the code's where the template has none, while the spare opens its
-/// connections, then replies once the host is ready.
+/// caps the executor's memory at the actor's limit, hands the spare its token and the project's
+/// secrets and mounts the actor's disk, and the code's where the template has none, while the
+/// spare opens its connections, then replies once the host is ready.
 async fn resume(jail: &Jail, start: GuestStart<'_>, name: &str) -> Result<GuestSteps> {
     let reply = jail
         .guest(json!({
@@ -961,6 +964,7 @@ async fn resume(jail: &Jail, start: GuestStart<'_>, name: &str) -> Result<GuestS
             "memory_max_bytes": start.memory_max_bytes,
             "mount_code": start.mount_code,
             "token": start.token,
+            "secrets": start.secrets,
             "await_s": start.timeout.as_secs_f64(),
         }))
         .await?;

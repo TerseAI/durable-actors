@@ -1,5 +1,6 @@
 //! The ticket a Firecracker node's agent takes for one request. The control plane signs it for one
-//! node, one method and path and one body, and it expires in a minute.
+//! node and the certificate its agent serves with, one method and path and one body, and it
+//! expires in a minute.
 
 use std::collections::HashMap;
 
@@ -18,12 +19,19 @@ pub(crate) fn audience(authority_audience: &str) -> String {
     format!("{authority_audience}:firecracker-agent")
 }
 
-/// A request to the agent on `node`.
+/// A request to the agent on `node` that serves with the certificate of this SHA-256.
 pub(crate) struct AgentRequest<'a> {
     pub node: &'a str,
+    pub certificate: &'a str,
     pub method: &'a str,
     pub path: &'a str,
     pub body: &'a [u8],
+}
+
+/// The agent a ticket names: its node, and the SHA-256 of the certificate it serves with.
+pub(crate) struct AgentAddress<'a> {
+    pub node: &'a str,
+    pub certificate: &'a str,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -36,6 +44,7 @@ pub(crate) struct AgentTicket {
     nbf: i64,
     exp: i64,
     node: String,
+    certificate_sha256: String,
     method: String,
     path: String,
     body_sha256: String,
@@ -57,16 +66,26 @@ impl AgentTicket {
             nbf: now,
             exp: now + lifetime.min(LIFETIME_SECONDS),
             node: request.node.into(),
+            certificate_sha256: request.certificate.into(),
             method: request.method.into(),
             path: request.path.into(),
             body_sha256: sha256(request.body),
         }
     }
 
-    /// Whether the ticket is for this method and path on this node.
-    pub(crate) fn addressed(&self, node: &str, method: &str, path: &str) -> Result<(), Refused> {
-        if self.node != node {
+    /// Whether the ticket is for this method and path on this node's agent. A ticket signed for
+    /// another certificate was meant for whoever presented that one, so it is worth nothing here.
+    pub(crate) fn addressed(
+        &self,
+        agent: &AgentAddress<'_>,
+        method: &str,
+        path: &str,
+    ) -> Result<(), Refused> {
+        if self.node != agent.node {
             return Err(Refused::Node);
+        }
+        if self.certificate_sha256 != agent.certificate {
+            return Err(Refused::Certificate);
         }
         if self.method != method || self.path != path {
             return Err(Refused::Request);
@@ -98,8 +117,8 @@ impl AgentTicket {
     }
 }
 
-fn sha256(body: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(digest(&SHA256, body))
+pub(crate) fn sha256(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(digest(&SHA256, bytes))
 }
 
 /// Why a ticket is refused. Agents log it, so it holds nothing of the ticket.
@@ -115,6 +134,7 @@ pub(crate) enum Refused {
     Expired,
     Lifetime,
     Node,
+    Certificate,
     Request,
     Body,
 }
@@ -132,6 +152,7 @@ impl Refused {
             Self::Expired => "expired",
             Self::Lifetime => "lifetime",
             Self::Node => "node",
+            Self::Certificate => "certificate",
             Self::Request => "request",
             Self::Body => "body",
         }

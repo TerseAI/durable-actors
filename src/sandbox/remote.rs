@@ -48,16 +48,16 @@ impl RemoteSandboxProvider {
         })
     }
 
-    /// The host's sandbox, and its project's secrets unless they could not be resolved. A sandbox
-    /// that starts for its actor starts with the secrets; any other is taken or created while
-    /// they resolve.
+    /// The host's sandbox, and the secrets its assignment carries unless they could not be
+    /// resolved. A sandbox that starts for its actor starts with its project's secrets, so its
+    /// assignment carries none; any other is taken or created while they resolve.
     async fn spare_and_secrets(
         &self,
         request: &EnsureHostRequest,
     ) -> Result<(SpareHandle, Result<Secrets>)> {
         if request.spare.is_none() && self.cluster.starts_for_actors() {
-            let (spare, secrets) = self.start_for(request)?.await??;
-            return Ok((spare, Ok(secrets)));
+            let (spare, (_started_with, secrets_ms)) = self.start_for(request)?.await??;
+            return Ok((spare, Ok((CustomerSecrets::default(), secrets_ms))));
         }
         // Taken before the spare, whose pool claim abandons what was started ahead of the host.
         let secrets = self.secret_fetch(request)?;

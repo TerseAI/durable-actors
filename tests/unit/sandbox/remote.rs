@@ -492,8 +492,25 @@ fn actor_request() -> Result<EnsureHostRequest> {
     })
 }
 
+/// The assignment of a sandbox that started with its project's secrets.
+struct AssignsNoSecrets;
+#[async_trait]
+impl HostAssignment for AssignsNoSecrets {
+    async fn assign(
+        &self,
+        spare: &SpareHandle,
+        environment: HashMap<String, String>,
+        secrets: CustomerSecrets,
+        operation: Option<assignment::InitialOperation>,
+    ) -> Result<ActorHostHandle> {
+        assert!(secrets.is_empty(), "the sandbox already holds its secrets");
+        let assigned = Assign.assign(spare, environment, customer_secrets(), operation);
+        assigned.await
+    }
+}
+
 #[tokio::test]
-async fn a_sandbox_that_starts_for_its_actor_starts_with_the_secrets_its_host_is_assigned()
+async fn a_sandbox_that_starts_for_its_actor_starts_with_its_secrets_and_is_assigned_none()
 -> Result<()> {
     let cluster = Arc::new(ActorCluster::default());
     let secrets = Arc::new(Secrets::default());
@@ -503,7 +520,7 @@ async fn a_sandbox_that_starts_for_its_actor_starts_with_the_secrets_its_host_is
         name: "firecracker",
         cluster: cluster.clone(),
         secrets: secrets.clone(),
-        assignment: Arc::new(Assign),
+        assignment: Arc::new(AssignsNoSecrets),
     };
     let mut request = actor_request()?;
     request.spare = None;
