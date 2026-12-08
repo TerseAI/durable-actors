@@ -942,9 +942,9 @@ pub(super) enum CreateError {
     Failed(anyhow::Error),
 }
 
-/// Loads the jail's snapshot and returns once the pages its VMs start with are in. With huge
-/// pages the agent serves the VM from the snapshot's `memory` file; otherwise Firecracker maps the
-/// link to it in the jail. `hot` is where the snapshot keeps the list of those pages; without one
+/// Loads the jail's snapshot and returns once the pages its VMs start with are in. Where the
+/// agent fills guest memory it serves the VM from the snapshot's `memory` file; otherwise
+/// Firecracker maps the link to it in the jail. `hot` is where the snapshot keeps the list of those pages; without one
 /// the VM only gets its memory in the background.
 pub(super) async fn load_snapshot(
     jail: &Jail,
@@ -953,7 +953,7 @@ pub(super) async fn load_snapshot(
     hot: Option<PathBuf>,
     held: Arc<GuestMemory>,
 ) -> Result<()> {
-    let (memory, starts) = match config.huge_pages {
+    let (memory, starts) = match config.guest_pages.filled_by_agent() {
         true => {
             let loading = Loading {
                 memory: memory.to_owned(),

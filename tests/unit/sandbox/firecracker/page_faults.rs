@@ -13,6 +13,59 @@ fn a_guest_that_touches_all_its_memory_records_only_its_first_pages() {
 }
 
 #[test]
+fn adjoining_hot_pages_are_given_together_up_to_a_batch() {
+    const SMALL: u64 = 4096;
+    let hot = [5 * SMALL, 0, SMALL, 9 * SMALL, 2 * SMALL, SMALL];
+    assert_eq!(
+        runs(&hot, SMALL, BATCH_BYTES),
+        [0..3 * SMALL, 5 * SMALL..6 * SMALL, 9 * SMALL..10 * SMALL]
+    );
+    assert_eq!(
+        runs(&hot, SMALL, 2 * SMALL),
+        [
+            0..2 * SMALL,
+            2 * SMALL..3 * SMALL,
+            5 * SMALL..6 * SMALL,
+            9 * SMALL..10 * SMALL
+        ]
+    );
+    assert_eq!(runs(&[0, PAGE], PAGE, PAGE), [0..PAGE, PAGE..2 * PAGE]);
+}
+
+#[test]
+fn a_buffer_splits_into_runs_of_zero_pages_and_others() {
+    let mut buffer = vec![0u8; 5 * 4096];
+    buffer[4096] = 1;
+    buffer[3 * 4096 - 1] = 1;
+    let split: Vec<(std::ops::Range<usize>, bool)> = spans(&buffer, 4096)
+        .into_iter()
+        .map(|span| (span.bytes, span.zeros))
+        .collect();
+    assert_eq!(
+        split,
+        [
+            (0..4096, true),
+            (4096..3 * 4096, false),
+            (3 * 4096..5 * 4096, true)
+        ]
+    );
+}
+
+#[test]
+fn a_fault_is_answered_with_the_block_around_it() {
+    assert_eq!(
+        around(70 << 10, READ_AROUND_BYTES, 1 << 30),
+        64 << 10..128 << 10
+    );
+    assert_eq!(around(0, READ_AROUND_BYTES, 1 << 30), 0..64 << 10);
+    assert_eq!(
+        around((1 << 20) + 4096, ZERO_AROUND_BYTES, (1 << 20) + 8192),
+        1 << 20..(1 << 20) + 8192
+    );
+    assert_eq!(around(3 * PAGE + 5, PAGE, 8 * PAGE), 3 * PAGE..4 * PAGE);
+}
+
+#[test]
 fn a_guest_waits_on_the_nodes_pool_until_the_deadline() {
     use std::time::Duration;
     assert!(!starved(Duration::ZERO));

@@ -31,9 +31,9 @@ pub(super) struct AgentConfig {
     pub warm_vmms: usize,
     /// Pins each slot's VMs to one NUMA node, alternating, so a VM's memory is local to its vCPU.
     pub numa_pin: bool,
-    /// Backs guest memory with 2 MiB pages from the node's pool, loaded by the agent on restore.
-    pub huge_pages: bool,
-    /// With huge pages, loads all of a restored VM's memory behind it, not only what it asks for.
+    pub guest_pages: GuestPages,
+    /// Where the agent fills guest memory, loads all of a restored VM's memory behind it, not
+    /// only what it asks for.
     pub preload_memory: bool,
     /// The vCPUs of a VM whose actor has no CPU limit.
     pub uncapped_vcpus: u32,
@@ -48,6 +48,61 @@ pub(super) struct AgentConfig {
     pub images: Images,
     pub guest: GuestSettings,
     pub telemetry: Option<TelemetryConfig>,
+}
+
+/// What backs a VM's guest memory and who fills it when the VM is restored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GuestPages {
+    /// 2 MiB pages from the node's pool, which the agent fills from the snapshot.
+    Huge,
+    /// 4 KiB pages of the node's ordinary memory, which the agent fills from the snapshot: a VM
+    /// holds only the pages it was given.
+    Small,
+    /// 4 KiB pages Firecracker maps from the snapshot's file, which VMs share until they write.
+    Shared,
+}
+
+impl GuestPages {
+    /// `FC_AGENT_GUEST_PAGES`, or the older `FC_AGENT_HUGE_PAGES` where it is not set.
+    pub fn from_settings(pages: Option<&str>, huge_pages: Option<&str>) -> Result<Self> {
+        match (pages, huge_pages) {
+            (Some("huge"), _) | (None, Some("1")) => Ok(Self::Huge),
+            (Some("small"), _) => Ok(Self::Small),
+            (Some("shared"), _) | (None, _) => Ok(Self::Shared),
+            (Some(other), _) => {
+                anyhow::bail!("FC_AGENT_GUEST_PAGES must be huge, small or shared, not {other}")
+            }
+        }
+    }
+
+    /// Whether the agent fills guest memory itself, through a userfaultfd.
+    pub fn filled_by_agent(self) -> bool {
+        self != Self::Shared
+    }
+
+    /// Firecracker's `huge_pages` machine setting.
+    pub fn machine_setting(self) -> &'static str {
+        match self {
+            Self::Huge => "2M",
+            Self::Small | Self::Shared => "None",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Huge => "huge",
+            Self::Small => "small",
+            Self::Shared => "shared",
+        }
+    }
+
+    /// Small pages are for VMs that hold little, which loading all of a snapshot would undo.
+    fn preloads(self) -> &'static str {
+        match self {
+            Self::Huge => "1",
+            Self::Small | Self::Shared => "0",
+        }
+    }
 }
 
 /// What the tickets of the agent's control plane name. Its keys come from the control plane URL.
@@ -92,6 +147,11 @@ impl AgentConfig {
         let var = |name: &str| std::env::var(name).with_context(|| format!("{name} is required"));
         let or = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
         let work = |name: &str, file: &str| PathBuf::from(or(name, &format!("/work/{file}")));
+        let set = |name: &str| std::env::var(name).ok();
+        let guest_pages = GuestPages::from_settings(
+            set("FC_AGENT_GUEST_PAGES").as_deref(),
+            set("FC_AGENT_HUGE_PAGES").as_deref(),
+        )?;
         Ok(Self {
             bind: or("FC_AGENT_BIND", "0.0.0.0:7200"),
             tickets: TicketConfig {
@@ -110,8 +170,8 @@ impl AgentConfig {
             restore_concurrency: or("FC_AGENT_RESTORE_CONCURRENCY", "128").parse()?,
             warm_vmms: or("FC_AGENT_WARM_VMMS", "128").parse()?,
             numa_pin: or("FC_AGENT_NUMA_PIN", "0") == "1",
-            huge_pages: or("FC_AGENT_HUGE_PAGES", "0") == "1",
-            preload_memory: or("FC_AGENT_PRELOAD_MEMORY", "1") == "1",
+            guest_pages,
+            preload_memory: or("FC_AGENT_PRELOAD_MEMORY", guest_pages.preloads()) == "1",
             uncapped_vcpus: match std::env::var("FC_AGENT_UNCAPPED_VCPUS") {
                 Ok(vcpus) => vcpus.parse()?,
                 Err(_) => node_vcpus()?,
@@ -245,3 +305,7 @@ fn whole(name: &str, value: &str) -> Result<u64> {
 fn node_vcpus() -> Result<u32> {
     Ok((std::thread::available_parallelism()?.get() as u32).min(32))
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/config.rs"]
+mod tests;

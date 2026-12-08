@@ -49,7 +49,7 @@ impl Template {
     /// state, and the memory unless the agent serves it.
     pub async fn link(&self, config: &AgentConfig, jail: &Jail) -> Result<()> {
         jail.link(&self.vmstate, "vmstate").await?;
-        if !config.huge_pages {
+        if !config.guest_pages.filled_by_agent() {
             jail.link(&self.memory, "memory").await?;
         }
         Ok(())
@@ -140,7 +140,10 @@ pub(super) async fn publish_snapshot(
     prefix: &str,
     directory: &Path,
 ) -> Result<()> {
-    let memory_mode = if config.huge_pages { 0o400 } else { 0o444 };
+    let memory_mode = match config.guest_pages.filled_by_agent() {
+        true => 0o400,
+        false => 0o444,
+    };
     for (file, mode) in [("vmstate", 0o444), ("memory", memory_mode)] {
         let written = jail.path(&format!("{prefix}{file}"));
         publish(written, directory.join(file), mode).await?;
@@ -166,7 +169,7 @@ async fn configure(
     config: &AgentConfig,
     boot_args: &str,
 ) -> Result<()> {
-    let huge_pages = if config.huge_pages { "2M" } else { "None" };
+    let huge_pages = config.guest_pages.machine_setting();
     for (method, path, body) in [
         (
             "PUT",

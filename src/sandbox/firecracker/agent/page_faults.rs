@@ -1,9 +1,14 @@
-//! Loads the memory of a VM whose guest memory is 2 MiB pages. Firecracker can't map a snapshot's
-//! file onto those, so it hands over a userfaultfd and this copies the file in: first the pages a
-//! VM restored from the snapshot waited on before, then the rest in the background, one VM of the
-//! node at a time, and whichever page the guest waits on first. A guest that waits on a page the
-//! node's pool cannot give keeps waiting, and its VM is stopped if the wait lasts.
+//! Loads the memory of a VM the agent fills itself. Firecracker hands over a userfaultfd and this
+//! copies the snapshot's file in: first the pages a VM restored from the snapshot waited on
+//! before, then, where asked, the rest in the background, one VM of the node at a time, and
+//! whichever page the guest waits on first. Guest memory of 2 MiB pages is given page by page.
+//! Guest memory of 4 KiB pages is given in runs of pages, with the pages around the one a guest
+//! waits on, and its pages of zeros are mapped without memory until the guest writes them. A guest
+//! that waits on a page the node cannot give keeps waiting, and its VM is stopped if the wait
+//! lasts.
 
+#[cfg(any(target_os = "linux", test))]
+use std::ops::Range;
 use std::{
     path::PathBuf,
     sync::{
@@ -26,6 +31,18 @@ const MAX_HOT_BYTES: u64 = 256 << 20;
 /// control plane drops a host silent for about as long, so a guest stalled past it serves no call.
 #[cfg(any(target_os = "linux", test))]
 const STARVED_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+/// What a guest of 4 KiB pages is given around a snapshot page it waits on. Code and data a guest
+/// reads sit together, and every page given is memory the VM holds: the kernel reads as much
+/// ahead of a file it maps.
+#[cfg(any(target_os = "linux", test))]
+const READ_AROUND_BYTES: u64 = 64 << 10;
+/// Zeros mapped around a page of zeros a guest waits on. They take no memory until written, so
+/// a guest that allocates waits on the agent once for this much.
+#[cfg(any(target_os = "linux", test))]
+const ZERO_AROUND_BYTES: u64 = 1 << 20;
+/// The most read from a snapshot and copied into a guest at once.
+#[cfg(any(target_os = "linux", test))]
+const BATCH_BYTES: u64 = 2 << 20;
 
 pub(super) struct Loading {
     /// The snapshot's memory file, which the agent reads where the snapshot is kept: the VM's
@@ -40,8 +57,9 @@ pub(super) struct Loading {
     pub held: Arc<GuestMemory>,
 }
 
-/// The 2 MiB pages one VM was given, which it keeps until it stops, and why the agent gave up on
-/// it, if it did. Whoever runs the VM stops it then.
+/// The pages the agent copied into one VM, which it keeps until it stops, and why the agent gave
+/// up on it, if it did. Whoever runs the VM stops it then. Zeros a guest of 4 KiB pages wrote
+/// over are the kernel's to count, in the VM's cgroup.
 #[derive(Default)]
 pub(super) struct GuestMemory {
     given_bytes: AtomicU64,
@@ -114,6 +132,55 @@ impl HotPages {
     }
 }
 
+/// The block of `window` bytes that holds `at`, in memory of `size` bytes.
+#[cfg(any(target_os = "linux", test))]
+fn around(at: u64, window: u64, size: u64) -> Range<u64> {
+    let start = at / window * window;
+    start..(start + window).min(size)
+}
+
+/// `offsets` of pages as sorted runs of adjoining pages, none longer than `most` bytes.
+#[cfg(any(target_os = "linux", test))]
+fn runs(offsets: &[u64], page: u64, most: u64) -> Vec<Range<u64>> {
+    let mut sorted = offsets.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<Range<u64>> = Vec::new();
+    for offset in sorted {
+        match runs.last_mut() {
+            Some(run) if run.end == offset && offset + page - run.start <= most => {
+                run.end = offset + page;
+            }
+            _ => runs.push(offset..offset + page),
+        }
+    }
+    runs
+}
+
+/// A run of pages in a buffer that are all zeros, or none of them.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+struct Span {
+    bytes: Range<usize>,
+    zeros: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn spans(buffer: &[u8], page: usize) -> Vec<Span> {
+    let mut spans: Vec<Span> = Vec::new();
+    for (index, bytes) in buffer.chunks(page).enumerate() {
+        let (start, zeros) = (index * page, bytes.iter().all(|byte| *byte == 0));
+        match spans.last_mut() {
+            Some(span) if span.zeros == zeros => span.bytes.end = start + bytes.len(),
+            _ => spans.push(Span {
+                bytes: start..start + bytes.len(),
+                zeros,
+            }),
+        }
+    }
+    spans
+}
+
 /// Whether `file` holds anything but a hole in the `length` bytes at `offset`. A filesystem that
 /// keeps no holes says it does.
 #[cfg(any(target_os = "linux", test))]
@@ -134,6 +201,7 @@ mod linux {
     use std::{
         fs::File,
         io::IoSliceMut,
+        ops::Range,
         os::{
             fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
             unix::{
@@ -142,7 +210,10 @@ mod linux {
             },
         },
         path::{Path, PathBuf},
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
         time::{Duration, Instant},
     };
 
@@ -157,13 +228,18 @@ mod linux {
 
     use tokio::sync::oneshot;
 
-    use super::{GuestMemory, HotPages, Jail, Loading, SOCKET, Stop, has_data, starved};
+    use super::{
+        BATCH_BYTES, GuestMemory, HotPages, Jail, Loading, READ_AROUND_BYTES, SOCKET, Stop,
+        ZERO_AROUND_BYTES, around, has_data, runs, spans, starved,
+    };
 
     const CONNECT_TIMEOUT_MS: u16 = 30_000;
     const UFFDIO_COPY: libc::c_ulong = 0xC028_AA03;
+    const UFFDIO_ZEROPAGE: libc::c_ulong = 0xC020_AA04;
     const PAGE_FAULT: u8 = 0x12;
     const MESSAGE_BYTES: usize = 32;
     const FAULT_ADDRESS_AT: usize = 16;
+    const HUGE_PAGE_BYTES: u64 = 2 << 20;
     /// Long enough to cover a VM's restore and its actor's first call.
     const RECORDING: Duration = Duration::from_millis(1500);
     /// How often a page the node's pool could not give is asked for again.
@@ -207,23 +283,25 @@ mod linux {
             memory,
             waited_on: Mutex::new(recording.then(HotPages::default)),
             held: loading.held.clone(),
+            faults: AtomicU64::new(0),
         });
         let background = guest.clone();
-        let vm = vm.to_owned();
+        let name = vm.to_owned();
         std::thread::spawn(move || {
             match (&hot, &loading.hot) {
-                (Some(hot), _) => background.load_hot(&vm, hot),
+                (Some(hot), _) => background.load_hot(&name, hot),
                 (None, Some(path)) => {
                     let _ = started.send(());
-                    background.record(path);
-                    return background.finish(vm, loading.preload, &[]);
+                    background.record(&name, path);
+                    return background.finish(name, loading.preload, &[]);
                 }
                 (None, None) => {}
             }
             let _ = started.send(());
-            background.finish(vm, loading.preload, hot.as_deref().unwrap_or_default());
+            background.finish(name, loading.preload, hot.as_deref().unwrap_or_default());
         });
         let served = guest.answer_faults(&stream);
+        guest.report(vm);
         if served.is_err() && !gone(&stream, PollTimeout::ZERO) {
             guest.held.give_up(Stop::Unserved);
             await_exit(&stream);
@@ -264,6 +342,30 @@ mod linux {
         page_size: u64,
     }
 
+    /// What a page of zeros in the snapshot becomes in the guest.
+    #[derive(Clone, Copy)]
+    enum Zeros {
+        Copied,
+        /// Mapped without memory until the guest writes it.
+        Mapped,
+        /// Left for the guest to ask for.
+        Left,
+    }
+
+    impl Region {
+        /// 2 MiB pages cannot be mapped as zeros without memory.
+        fn zeros(&self) -> Zeros {
+            match self.page_size < HUGE_PAGE_BYTES {
+                true => Zeros::Mapped,
+                false => Zeros::Copied,
+            }
+        }
+
+        fn address(&self, at: u64) -> u64 {
+            self.base_host_virt_addr + at
+        }
+    }
+
     /// Firecracker sends the regions it registered as JSON, with the userfaultfd beside them.
     fn receive(stream: &UnixStream) -> Result<(OwnedFd, Vec<Region>)> {
         let mut body = vec![0; 4096];
@@ -293,17 +395,15 @@ mod linux {
         /// The pages the guest waited on, while those are being recorded.
         waited_on: Mutex<Option<HotPages>>,
         held: Arc<GuestMemory>,
+        /// How many times the guest waited on the agent for a page.
+        faults: AtomicU64,
     }
 
-    /// What became of a page meant for the guest.
-    enum Copied {
-        Given,
-        /// The other thread gave the guest this page first.
-        Present,
-        /// A page of zeros, left for the guest to ask for.
-        Zeros,
-        /// The node's pool has no page to give.
-        NoMemory,
+    /// The bytes copied into a guest, and whether the node had no memory for more.
+    #[derive(Default)]
+    struct Given {
+        bytes: u64,
+        short: bool,
     }
 
     impl Guest {
@@ -327,41 +427,62 @@ mod linux {
             );
         }
 
+        /// Gives the guest the pages VMs of its snapshot waited on, adjoining ones together.
         fn load_hot(&self, vm: &str, hot: &[u64]) {
             let started = Instant::now();
+            let page = self.page_bytes();
+            let runs = runs(hot, page, BATCH_BYTES.max(page));
+            let copied = AtomicU64::new(0);
             std::thread::scope(|scope| {
                 let loaders = std::thread::available_parallelism().map_or(1, usize::from);
-                for pages in hot.chunks(hot.len().div_ceil(loaders).max(1)) {
-                    scope.spawn(move || {
-                        let mut page = Vec::new();
-                        for offset in pages {
-                            let Some(region) = self.region_at(*offset) else {
-                                continue;
-                            };
-                            page.resize(region.page_size as usize, 0);
-                            let copied =
-                                self.copy(region, offset - region.offset, &mut page, false);
-                            if matches!(copied, Ok(Copied::NoMemory)) {
-                                break;
-                            }
-                        }
-                    });
+                for runs in runs.chunks(runs.len().div_ceil(loaders).max(1)) {
+                    scope.spawn(|| copied.fetch_add(self.load_runs(runs), Ordering::Relaxed));
                 }
             });
             tracing::info!(
                 event = "firecracker_vm_hot_memory_loaded",
                 vm,
                 pages = hot.len(),
+                page_bytes = page,
+                runs = runs.len(),
+                copied_bytes = copied.into_inner(),
                 duration_ms = started.elapsed().as_secs_f64() * 1000.0
             );
         }
 
+        /// The bytes copied; loading ends where the node's memory does.
+        fn load_runs(&self, runs: &[Range<u64>]) -> u64 {
+            let (mut buffer, mut copied) = (Vec::new(), 0);
+            for run in runs {
+                let Some(region) = self.region_at(run.start) else {
+                    continue;
+                };
+                let within = run.start - region.offset
+                    ..run.end.min(region.offset + region.size) - region.offset;
+                let Ok(given) = self.give(region, within, &mut buffer, region.zeros()) else {
+                    continue;
+                };
+                copied += given.bytes;
+                if given.short {
+                    break;
+                }
+            }
+            copied
+        }
+
         /// Keeps what the guest waits on for [`RECORDING`], with nothing loaded ahead of it.
-        fn record(&self, path: &Path) {
+        fn record(&self, vm: &str, path: &Path) {
             std::thread::sleep(RECORDING);
             let Some(waited_on) = self.waited_on.lock().unwrap().take() else {
                 return;
             };
+            tracing::info!(
+                event = "firecracker_vm_hot_memory_recorded",
+                vm,
+                pages = waited_on.offsets.len(),
+                page_bytes = self.page_bytes(),
+                bytes = waited_on.bytes,
+            );
             let pending = PathBuf::from(format!("{}.pending", path.display()));
             let written = serde_json::to_vec(&waited_on.offsets)
                 .map_err(anyhow::Error::from)
@@ -372,6 +493,22 @@ mod linux {
             }
         }
 
+        /// Says, when the VM is gone, how often its guest waited on the agent and what it held.
+        fn report(&self, vm: &str) {
+            tracing::info!(
+                event = "firecracker_vm_memory_served",
+                vm,
+                faults = self.faults.load(Ordering::Relaxed),
+                page_bytes = self.page_bytes(),
+                held_mib = self.held.held_mib(),
+            );
+        }
+
+        /// Firecracker backs every region of a guest with pages of one size.
+        fn page_bytes(&self) -> u64 {
+            self.regions.first().map_or(0, |region| region.page_size)
+        }
+
         fn region_at(&self, offset: u64) -> Option<&Region> {
             self.regions
                 .iter()
@@ -379,23 +516,26 @@ mod linux {
         }
 
         /// Pages of zeros are left for the guest to ask for, so they take no memory until then.
-        /// Neither those the file keeps as holes nor the `given` ones are read. Returns the bytes
-        /// loaded and whether that was all of them: loading ends where the node's pool does, and
-        /// the guest asks for the rest.
+        /// Neither those the file keeps as holes nor, of 2 MiB pages, the `given` ones are read.
+        /// Returns the bytes loaded and whether that was all of them: loading ends where the
+        /// node's memory does, and the guest asks for the rest.
         fn load_all(&self, given: &[u64]) -> (u64, bool) {
-            let mut loaded = 0;
+            let (mut buffer, mut loaded) = (Vec::new(), 0);
             for region in &self.regions {
-                let mut page = vec![0; region.page_size as usize];
-                for at in (0..region.size).step_by(region.page_size as usize) {
-                    let offset = region.offset + at;
-                    if given.contains(&offset) || !has_data(&self.memory, offset, region.page_size)
-                    {
+                let step = region.page_size.max(BATCH_BYTES);
+                for at in (0..region.size).step_by(step as usize) {
+                    let (offset, bytes) = (region.offset + at, step.min(region.size - at));
+                    let has = step == region.page_size && given.contains(&offset);
+                    if has || !has_data(&self.memory, offset, bytes) {
                         continue;
                     }
-                    match self.copy(region, at, &mut page, true) {
-                        Ok(Copied::Given | Copied::Present) => loaded += region.page_size,
-                        Ok(Copied::Zeros) => {}
-                        Ok(Copied::NoMemory) | Err(_) => return (loaded, false),
+                    let Ok(given) = self.give(region, at..at + bytes, &mut buffer, Zeros::Left)
+                    else {
+                        return (loaded, false);
+                    };
+                    loaded += given.bytes;
+                    if given.short {
+                        return (loaded, false);
                     }
                 }
             }
@@ -403,7 +543,7 @@ mod linux {
         }
 
         fn answer_faults(&self, firecracker: &UnixStream) -> Result<()> {
-            let mut page = Vec::new();
+            let mut buffer = Vec::new();
             loop {
                 let mut waiting = [
                     PollFd::new(self.uffd.as_fd(), PollFlags::POLLIN),
@@ -423,38 +563,72 @@ mod linux {
                     continue;
                 };
                 let region = self.region_of(address)?;
-                page.resize(region.page_size as usize, 0);
                 let at =
                     (address - region.base_host_virt_addr) / region.page_size * region.page_size;
-                self.answer(region, at, &mut page, firecracker)?;
-                if let Some(waited_on) = self.waited_on.lock().unwrap().as_mut() {
-                    waited_on.add(region.offset + at, region.page_size);
-                }
+                self.faults.fetch_add(1, Ordering::Relaxed);
+                let recorded = self.record_wait(region.offset + at, region.page_size);
+                self.answer(region, at, recorded, &mut buffer, firecracker)?;
             }
         }
 
-        /// Gives the guest the page it waits on. While the node's pool has none the guest keeps
-        /// waiting and the page is asked for again, until it is given or Firecracker is gone; a
-        /// guest that waits too long has its VM stopped by whoever runs it.
+        /// Whether the page was noted as one the guest waited on, which is while those are
+        /// being recorded.
+        fn record_wait(&self, offset: u64, page: u64) -> bool {
+            let mut waited_on = self.waited_on.lock().unwrap();
+            if let Some(waited_on) = waited_on.as_mut() {
+                waited_on.add(offset, page);
+            }
+            waited_on.is_some()
+        }
+
+        /// Gives the guest the page it waits on. While the node has no memory for it the guest
+        /// keeps waiting and the page is asked for again, until it is given or Firecracker is
+        /// gone; a guest that waits too long has its VM stopped by whoever runs it.
         fn answer(
             &self,
             region: &Region,
             at: u64,
-            page: &mut [u8],
+            alone: bool,
+            buffer: &mut Vec<u8>,
             firecracker: &UnixStream,
         ) -> Result<()> {
             let asked = Instant::now();
-            let mut copied = self.copy(region, at, page, false)?;
-            while let Copied::NoMemory = copied {
+            while self.give_around(region, at, alone, buffer)?.short {
                 if starved(asked.elapsed()) {
                     self.held.give_up(Stop::Starved);
                 }
                 if gone(firecracker, SHORTAGE_RETRY_MS) {
                     break;
                 }
-                copied = self.install(region, at, page)?;
             }
             Ok(())
+        }
+
+        /// Gives the guest the page at `at` with those around it: the zeros around a page of
+        /// zeros, or the snapshot's pages around one of its own. A page given `alone`, as while
+        /// the pages a guest waits on are recorded, brings no other of the snapshot's with it,
+        /// so the record holds what a guest touched and no more.
+        fn give_around(
+            &self,
+            region: &Region,
+            at: u64,
+            alone: bool,
+            buffer: &mut Vec<u8>,
+        ) -> Result<Given> {
+            let page = region.page_size;
+            if let Zeros::Mapped = region.zeros() {
+                let zeros = around(at, ZERO_AROUND_BYTES, region.size);
+                let bytes = zeros.end - zeros.start;
+                if !has_data(&self.memory, region.offset + zeros.start, bytes) {
+                    return self.fill(region.address(zeros.start), None, bytes, page);
+                }
+            }
+            let window = match alone {
+                true => page,
+                false => page.max(READ_AROUND_BYTES),
+            };
+            let pages = around(at, window, region.size);
+            self.give(region, pages, buffer, region.zeros())
         }
 
         fn next_fault(&self) -> Result<Option<u64>> {
@@ -479,44 +653,94 @@ mod linux {
                 .context("fault outside the guest's memory")
         }
 
-        /// Copies the page at `at` in `region` into the guest; with `skip_zeros`, a page of zeros
-        /// is not.
-        fn copy(
+        /// Gives the guest the snapshot's pages at `pages` in `region`, read into `buffer`:
+        /// each run of them in one copy, and each run of zeros as `zeros` says.
+        fn give(
             &self,
             region: &Region,
-            at: u64,
-            page: &mut [u8],
-            skip_zeros: bool,
-        ) -> Result<Copied> {
-            self.memory.read_exact_at(page, region.offset + at)?;
-            if skip_zeros && page.iter().all(|byte| *byte == 0) {
-                return Ok(Copied::Zeros);
+            pages: Range<u64>,
+            buffer: &mut Vec<u8>,
+            zeros: Zeros,
+        ) -> Result<Given> {
+            buffer.resize((pages.end - pages.start) as usize, 0);
+            self.memory
+                .read_exact_at(buffer, region.offset + pages.start)?;
+            let (page, to) = (region.page_size, region.address(pages.start));
+            if let Zeros::Copied = zeros {
+                return self.fill(to, Some(buffer), buffer.len() as u64, page);
             }
-            self.install(region, at, page)
+            let mut given = Given::default();
+            for span in spans(buffer, page as usize) {
+                let source = match (span.zeros, zeros) {
+                    (true, Zeros::Left) => continue,
+                    (true, _) => None,
+                    (false, _) => Some(&buffer[span.bytes.clone()]),
+                };
+                let (to, bytes) = (to + span.bytes.start as u64, span.bytes.len() as u64);
+                let filled = self.fill(to, source, bytes, page)?;
+                given.bytes += filled.bytes;
+                if filled.short {
+                    given.short = true;
+                    break;
+                }
+            }
+            Ok(given)
         }
 
-        fn install(&self, region: &Region, at: u64, page: &[u8]) -> Result<Copied> {
+        /// Fills `length` bytes of the guest's memory at `to` with `source`, or maps zeros
+        /// there without one, and counts what was copied. The kernel takes a run of pages in
+        /// one call and stops at a page the guest already has, which is passed over.
+        fn fill(&self, to: u64, source: Option<&[u8]>, length: u64, page: u64) -> Result<Given> {
+            let (mut given, mut done) = (Given::default(), 0);
+            while done < length {
+                let (result, filled) = match source {
+                    Some(source) => self.copy(to + done, &source[done as usize..]),
+                    None => self.map_zeros(to + done, length - done),
+                };
+                let filled = match result {
+                    Ok(()) => length - done,
+                    Err(Errno::EAGAIN) => filled.max(0) as u64,
+                    Err(Errno::EEXIST) => {
+                        done += page;
+                        continue;
+                    }
+                    Err(Errno::ENOMEM) => {
+                        given.short = true;
+                        break;
+                    }
+                    Err(error) => bail!("fill the guest's memory: {error}"),
+                };
+                done += filled;
+                given.bytes += source.map_or(0, |_| filled);
+            }
+            self.held.give(given.bytes);
+            Ok(given)
+        }
+
+        /// The call's result and the bytes the kernel copied before it stopped.
+        fn copy(&self, to: u64, source: &[u8]) -> (nix::Result<()>, i64) {
             let mut request = CopyRequest {
-                to: region.base_host_virt_addr + at,
-                from: page.as_ptr() as u64,
-                length: page.len() as u64,
+                to,
+                from: source.as_ptr() as u64,
+                length: source.len() as u64,
                 mode: 0,
                 copied: 0,
             };
-            loop {
-                match Errno::result(unsafe {
-                    libc::ioctl(self.uffd.as_raw_fd(), UFFDIO_COPY, &mut request)
-                }) {
-                    Ok(_) => {
-                        self.held.give(request.length);
-                        return Ok(Copied::Given);
-                    }
-                    Err(Errno::EEXIST) => return Ok(Copied::Present),
-                    Err(Errno::EAGAIN) => continue,
-                    Err(Errno::ENOMEM) => return Ok(Copied::NoMemory),
-                    Err(error) => bail!("copy page into the guest: {error}"),
-                }
-            }
+            let result = unsafe { libc::ioctl(self.uffd.as_raw_fd(), UFFDIO_COPY, &mut request) };
+            (Errno::result(result).map(drop), request.copied)
+        }
+
+        /// The call's result and the bytes the kernel mapped before it stopped.
+        fn map_zeros(&self, to: u64, length: u64) -> (nix::Result<()>, i64) {
+            let mut request = ZeroRequest {
+                to,
+                length,
+                mode: 0,
+                mapped: 0,
+            };
+            let result =
+                unsafe { libc::ioctl(self.uffd.as_raw_fd(), UFFDIO_ZEROPAGE, &mut request) };
+            (Errno::result(result).map(drop), request.mapped)
         }
     }
 
@@ -527,6 +751,14 @@ mod linux {
         length: u64,
         mode: u64,
         copied: i64,
+    }
+
+    #[repr(C)]
+    struct ZeroRequest {
+        to: u64,
+        length: u64,
+        mode: u64,
+        mapped: i64,
     }
 }
 

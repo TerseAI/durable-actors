@@ -4,13 +4,15 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::Result;
 
-use super::{config::AgentConfig, parked};
+use super::{config::AgentConfig, jail::CGROUP_PARENT, parked};
 use crate::sandbox::firecracker::api::Inventory;
 
 pub(super) const INTERVAL: Duration = Duration::from_secs(30);
 
 const HUGE_PAGES: &str = "/sys/kernel/mm/hugepages/hugepages-2048kB";
 const HUGE_PAGE_MIB: u64 = 2;
+const MEMORY: &str = "/proc/meminfo";
+const CGROUPS: &str = "/sys/fs/cgroup";
 
 /// Reads the disk off the agent's loop, which keeps reaping VMs meanwhile.
 pub(super) fn report(config: Arc<AgentConfig>, inventory: Inventory) {
@@ -21,8 +23,11 @@ pub(super) fn report(config: Arc<AgentConfig>, inventory: Inventory) {
     });
 }
 
+/// 4 KiB guest pages come from the node's ordinary memory, which is what it has beside its pool
+/// of 2 MiB pages, and are counted by the cgroup above every VM's.
 fn log(config: &AgentConfig, inventory: &Inventory) -> Result<()> {
     let (disk_total_bytes, disk_used_bytes) = disk(&config.directory)?;
+    let memory = std::fs::read_to_string(MEMORY).unwrap_or_default();
     tracing::info!(
         event = "firecracker_node_capacity",
         node = %inventory.node,
@@ -34,6 +39,10 @@ fn log(config: &AgentConfig, inventory: &Inventory) -> Result<()> {
         free_slots = (config.slots as usize).saturating_sub(inventory.vms.len()),
         huge_pages_total_mib = huge_pages("nr_hugepages") * HUGE_PAGE_MIB,
         huge_pages_free_mib = huge_pages("free_hugepages") * HUGE_PAGE_MIB,
+        guest_pages = config.guest_pages.as_str(),
+        node_memory_mib = kib(&memory, "MemTotal").unwrap_or(0) >> 10,
+        node_memory_available_mib = kib(&memory, "MemAvailable").unwrap_or(0) >> 10,
+        vms_memory_mib = vms_memory_bytes() >> 20,
         disk_total_bytes,
         disk_used_bytes,
         parked_bytes = parked::held_bytes(&config.parked())?,
@@ -49,6 +58,25 @@ fn disk(directory: &Path) -> Result<(u64, u64)> {
     Ok((total, total.saturating_sub(free)))
 }
 
+/// A line of `/proc/meminfo`, such as `MemAvailable:   123456 kB`.
+fn kib(memory: &str, name: &str) -> Option<u64> {
+    let line = memory.lines().find_map(|line| line.strip_prefix(name))?;
+    let value = line.strip_prefix(':')?.split_whitespace().next()?;
+    value.parse().ok()
+}
+
+/// What the VMs' processes hold of the node's ordinary memory, guest memory of 4 KiB pages
+/// included; 2 MiB pages are not counted here.
+fn vms_memory_bytes() -> u64 {
+    let current = Path::new(CGROUPS)
+        .join(CGROUP_PARENT)
+        .join("memory.current");
+    std::fs::read_to_string(current)
+        .ok()
+        .and_then(|bytes| bytes.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// 0 on a node without huge pages.
 fn huge_pages(counter: &str) -> u64 {
     std::fs::read_to_string(Path::new(HUGE_PAGES).join(counter))
@@ -56,3 +84,7 @@ fn huge_pages(counter: &str) -> u64 {
         .and_then(|pages| pages.trim().parse().ok())
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/node_capacity.rs"]
+mod tests;

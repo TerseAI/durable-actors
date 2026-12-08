@@ -1,4 +1,5 @@
 use super::*;
+use crate::sandbox::firecracker::agent::config::GuestPages;
 
 #[test]
 fn a_clean_idle_exit_parks_the_database() {
@@ -105,7 +106,7 @@ fn config() -> AgentConfig {
         restore_concurrency: 1,
         warm_vmms: 0,
         numa_pin: false,
-        huge_pages: false,
+        guest_pages: GuestPages::Shared,
         preload_memory: false,
         uncapped_vcpus: 1,
         ready_timeout: Duration::from_secs(1),
@@ -317,11 +318,12 @@ async fn a_jail_holds_a_snapshots_memory_only_when_its_firecracker_maps_it() -> 
     for file in [&template.vmstate, &template.memory] {
         std::fs::write(file, b"")?;
     }
-    for (huge_pages, mapped) in [(true, false), (false, true)] {
-        let jail = Jail::placeholder(root.path(), &format!("vm-{huge_pages}"), 1);
+    use GuestPages::{Huge, Shared, Small};
+    for (guest_pages, mapped) in [(Huge, false), (Small, false), (Shared, true)] {
+        let jail = Jail::placeholder(root.path(), &format!("vm-{}", guest_pages.as_str()), 1);
         std::fs::create_dir_all(&jail.root)?;
         let config = AgentConfig {
-            huge_pages,
+            guest_pages,
             ..config()
         };
 
