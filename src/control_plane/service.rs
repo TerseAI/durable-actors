@@ -772,6 +772,7 @@ impl ControlPlaneService {
         operation: Option<&InitialOperation>,
     ) -> Result<RoutedActor> {
         let deadline = tokio::time::Instant::now() + super::CONTROL_PLANE_REQUEST_TIMEOUT;
+        let mut failed = FailedHosts::default();
         loop {
             match self
                 .route_actor(
@@ -792,12 +793,12 @@ impl ControlPlaneService {
                     .context("actor host is still shutting down; retry discovery")??;
                 }
                 Err(error) if error.is::<ClaimPending>() || error.is::<OwnershipHeld>() => {
-                    ensure!(
-                        tokio::time::Instant::now() < deadline,
-                        "actor host is still starting; retry discovery"
-                    );
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(failed.give_up(actor));
+                    }
                     tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
                 }
+                Err(error) if error.is::<HostFailed>() => failed.add(actor, error, deadline)?,
                 result => return result,
             }
         }
@@ -922,7 +923,8 @@ impl ControlPlaneService {
                 Ok(target) => return Ok(target),
                 Err(error)
                     if error.is::<AssignmentOutcomeUnknown>()
-                        || error.is::<super::organization_limits::AdmissionFailure>() =>
+                        || error.is::<super::organization_limits::AdmissionFailure>()
+                        || error.is::<HostFailed>() =>
                 {
                     return Err(error);
                 }
@@ -981,12 +983,17 @@ impl ControlPlaneService {
             .await
         {
             Ok(ready) => ready,
-            Err(error) => {
-                if error.is::<Unassigned>() {
-                    self.release_claim(&claim).await;
-                }
+            Err(error) if error.is::<Unassigned>() => {
+                self.release_claim(&claim).await;
                 return Err(error);
             }
+            Err(error) if error.is::<AssignmentOutcomeUnknown>() => return Err(error),
+            Err(error) if crate::sandbox::assignment::worth_another_sandbox(&error) => {
+                // The sandbox ran nothing and is retired, so the next host need not wait out its lease.
+                self.release_claim(&claim).await;
+                return Err(error.context(HostFailed));
+            }
+            Err(error) => return Err(error.context(HostFailed)),
         };
         ensure!(
             owner_epoch == claim.record.epoch
@@ -1177,6 +1184,67 @@ impl std::fmt::Display for ClaimPending {
 
 impl std::error::Error for ClaimPending {}
 
+/// The hosts one request may start for its actor before it fails.
+const MAX_HOSTS_PER_REQUEST: u32 = 3;
+
+/// The hosts a request started for its actor that did not become ready.
+#[derive(Default)]
+struct FailedHosts {
+    count: u32,
+    last: Option<anyhow::Error>,
+}
+
+impl FailedHosts {
+    /// Counts a failed host. Fails the request unless another host may fare better in time.
+    fn add(
+        &mut self,
+        actor: &ActorKey,
+        error: anyhow::Error,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        self.count += 1;
+        let another = self.count < MAX_HOSTS_PER_REQUEST
+            && tokio::time::Instant::now() < deadline
+            && crate::sandbox::assignment::worth_another_sandbox(&error);
+        self.last = Some(error);
+        if another {
+            Ok(())
+        } else {
+            Err(self.give_up(actor))
+        }
+    }
+
+    /// Why the request stops waiting for a host: the cause is logged here, once, and the caller
+    /// is told only that the actor did not start.
+    fn give_up(&self, actor: &ActorKey) -> anyhow::Error {
+        let Some(error) = &self.last else {
+            return anyhow::anyhow!("actor host is still starting; retry discovery");
+        };
+        warn!(
+            event = "actor_start_failed",
+            project_id = %actor.project_id,
+            actor_name = %actor.actor_name,
+            actor_id = %actor.actor_id,
+            hosts = self.count,
+            error = %format!("{error:#}"),
+            "actor could not be started"
+        );
+        ActorStartFailed.into()
+    }
+}
+
+/// Every host the request started for the actor failed before running anything.
+#[derive(Debug)]
+pub(crate) struct ActorStartFailed;
+
+impl std::fmt::Display for ActorStartFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the actor could not be started; its call did not run")
+    }
+}
+
+impl std::error::Error for ActorStartFailed {}
+
 /// Provisioning failed before any host received the claim, so the claim can be given back.
 #[derive(Debug)]
 pub(crate) struct Unassigned;
@@ -1188,6 +1256,18 @@ impl std::fmt::Display for Unassigned {
 }
 
 impl std::error::Error for Unassigned {}
+
+/// A host that may have received the claim did not become ready, and ran nothing.
+#[derive(Debug)]
+struct HostFailed;
+
+impl std::fmt::Display for HostFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the actor's host did not become ready")
+    }
+}
+
+impl std::error::Error for HostFailed {}
 
 pub(crate) fn new_host_id(config_key: &str) -> HostId {
     HostId::new(format!("host.v3.{config_key}.{}", uuid::Uuid::new_v4()))
@@ -1629,7 +1709,7 @@ impl SandboxHostProvisioner {
         if let Some(operation) = &mut request.initial_operation {
             operation.routing_ms += elapsed_ms(started_at);
         }
-        let handle = match self.provider.ensure_host(&request).await {
+        let handle = match self.ensure_host(&request).await {
             Ok(handle) => handle,
             Err(error) => {
                 if let Some(pool) = &self.pool {
@@ -1748,6 +1828,21 @@ impl SandboxHostProvisioner {
             "actor host provisioning completed"
         );
         Ok((lease, owner_epoch, handle.initial_reply))
+    }
+
+    /// Assigns the host, holding the claim on its sandbox for as long as the assignment takes.
+    async fn ensure_host(
+        &self,
+        request: &EnsureHostRequest,
+    ) -> Result<crate::sandbox::ActorHostHandle> {
+        let assignment = self.provider.ensure_host(request);
+        match &self.pool {
+            Some(pool) => {
+                pool.while_claimed(request.host_id.as_str(), assignment)
+                    .await
+            }
+            None => assignment.await,
+        }
     }
 
     fn request(
