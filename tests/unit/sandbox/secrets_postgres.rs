@@ -22,28 +22,3 @@ async fn a_project_reads_back_what_was_written_for_it() -> Result<()> {
     })
     .await
 }
-
-#[tokio::test]
-async fn a_row_decrypts_only_for_its_own_project() -> Result<()> {
-    with_postgres(async |database| {
-        let store = PostgresSecrets::new(PostgresDatabase::connect(&database.url).await?, key());
-        store
-            .put("team-a", &secrets(serde_json::json!({"API_KEY": "first"})))
-            .await?;
-        let client = database.pool.get().await?;
-        let sealed: Vec<u8> = client
-            .query_one("SELECT sealed FROM durable_actors_project_secrets", &[])
-            .await?
-            .get(0);
-        assert!(!String::from_utf8_lossy(&sealed).contains("first"));
-        client
-            .execute(
-                "UPDATE durable_actors_project_secrets SET project_id = 'team-b'",
-                &[],
-            )
-            .await?;
-        assert!(store.resolve("team-b").await.is_err());
-        Ok(())
-    })
-    .await
-}

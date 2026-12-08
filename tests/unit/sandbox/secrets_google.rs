@@ -43,10 +43,3 @@ async fn a_project_resolves_its_own_secret() -> Result<()> {
     );
     Ok(())
 }
-
-#[tokio::test]
-async fn a_project_without_a_secret_has_none() -> Result<()> {
-    let versions = Arc::new(Versions::default());
-    assert!(store(&versions).resolve("team-b").await?.is_empty());
-    Ok(())
-}

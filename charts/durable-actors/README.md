@@ -82,19 +82,7 @@ To move a running installation from `bucket` to `postgres`, roll out `bucket-to-
 
 ## Actor secrets
 
-The control plane resolves a project's secrets from a secret store and sends them to the actor's host with its assignment. `secrets.store` chooses the store: `none` (default), `google-secret-manager` or `postgres`.
-
-```yaml
-secrets:
-  store: google-secret-manager
-  keySecretKey: secret-key
-  googleSecretManager:
-    project: my-secrets-project
-```
-
-Both stores need `secrets.keySecretKey`, the entry of `credentialsSecret` that holds the control plane's 32-byte encryption key. Create it with `openssl rand 32 > secret-key` and add `--from-file=secret-key`. The control plane mounts it as a file and encrypts cached secrets and Postgres rows with it; keep it stable.
-
-For `google-secret-manager`, grant `serviceAccount.googleServiceAccount` the `roles/secretmanager.secretAccessor` role on the project's secrets. `secrets.googleSecretManager.secretId` sets the secret ID when it differs from `project-{project_id}`. For `postgres`, write secrets through the control plane's API. See [Secrets](../../docs/reference/configuration.md#secrets).
+`secrets.store` is `postgres` (default) or `google-secret-manager`. For `postgres`, add a 32-byte key to `credentialsSecret` (`openssl rand 32 > secret-key`, then `--from-file=secret-key`); `secrets.keySecretKey` names the entry. For `google-secret-manager`, set `secrets.googleSecretManager.project` and grant `serviceAccount.googleServiceAccount` `roles/secretmanager.secretAccessor`. See [Secrets](../../docs/reference/configuration.md#secrets).
 
 ## Advanced settings
 

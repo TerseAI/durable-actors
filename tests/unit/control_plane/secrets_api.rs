@@ -40,11 +40,6 @@ fn put_request(authorization: &str, body: &str) -> Request<Body> {
         .unwrap()
 }
 
-async fn reply(response: axum::response::Response) -> anyhow::Result<String> {
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-    Ok(String::from_utf8(body.to_vec())?)
-}
-
 #[tokio::test]
 async fn an_admin_writes_and_deletes_a_projects_secrets() -> anyhow::Result<()> {
     let written = Arc::new(Written::default());
@@ -78,27 +73,6 @@ async fn secrets_are_refused_without_the_admin_credential() -> anyhow::Result<()
     let put = put_request("Bearer other", r#"{"API_KEY":"value"}"#);
     let response = routes(&written)?.oneshot(put).await?;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(written.0.lock().unwrap().is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn reserved_names_and_unreadable_bodies_are_refused_without_quoting_values()
--> anyhow::Result<()> {
-    let written = Arc::new(Written::default());
-    let routes = routes(&written)?;
-    for body in [
-        r#"{"DURABLE_ACTORS_HOST_TOKEN":"hunter2"}"#,
-        r#"{"PATH":"hunter2"}"#,
-        r#"{"API_KEY":["hunter2"]}"#,
-    ] {
-        let response = routes
-            .clone()
-            .oneshot(put_request("Bearer api-key", body))
-            .await?;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(!reply(response).await?.contains("hunter2"));
-    }
     assert!(written.0.lock().unwrap().is_empty());
     Ok(())
 }

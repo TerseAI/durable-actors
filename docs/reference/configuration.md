@@ -251,24 +251,19 @@ The pool manager reports kills, and only for Kubernetes sandboxes. When it resta
 
 ## Secrets
 
-The control plane resolves a project's secrets from a secret store while the actor's host starts and sends them with the host's assignment, apart from the host's environment. Hosts hold them in memory only.
+The control plane reads a project's secrets from its store each time an actor's host starts and sends them with the host's assignment, apart from the host's environment. Every store keeps them encrypted at rest.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DURABLE_ACTORS_SECRET_STORE` | `none` | `none`, `google-secret-manager` or `postgres`. With `none`, actors start without secrets. |
-| `DURABLE_ACTORS_SECRET_KEY_FILE` | Required with a store | Path of a file holding exactly 32 random bytes, the AES-256-GCM key that encrypts cached secrets and Postgres rows. Every replica mounts the same key. |
+| `DURABLE_ACTORS_SECRET_STORE` | `sqlite` | `sqlite`, `postgres` or `google-secret-manager`. |
+| `DURABLE_ACTORS_DATA_DIR` | `.durable-actors` | Directory of the `sqlite` store. Local development uses its own data directory. |
+| `DURABLE_ACTORS_SECRET_KEY_FILE` | `sqlite`: `secret-key` in the data directory, created on first use; required for `postgres` | File holding exactly 32 random bytes, the AES-256-GCM key that encrypts each project's row. Every replica reads the same key. |
 | `DURABLE_ACTORS_SECRET_STORE_GCP_PROJECT` | Required for `google-secret-manager` | Google Cloud project that holds the secrets. |
 | `DURABLE_ACTORS_SECRET_STORE_SECRET_ID` | `project-{project_id}` | Secret Manager secret ID of a project's secrets. |
 
-**Google Secret Manager.** One secret per project; its latest version is a JSON object of names to string values, read with Application Default Credentials (`roles/secretmanager.secretAccessor`). A project without the secret has no secrets.
+With `sqlite` or `postgres`, `PUT /v1/projects/{project_id}/secrets` replaces a project's set and `DELETE` removes it, with the administrative secret. With `google-secret-manager`, each project's secret holds a JSON object of names to values, read with Application Default Credentials (`roles/secretmanager.secretAccessor`). A store that cannot be read fails the start with `503` `secrets_unavailable` and logs `secret_store_unavailable`.
 
-**Postgres.** One encrypted row per project, written with the administrative secret: `PUT /v1/projects/{project_id}/secrets` replaces the set, `DELETE` removes it. Both answer `204`; the routes exist only with this store.
-
-A deployment's `secretRefs` is the revision of the project's secret set: change it after writing the secrets, and actors that start afterwards receive the new set.
-
-Resolved sets are cached encrypted for five minutes per project and revision, in Redis when `DURABLE_ACTORS_REDIS_URL` is set and in memory otherwise; an unusable cache logs `secret_cache_unavailable` and falls back to the store. `actor_host_provisioning` reports `secrets_ms`. A store that cannot be read fails the start with `503` `secrets_unavailable` and logs `secret_store_unavailable`; for five seconds, starts for that project and revision fail the same way without reading the store.
-
-Names start with a letter or underscore and hold up to 255 letters, digits and underscores; a value holds up to 32 KiB and a project's set up to 64 KiB. Names starting with `DURABLE_ACTORS_`, `DURABLE_OBJECT_`, `MODAL_`, `LD_` or `DYLD_`, and `NODE_OPTIONS`, `NODE_PATH` and `PATH`, are reserved. Local development accepts only an empty `secretRefs`.
+Names starting with `DURABLE_ACTORS_`, `DURABLE_OBJECT_`, `MODAL_`, `LD_` or `DYLD_`, and `NODE_OPTIONS`, `NODE_PATH` and `PATH`, are reserved.
 
 ## Modal data plane
 

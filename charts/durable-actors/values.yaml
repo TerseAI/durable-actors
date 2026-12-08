@@ -11,8 +11,8 @@ storage:
     placement: all
 credentialsSecret: actors-credentials
 secrets:
-  store: none
-  keySecretKey: ""
+  store: postgres
+  keySecretKey: secret-key
   googleSecretManager:
     project: ""
     secretId: ""

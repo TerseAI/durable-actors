@@ -33,7 +33,6 @@ pub(super) const DEFAULT_INVOCATION_AUDIENCE: &str = "durable-actors-invoke";
 pub(crate) const DEFAULT_JWT_TTL_SECONDS: u64 = 86_400;
 /// Bump the version when the bus's messages change.
 pub(super) const SOCKET_BUS_NAMESPACE: &str = "durable-actors:v1:sockets";
-const SECRET_CACHE_NAMESPACE: &str = "durable-actors:v1:secrets";
 const DEFAULT_SECRET_ID: &str = "project-{project_id}";
 
 pub struct ControlPlaneProcessConfig {
@@ -64,21 +63,21 @@ pub struct ControlPlaneProcessConfig {
     pub secrets: SecretStoreConfig,
 }
 
-/// Where the control plane reads the secrets it sends to actor hosts. Each store names the file
-/// of the key that encrypts what the control plane keeps of them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Where the control plane reads the secrets it sends to actor hosts. Each keeps them encrypted.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretStoreConfig {
-    #[default]
-    None,
+    /// A file in `directory`, encrypted with the key in `key_file` or one created beside it.
+    Sqlite {
+        directory: PathBuf,
+        key_file: Option<PathBuf>,
+    },
     GoogleSecretManager {
         project: String,
         /// A project's secret, with `{project_id}` standing for the project.
         secret_id: String,
-        key_file: PathBuf,
     },
-    Postgres {
-        key_file: PathBuf,
-    },
+    /// Rows encrypted with the key in `key_file`.
+    Postgres { key_file: PathBuf },
 }
 
 pub struct ControlPlaneStorageConfig {
@@ -344,8 +343,7 @@ async fn control_plane_routes(
             Some(events) => events.clone(),
             None => Arc::new(NoPlatformEvents),
         };
-    let (secrets, secret_writer) =
-        customer_secrets(&config.secrets, &database, redis.as_ref()).await?;
+    let (secrets, secret_writer) = customer_secrets(&config.secrets, &database).await?;
     // Every replica watches the same pods, so only the pool manager reports their kills.
     let provider = sandbox_provider(&config.sandbox_provider, connections, None, secrets).await?;
     let mut provisioner = sandbox_provisioner(
@@ -553,47 +551,32 @@ async fn sandbox_provider(
 async fn customer_secrets(
     config: &SecretStoreConfig,
     database: &PostgresDatabase,
-    redis: Option<&Redis>,
 ) -> Result<(Arc<dyn SecretResolver>, Option<Arc<dyn SecretWriter>>)> {
-    use crate::sandbox::secrets::{SecretKey, google, postgres::PostgresSecrets};
+    use crate::sandbox::secrets::{
+        SecretKey, StoredSecrets, google, postgres::PostgresSecrets, sqlite::SqliteSecrets,
+    };
     match config {
-        SecretStoreConfig::None => Ok((Arc::new(NoSecrets), None)),
-        SecretStoreConfig::GoogleSecretManager {
-            project,
-            secret_id,
+        SecretStoreConfig::Sqlite {
+            directory,
             key_file,
         } => {
-            let key = Arc::new(SecretKey::from_file(key_file).await?);
+            let store = Arc::new(SqliteSecrets::open(directory, key_file.as_deref()).await?);
+            Ok((Arc::new(StoredSecrets(store.clone())), Some(store)))
+        }
+        SecretStoreConfig::GoogleSecretManager { project, secret_id } => {
             let store = Arc::new(google::GoogleSecretManager::new(
                 project.clone(),
                 secret_id.clone(),
                 Arc::new(google::SecretManagerApi::new()?),
             ));
-            Ok((cached_secrets(store, key, redis)?, None))
+            Ok((Arc::new(StoredSecrets(store)), None))
         }
         SecretStoreConfig::Postgres { key_file } => {
             let key = Arc::new(SecretKey::from_file(key_file).await?);
-            let store = Arc::new(PostgresSecrets::new(database.clone(), key.clone()));
-            Ok((cached_secrets(store.clone(), key, redis)?, Some(store)))
+            let store = Arc::new(PostgresSecrets::new(database.clone(), key));
+            Ok((Arc::new(StoredSecrets(store.clone())), Some(store)))
         }
     }
-}
-
-/// Resolved sets are cached in Redis, which every replica shares, or in memory without it.
-fn cached_secrets(
-    store: Arc<dyn crate::sandbox::secrets::SecretStore>,
-    key: Arc<crate::sandbox::secrets::SecretKey>,
-    redis: Option<&Redis>,
-) -> Result<Arc<dyn SecretResolver>> {
-    use crate::sandbox::secrets::{
-        CachedSecrets, SecretCache,
-        cache::{MemorySecretCache, RedisSecretCache},
-    };
-    let cache: Arc<dyn SecretCache> = match redis {
-        Some(redis) => Arc::new(RedisSecretCache::new(redis, SECRET_CACHE_NAMESPACE)?),
-        None => Arc::new(MemorySecretCache::default()),
-    };
-    Ok(Arc::new(CachedSecrets::new(store, cache, key)))
 }
 
 /// Runs the one replica that fills, trims and cleans up the warm pool for every serving replica.
@@ -828,20 +811,23 @@ impl ControlPlaneProcessConfig {
 }
 
 fn secret_store(get: &mut impl FnMut(&str) -> Option<String>) -> Result<SecretStoreConfig> {
-    const KEY_FILE: &str = "DURABLE_ACTORS_SECRET_KEY_FILE";
     Ok(match get("DURABLE_ACTORS_SECRET_STORE").as_deref() {
-        None | Some("none") => SecretStoreConfig::None,
+        None | Some("sqlite") => SecretStoreConfig::Sqlite {
+            directory: get("DURABLE_ACTORS_DATA_DIR")
+                .unwrap_or_else(|| ".durable-actors".into())
+                .into(),
+            key_file: get("DURABLE_ACTORS_SECRET_KEY_FILE").map(Into::into),
+        },
         Some("postgres") => SecretStoreConfig::Postgres {
-            key_file: required(get, KEY_FILE)?.into(),
+            key_file: required(get, "DURABLE_ACTORS_SECRET_KEY_FILE")?.into(),
         },
         Some("google-secret-manager") => SecretStoreConfig::GoogleSecretManager {
-            key_file: required(get, KEY_FILE)?.into(),
             project: required(get, "DURABLE_ACTORS_SECRET_STORE_GCP_PROJECT")?,
             secret_id: get("DURABLE_ACTORS_SECRET_STORE_SECRET_ID")
                 .unwrap_or_else(|| DEFAULT_SECRET_ID.into()),
         },
         Some(other) => anyhow::bail!(
-            "DURABLE_ACTORS_SECRET_STORE must be none, google-secret-manager, or postgres, not {other}"
+            "DURABLE_ACTORS_SECRET_STORE must be sqlite, postgres, or google-secret-manager, not {other}"
         ),
     })
 }

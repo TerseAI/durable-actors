@@ -306,6 +306,7 @@ impl LocalFixture {
                 directory.path().join("hosts.sqlite3"),
                 STARTUP_DEADLINE,
                 None,
+                Arc::new(crate::sandbox::secrets::NoSecrets),
             )
             .await?,
         );
@@ -422,6 +423,7 @@ async fn shutdown_rejects_new_hosts_before_starting_a_process() -> Result<()> {
         project.join("hosts.sqlite3"),
         STARTUP_DEADLINE,
         None,
+        Arc::new(crate::sandbox::secrets::NoSecrets),
     )
     .await?;
     provider.shutdown().await;

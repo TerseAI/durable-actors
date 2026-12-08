@@ -362,9 +362,8 @@
         "store": {
           "type": "string",
           "enum": [
-            "none",
-            "google-secret-manager",
-            "postgres"
+            "postgres",
+            "google-secret-manager"
           ]
         },
         "keySecretKey": {
