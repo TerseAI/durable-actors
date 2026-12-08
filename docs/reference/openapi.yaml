@@ -1147,7 +1147,7 @@ components:
                 application/json:
                     schema: { $ref: "#/components/schemas/Error" }
         Unavailable:
-            description: Temporarily unavailable (unavailable).
+            description: Temporarily unavailable (unavailable); retry shortly. When the actor's hosts did not start, error.details may give the host's reason, such as the error the actor's code raised while loading.
             content:
                 application/json:
                     schema: { $ref: "#/components/schemas/Error" }
@@ -1496,6 +1496,7 @@ components:
                       type: { const: failed }
                       code: { type: string, minLength: 1, description: "Includes actor_error, unavailable and outcome_unknown." }
                       message: { type: string }
+                      details: { $ref: "#/components/schemas/ActorStartFailure" }
                 - type: object
                   required: [type, reason]
                   properties:
@@ -1838,3 +1839,16 @@ components:
                     properties:
                         code: { type: string }
                         message: { type: string }
+                        details: { $ref: "#/components/schemas/ActorStartFailure" }
+        ActorStartFailure:
+            type: object
+            description: Why the actor's host declined to start it. Present on a 503 unavailable error when the host gave a reason.
+            required: [reason, message]
+            properties:
+                reason:
+                    type: string
+                    description: code_load_failed when the actor's code threw or timed out while loading, host_start_failed for any other failure inside the host. invalid_assignment, already_assigned and unauthorized mean the host rejected the request to start the actor.
+                message:
+                    type: string
+                    maxLength: 4096
+                    description: For code_load_failed, the error the actor's code raised while loading. A fixed sentence for every other reason.

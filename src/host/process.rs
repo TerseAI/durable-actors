@@ -68,7 +68,7 @@ pub(super) async fn serve_assigned_host(
         Ok(prepared) => prepared,
         Err(error) => {
             log_startup(host_id, &timings, "failed", Some(&error));
-            super::assignment::decline(readiness);
+            super::assignment::decline_for(readiness, &error);
             return Err(error);
         }
     };
@@ -146,7 +146,7 @@ pub(super) async fn serve_assigned_host(
             let _ = lease.unregister().await;
             let _ = renewal.shutdown().await;
             if !started {
-                super::assignment::decline(readiness);
+                super::assignment::decline_for(readiness, &error);
             }
             return Err(error);
         }
@@ -372,7 +372,10 @@ async fn prepare_actor_host(
                 Duration::from_secs(60),
                 executor.load(entrypoint, &config.executor.environment),
             )
-            .await??;
+            .await
+            .map_err(|_| {
+                crate::actor::CodeLoadFailed("loading took longer than 60 seconds".into())
+            })??;
             Ok((connection, javascript))
         } else {
             connect_executor(

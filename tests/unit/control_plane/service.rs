@@ -832,7 +832,10 @@ async fn a_request_starts_few_hosts_for_an_actor_whose_hosts_fail() -> Result<()
         &anyhow::Error::new(unreachable).context(HostFailed)
     ));
 
-    let declined: fn() -> anyhow::Error = || anyhow::anyhow!("spare declined the assignment");
+    let declined: fn() -> anyhow::Error = || {
+        use crate::sandbox::assignment::{AssignmentDecline, DeclineReason};
+        AssignmentDecline::new(DeclineReason::CodeLoadFailed, "Error: boom").into()
+    };
     let retired: fn() -> anyhow::Error = || SandboxRetired.into();
     for (failure, hosts) in [(declined, 1), (retired, MAX_HOSTS_PER_REQUEST as usize)] {
         let issuer = test_issuer()?;
@@ -884,6 +887,12 @@ async fn a_request_starts_few_hosts_for_an_actor_whose_hosts_fail() -> Result<()
         assert!(failed.is::<ActorStartFailed>());
         let reply = crate::control_plane::public_api::ApiError::routing(failed).into_outcome();
         assert_eq!(reply["code"], "unavailable");
+        let told = (hosts == 1).then_some("Error: boom");
+        assert_eq!(reply["details"]["message"].as_str(), told);
+        assert_eq!(
+            reply["details"]["reason"].as_str(),
+            told.map(|_| "code_load_failed")
+        );
         assert_eq!(
             provisioner.hosts.load(std::sync::atomic::Ordering::SeqCst),
             hosts
