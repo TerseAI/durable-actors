@@ -158,3 +158,34 @@ async fn a_decline_passes_on_only_what_the_customers_code_said() -> anyhow::Resu
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn assigned_secrets_arrive_apart_from_the_environment() -> anyhow::Result<()> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/assign", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router("secret".into(), send))
+            .await
+            .unwrap();
+    });
+    let request = reqwest::Client::new()
+        .post(url)
+        .bearer_auth("secret")
+        .json(&serde_json::json!({
+            "environment": {"DURABLE_ACTORS_HOST_ID": "host.v3.test.one"},
+            "secrets": {"API_KEY": "value"}
+        }));
+    let call = tokio::spawn(async move { request.send().await });
+    let assigned = receive.await?;
+    assert_eq!(
+        serde_json::to_value(&assigned.secrets)?,
+        serde_json::json!({"API_KEY": "value"})
+    );
+    assert!(!assigned.environment.contains_key("API_KEY"));
+    assert!(assigned.operation.is_none());
+    drop(assigned);
+    assert_eq!(call.await??.status(), 503);
+    server.abort();
+    Ok(())
+}

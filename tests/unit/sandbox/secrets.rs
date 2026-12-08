@@ -1,107 +1,75 @@
 use super::*;
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use axum::{Json, Router, routing::get};
-use k8s_openapi::{ByteString, apimachinery::pkg::apis::meta::v1::ObjectMeta};
-
-#[tokio::test]
-async fn empty_references_do_not_initialize_kubernetes() -> Result<()> {
-    let resolver = KubernetesSecrets::new("sandboxes".into());
-    assert!(resolver.resolve(&[]).await?.is_empty());
-    assert!(!resolver.secrets.initialized());
-    Ok(())
+pub(crate) fn secrets(values: serde_json::Value) -> CustomerSecrets {
+    serde_json::from_value(values).unwrap()
 }
 
-#[tokio::test]
-async fn references_read_current_values_from_the_configured_namespace() -> Result<()> {
-    let value = Arc::new(Mutex::new(secret("API_KEY", b"first")));
-    let current = value.clone();
-    let routes = Router::new().route(
-        "/api/v1/namespaces/project-secrets/secrets/customer",
-        get(move || {
-            let current = current.clone();
-            async move { Json(current.lock().unwrap().clone()) }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let config = kube::Config::new(format!("http://{}", listener.local_addr()?).parse()?);
-    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        axum::serve(listener, routes).await
-    }));
-    let resolver = KubernetesSecrets {
-        namespace: "project-secrets".into(),
-        secrets: OnceCell::new_with(Some(Api::namespaced(
-            Client::try_from(config)?,
-            "project-secrets",
-        ))),
-    };
-    let names = ["customer".into()];
-    assert_eq!(resolver.resolve(&names).await?["API_KEY"], "first");
-    *value.lock().unwrap() = secret("API_KEY", b"rotated");
-    assert_eq!(resolver.resolve(&names).await?["API_KEY"], "rotated");
-    assert!(resolver.resolve(&["missing".into()]).await.is_err());
-    Ok(())
+pub(crate) fn key() -> Arc<SecretKey> {
+    Arc::new(SecretKey::new(&[7; 32]).unwrap())
 }
 
-#[test]
-fn labeled_secrets_merge_customer_environment() -> Result<()> {
-    let values = customer_environment(vec![secret("FIRST", b"one"), secret("SECOND", b"two")])?;
-    assert_eq!(
-        values,
-        HashMap::from([
-            ("FIRST".into(), "one".into()),
-            ("SECOND".into(), "two".into())
-        ])
-    );
-    let mut empty = secret("UNUSED", b"");
-    empty.data = None;
-    assert!(customer_environment(vec![empty])?.is_empty());
-    Ok(())
+#[derive(Default)]
+struct Store {
+    reads: AtomicUsize,
 }
 
-#[test]
-fn secrets_require_the_customer_code_label() {
-    for label in [None, Some("false")] {
-        let mut value = secret("API_KEY", b"private-value");
-        value.metadata.labels =
-            label.map(|value| BTreeMap::from([("terse.ai/customer-secret".into(), value.into())]));
-        let error = customer_environment(vec![value]).unwrap_err();
-        assert_eq!(error.to_string(), "secret is not marked for customer code");
+#[async_trait]
+impl SecretStore for Store {
+    async fn resolve(&self, project_id: &str) -> Result<CustomerSecrets> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+        Ok(match project_id {
+            "denied" => anyhow::bail!("403 Forbidden for https://store.example/denied"),
+            _ => secrets(serde_json::json!({"API_KEY": project_id, "PATH": "/customer"})),
+        })
     }
 }
 
-#[test]
-fn duplicate_environment_keys_are_rejected() {
-    let error = customer_environment(vec![
-        secret("API_KEY", b"first"),
-        secret("API_KEY", b"second"),
-    ])
-    .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "duplicate customer environment variable API_KEY"
+#[tokio::test]
+async fn a_revision_is_read_from_its_store_once() -> Result<()> {
+    let store = Arc::new(Store::default());
+    let resolver = CachedSecrets::new(
+        store.clone(),
+        Arc::new(cache::MemorySecretCache::default()),
+        key(),
     );
+    let revision = ["first".to_owned()];
+    let together =
+        futures_util::future::join_all((0..5).map(|_| resolver.resolve("team-a", &revision))).await;
+    let missed = together.into_iter().next().unwrap()?;
+    tokio::task::yield_now().await;
+    assert_eq!(resolver.resolve("team-a", &revision).await?, missed);
+    assert_eq!(missed, secrets(serde_json::json!({"API_KEY": "team-a"})));
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_store_is_reported_without_its_cause() -> Result<()> {
+    let error = StoredSecrets(Arc::new(Store::default()))
+        .resolve("denied", &[])
+        .await
+        .unwrap_err();
+    assert!(error.is::<SecretsUnavailable>());
+    assert!(!format!("{error:#}").contains("store.example"));
+    Ok(())
 }
 
 #[test]
-fn secret_values_must_be_utf8() {
-    let error = customer_environment(vec![secret("API_KEY", &[0xff])]).unwrap_err();
-    assert_eq!(error.to_string(), "customer secret must be UTF-8");
-}
-
-fn secret(name: &str, value: &[u8]) -> Secret {
-    Secret {
-        metadata: ObjectMeta {
-            labels: Some(BTreeMap::from([(
-                "terse.ai/customer-secret".into(),
-                "true".into(),
-            )])),
-            ..Default::default()
-        },
-        data: Some(BTreeMap::from([(name.into(), ByteString(value.to_vec()))])),
-        ..Default::default()
+fn reserved_names_are_rejected_when_stored_and_left_out_when_delivered() -> Result<()> {
+    for name in [
+        "DURABLE_ACTORS_HOST_TOKEN",
+        "LD_PRELOAD",
+        "NODE_OPTIONS",
+        "PATH",
+    ] {
+        let values = secrets(serde_json::json!({name: "value", "API_KEY": "kept"}));
+        assert!(values.clone().accepted().is_err(), "{name}");
+        assert_eq!(
+            values.deliverable()?,
+            secrets(serde_json::json!({"API_KEY": "kept"}))
+        );
     }
+    Ok(())
 }

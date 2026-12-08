@@ -60,6 +60,9 @@ spec:
             {{- if and $.Values.telemetry.collector.enabled $.Values.telemetry.collector.platform.issuer }}
             - {name: platform-telemetry, mountPath: /var/run/secrets/durable-actors/platform-telemetry, readOnly: true}
             {{- end }}
+            {{- if eq $workload.role "control_plane" }}
+            - {name: secret-key, mountPath: /var/run/secrets/durable-actors/secret-key, readOnly: true}
+            {{- end }}
           {{- if eq $workload.role "control_plane" }}
           startupProbe:
             httpGet: {path: /healthz, port: http}
@@ -78,6 +81,16 @@ spec:
             - {name: DURABLE_ACTORS_ALARM_POLL_INTERVAL_MS, value: {{ $.Values.alarms.pollIntervalMs | quote }}}
             - {name: DURABLE_ACTORS_POSTGRES_MAX_CONNECTIONS, value: {{ $.Values.postgres.maxConnections | quote }}}
             - {name: DURABLE_ACTORS_ANALYTICS_BACKEND, value: {{ $.Values.analytics.backend | quote }}}
+            {{- if eq $workload.role "control_plane" }}
+            - {name: DURABLE_ACTORS_SECRET_STORE, value: {{ $.Values.secrets.store | quote }}}
+            - {name: DURABLE_ACTORS_SECRET_KEY_FILE, value: /var/run/secrets/durable-actors/secret-key/key}
+            {{- if eq $.Values.secrets.store "google-secret-manager" }}
+            - {name: DURABLE_ACTORS_SECRET_STORE_GCP_PROJECT, value: {{ $.Values.secrets.googleSecretManager.project | quote }}}
+            {{- with $.Values.secrets.googleSecretManager.secretId }}
+            - {name: DURABLE_ACTORS_SECRET_STORE_SECRET_ID, value: {{ . | quote }}}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- if and (eq $workload.role "pool_manager") (eq $.Values.storage.mode "rapid") }}
             - {name: DURABLE_ACTORS_SWEEP_MIN_AGE_HOURS, value: {{ $.Values.historySweeper.minAgeHours | quote }}}
             - {name: DURABLE_ACTORS_SWEEP_INTERVAL_SECONDS, value: {{ $.Values.historySweeper.intervalSeconds | quote }}}
@@ -198,6 +211,13 @@ spec:
           projected:
             sources:
               - serviceAccountToken: {audience: durable-actors-platform-telemetry, expirationSeconds: 3600, path: token}
+        {{- end }}
+        {{- if eq $workload.role "control_plane" }}
+        - name: secret-key
+          secret:
+            secretName: {{ $.Values.credentialsSecret | quote }}
+            items:
+              - {key: {{ $.Values.secrets.keySecretKey | quote }}, path: key}
         {{- end }}
 {{- end }}
 ---

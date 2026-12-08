@@ -1,4 +1,12 @@
-use std::{collections::BTreeMap, env, future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    env,
+    future::Future,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use tracing::{info, warn};
@@ -18,6 +26,7 @@ use crate::{
         gke::{GKE_RUNTIME_CLASS, GkeConfig, KillReporting},
         modal::ModalConfig,
         pool::claims::PoolClaims,
+        secrets::{NoSecrets, SecretResolver, SecretWriter},
     },
 };
 
@@ -29,6 +38,8 @@ pub(super) const DEFAULT_INVOCATION_AUDIENCE: &str = "durable-actors-invoke";
 pub(crate) const DEFAULT_JWT_TTL_SECONDS: u64 = 86_400;
 /// Bump the version when the bus's messages change.
 pub(super) const SOCKET_BUS_NAMESPACE: &str = "durable-actors:v1:sockets";
+const SECRET_CACHE_NAMESPACE: &str = "durable-actors:v1:secrets";
+const DEFAULT_SECRET_ID: &str = "project-{project_id}";
 
 pub struct ControlPlaneProcessConfig {
     pub bind: SocketAddr,
@@ -55,6 +66,24 @@ pub struct ControlPlaneProcessConfig {
     pub max_invoke_bytes: usize,
     pub redis: Option<RedisConfig>,
     pub organization_limits: Option<super::OrganizationLimits>,
+    pub secrets: SecretStoreConfig,
+    /// The key that encrypts stored and cached secrets; created on first use when absent.
+    pub secret_key_file: PathBuf,
+}
+
+/// Where the control plane reads the secrets it sends to actor hosts. Each keeps them encrypted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecretStoreConfig {
+    /// A file in `directory`.
+    Sqlite {
+        directory: PathBuf,
+    },
+    GoogleSecretManager {
+        project: String,
+        /// A project's secret, with `{project_id}` standing for the project.
+        secret_id: String,
+    },
+    Postgres,
 }
 
 pub struct ControlPlaneStorageConfig {
@@ -125,7 +154,6 @@ pub struct SandboxProviderConfig {
     pub(super) pool: crate::sandbox::pool::PoolConfig,
     pub(super) default_resources: crate::sandbox::ResourceLimits,
     pub(crate) backend: SandboxBackend,
-    pub(crate) secret_namespace: String,
     pub(crate) public_origin: String,
     pub(super) resource_bounds: crate::sandbox::ResourceBounds,
     pub runtime: HostSandboxRuntimeConfig,
@@ -321,16 +349,24 @@ async fn control_plane_routes(
             Some(events) => events.clone(),
             None => Arc::new(NoPlatformEvents),
         };
+    let (secrets, secret_writer) = customer_secrets(
+        &config.secrets,
+        &config.secret_key_file,
+        &database,
+        redis.as_ref(),
+    )
+    .await?;
+    // Every replica watches the same pods, so only the pool manager reports their kills.
+    let provider = sandbox_provider(&config.sandbox_provider, connections, None, secrets).await?;
     let mut provisioner = sandbox_provisioner(
         config.sandbox_provider,
+        provider,
         &issuer,
         runtime_access.clone(),
         database.clone(),
         stop.clone(),
-        connections,
         claims,
-    )
-    .await?;
+    );
     if let Some(admission) = admission {
         provisioner = provisioner.with_actor_admission(admission.clone());
         lifecycle = lifecycle.with_observer(admission);
@@ -380,6 +416,10 @@ async fn control_plane_routes(
             Some(exports),
         ))
         .merge(discovery);
+    let public_api = match secret_writer {
+        Some(writer) => public_api.merge(super::secrets_api::router(admin.clone(), writer)),
+        None => public_api,
+    };
     let public_api = super::request_log::logged(
         public_api
             .clone()
@@ -464,17 +504,15 @@ fn telemetry_stores(
     }
 }
 
-async fn sandbox_provisioner(
+fn sandbox_provisioner(
     config: SandboxProviderConfig,
+    provider: Arc<dyn crate::sandbox::SandboxProvider>,
     issuer: &super::ActorJwtIssuer,
     access: Arc<crate::bucket::access::RuntimeAccess>,
     database: PostgresDatabase,
     stop: tokio_util::sync::CancellationToken,
-    connections: crate::sandbox::connections::HostConnections,
     claims: Arc<dyn PlatformEvents<crate::platform_events::sandboxes::SandboxClaim>>,
-) -> Result<super::service::SandboxHostProvisioner> {
-    // Every replica watches the same pods, so only the pool manager reports their kills.
-    let provider = sandbox_provider(&config, connections, None).await?;
+) -> super::service::SandboxHostProvisioner {
     let pool = crate::sandbox::pool::SparePool::with_runtime_images(
         database,
         provider.clone(),
@@ -483,7 +521,7 @@ async fn sandbox_provisioner(
         claims,
     );
     pool.start(stop);
-    Ok(super::service::SandboxHostProvisioner::new(
+    super::service::SandboxHostProvisioner::new(
         provider,
         config.runtime,
         issuer.clone(),
@@ -492,17 +530,15 @@ async fn sandbox_provisioner(
     .with_runtime_access(access)
     .with_pool(pool)
     .with_default_resources(config.default_resources)
-    .with_resource_bounds(config.resource_bounds))
+    .with_resource_bounds(config.resource_bounds)
 }
 
 async fn sandbox_provider(
     config: &SandboxProviderConfig,
     connections: crate::sandbox::connections::HostConnections,
     kills: Option<KillReporting>,
+    secrets: Arc<dyn SecretResolver>,
 ) -> Result<Arc<dyn crate::sandbox::SandboxProvider>> {
-    let secrets = Arc::new(crate::sandbox::secrets::KubernetesSecrets::new(
-        config.secret_namespace.clone(),
-    ));
     Ok(Arc::new(match &config.backend {
         SandboxBackend::Gke(gke) => {
             crate::sandbox::gke::provider(gke.clone(), secrets, connections, kills).await?
@@ -522,6 +558,60 @@ async fn sandbox_provider(
     }))
 }
 
+/// What resolves a project's secrets for its hosts, and what writes them where the control plane
+/// keeps them itself.
+async fn customer_secrets(
+    config: &SecretStoreConfig,
+    key_file: &Path,
+    database: &PostgresDatabase,
+    redis: Option<&Redis>,
+) -> Result<(Arc<dyn SecretResolver>, Option<Arc<dyn SecretWriter>>)> {
+    use crate::sandbox::secrets::{
+        SecretKey, SecretStore, google, postgres::PostgresSecrets, sqlite::SqliteSecrets,
+    };
+    // Replicas of a shared store must read one key, so only SQLite's is created when absent.
+    let key = Arc::new(match config {
+        SecretStoreConfig::Sqlite { .. } => SecretKey::load_or_create(key_file).await?,
+        _ => SecretKey::from_file(key_file).await?,
+    });
+    let (store, writer): (Arc<dyn SecretStore>, Option<Arc<dyn SecretWriter>>) = match config {
+        SecretStoreConfig::Sqlite { directory } => {
+            let store = Arc::new(SqliteSecrets::open(directory, key.clone()).await?);
+            (store.clone(), Some(store))
+        }
+        SecretStoreConfig::Postgres => {
+            let store = Arc::new(PostgresSecrets::new(database.clone(), key.clone()));
+            (store.clone(), Some(store))
+        }
+        SecretStoreConfig::GoogleSecretManager { project, secret_id } => {
+            let store = Arc::new(google::GoogleSecretManager::new(
+                project.clone(),
+                secret_id.clone(),
+                Arc::new(google::SecretManagerApi::new()?),
+            ));
+            (store, None)
+        }
+    };
+    Ok((cached_secrets(store, key, redis)?, writer))
+}
+
+/// Resolved sets are cached in Redis, which every replica shares, or in memory without it.
+fn cached_secrets(
+    store: Arc<dyn crate::sandbox::secrets::SecretStore>,
+    key: Arc<crate::sandbox::secrets::SecretKey>,
+    redis: Option<&Redis>,
+) -> Result<Arc<dyn SecretResolver>> {
+    use crate::sandbox::secrets::{
+        CachedSecrets, SecretCache,
+        cache::{MemorySecretCache, RedisSecretCache},
+    };
+    let cache: Arc<dyn SecretCache> = match redis {
+        Some(redis) => Arc::new(RedisSecretCache::new(redis, SECRET_CACHE_NAMESPACE)?),
+        None => Arc::new(MemorySecretCache::default()),
+    };
+    Ok(Arc::new(CachedSecrets::new(store, cache, key)))
+}
+
 /// Runs the one replica that fills, trims and cleans up the warm pool for every serving replica.
 pub async fn serve_pool_manager(
     config: ControlPlaneProcessConfig,
@@ -535,10 +625,12 @@ pub async fn serve_pool_manager(
         database.clone(),
     ));
     let kills = kill_reporting(&config, &database).await?;
+    // Only serving replicas assign hosts, so the pool manager resolves no secrets.
     let provider = sandbox_provider(
         &config.sandbox_provider,
         crate::sandbox::connections::HostConnections::new()?,
         kills,
+        Arc::new(NoSecrets),
     )
     .await?;
     // Serving replicas claim sandboxes; the pool manager only fills and trims the pool.
@@ -720,6 +812,7 @@ impl ControlPlaneProcessConfig {
             "default region has no configured sandbox placement"
         );
         let alarm_poll_interval = alarm_poll_interval(&mut get)?;
+        let (secrets, secret_key_file) = secret_store(&mut get)?;
         Ok(Self {
             bind,
             max_socket_connections: crate::sockets::max_connections(&mut get)?,
@@ -746,8 +839,37 @@ impl ControlPlaneProcessConfig {
             max_invoke_bytes: max_invoke_bytes(&mut get)?,
             redis: redis_config(&mut get)?,
             organization_limits: super::OrganizationLimits::from_lookup(&mut get, true)?,
+            secrets,
+            secret_key_file,
         })
     }
+}
+
+/// The store, and the key file: replicas of a shared store must read the same key, so only the
+/// single-machine SQLite store creates one.
+fn secret_store(
+    get: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<(SecretStoreConfig, PathBuf)> {
+    const KEY_FILE: &str = "DURABLE_ACTORS_SECRET_KEY_FILE";
+    let store = match get("DURABLE_ACTORS_SECRET_STORE").as_deref() {
+        None | Some("sqlite") => {
+            let directory: PathBuf = get("DURABLE_ACTORS_DATA_DIR")
+                .unwrap_or_else(|| ".durable-actors".into())
+                .into();
+            let key_file = get(KEY_FILE).map_or_else(|| directory.join("secret-key"), Into::into);
+            return Ok((SecretStoreConfig::Sqlite { directory }, key_file));
+        }
+        Some("postgres") => SecretStoreConfig::Postgres,
+        Some("google-secret-manager") => SecretStoreConfig::GoogleSecretManager {
+            project: required(get, "DURABLE_ACTORS_SECRET_STORE_GCP_PROJECT")?,
+            secret_id: get("DURABLE_ACTORS_SECRET_STORE_SECRET_ID")
+                .unwrap_or_else(|| DEFAULT_SECRET_ID.into()),
+        },
+        Some(other) => anyhow::bail!(
+            "DURABLE_ACTORS_SECRET_STORE must be sqlite, postgres, or google-secret-manager, not {other}"
+        ),
+    };
+    Ok((store, required(get, KEY_FILE)?.into()))
 }
 
 fn store_kind(get: &mut impl FnMut(&str) -> Option<String>, name: &str) -> Result<StoreKind> {
@@ -1057,8 +1179,6 @@ fn sandbox_provider_config(
         },
         default_resources,
         backend,
-        secret_namespace: get("DURABLE_ACTORS_GKE_NAMESPACE")
-            .unwrap_or_else(|| "terse-sandboxes".into()),
         public_origin,
         resource_bounds: resource_bounds(get)?,
         runtime: HostSandboxRuntimeConfig {

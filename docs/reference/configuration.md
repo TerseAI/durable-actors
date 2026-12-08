@@ -249,6 +249,22 @@ Subscribers must ignore the types and fields they do not know.
 
 The pool manager reports kills, and only for Kubernetes sandboxes. When it restarts it publishes the kills it still sees again under their original `eventId`, so subscribers must skip the IDs they have handled. The control plane that serves the MCP request publishes its feedback. Publishing is best effort: a failed publication, a process that exits, or a kill whose actor takes over two seconds to read can lose an event.
 
+## Secrets
+
+The control plane reads a project's secrets from its store when an actor's host starts and sends them with the host's assignment, apart from the host's environment. Every store and cache keeps them encrypted at rest.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DURABLE_ACTORS_SECRET_STORE` | `sqlite` | `sqlite`, `postgres` or `google-secret-manager`. |
+| `DURABLE_ACTORS_DATA_DIR` | `.durable-actors` | Directory of the `sqlite` store. Local development uses its own data directory. |
+| `DURABLE_ACTORS_SECRET_KEY_FILE` | `sqlite`: `secret-key` in the data directory, created on first use; required otherwise | File holding exactly 32 random bytes, the AES-256-GCM key that encrypts stored and cached secrets. Every replica reads the same key. |
+| `DURABLE_ACTORS_SECRET_STORE_GCP_PROJECT` | Required for `google-secret-manager` | Google Cloud project that holds the secrets. |
+| `DURABLE_ACTORS_SECRET_STORE_SECRET_ID` | `project-{project_id}` | Secret Manager secret ID of a project's secrets. |
+
+With `sqlite` or `postgres`, `PUT /v1/projects/{project_id}/secrets` replaces a project's set and `DELETE` removes it, with the administrative secret. With `google-secret-manager`, each project's secret holds a JSON object of names to values, read with Application Default Credentials (`roles/secretmanager.secretAccessor`). A deployment's `secretRefs` is the revision of the project's secret set: change it after writing the secrets, and actors that start afterwards receive the new set. Resolved sets are cached for five minutes per project and revision, in Redis when `DURABLE_ACTORS_REDIS_URL` is set and in memory otherwise; local development reads its store at every start. A store that cannot be read fails the start with `503` `secrets_unavailable` and logs `secret_store_unavailable`; for five seconds, starts for that project and revision fail the same way without reading the store.
+
+Names starting with `DURABLE_ACTORS_`, `DURABLE_OBJECT_`, `MODAL_`, `LD_` or `DYLD_`, and `NODE_OPTIONS`, `NODE_PATH` and `PATH`, are reserved.
+
 ## Modal data plane
 
 Set `DURABLE_ACTORS_SANDBOX_PROVIDER=modal` to run hosts on Modal. The default is `gke`.
@@ -271,8 +287,5 @@ Sandboxes run on GCP. Use a dedicated Modal App and PostgreSQL spare registry fo
 installation; sharing a registry between providers is unsupported. Runtime images must be
 accessible without private registry credentials.
 
-Deployment `secretRefs` use the same Kubernetes secrets as GKE. The control plane reads them
-from `DURABLE_ACTORS_GKE_NAMESPACE` (default `terse-sandboxes`) at assignment and requires
-Kubernetes credentials with permission to get those secrets. Secrets must carry the
-`terse.ai/customer-secret=true` label; duplicate environment keys and non-UTF-8 values are rejected.
-Deployments without secret references do not require Kubernetes access in Modal mode.
+Modal hosts receive a project's secrets from the configured [secret store](#secrets), like
+every other host.

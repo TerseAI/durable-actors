@@ -747,6 +747,14 @@ impl ApiError {
                 .as_ref()
                 .and_then(|decline| serde_json::to_value(decline).ok());
             response
+        } else if let Some(unavailable) =
+            error.downcast_ref::<crate::sandbox::secrets::SecretsUnavailable>()
+        {
+            Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "secrets_unavailable",
+                unavailable.to_string(),
+            )
         } else if error.is::<super::access::AccessDisabled>() {
             Self::access(error)
         } else if let Some(rejected) =

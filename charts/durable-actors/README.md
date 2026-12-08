@@ -80,6 +80,10 @@ In Rapid mode each log segment has a manifest that names its replicas, and resto
 
 To move a running installation from `bucket` to `postgres`, roll out `bucket-to-postgres` first. It writes new manifests to both stores, so control planes still in `bucket` mode find them during the rollout, and reads both. A background backfill, run by one control plane at a time every 10 minutes, copies archive manifests into PostgreSQL and logs `manifest_backfill` with the number still `remaining`. Once every control plane and host runs `bucket-to-postgres`, wait for a backfill pass that started after that to report `remaining` 0, then roll out `postgres`. The move is one-way: `postgres` writes manifests only to PostgreSQL, so do not return to `bucket` afterwards. The history sweep deletes a segment's row together with its replicas. Epochs whose archive holds batches, markers or indexes from before SQLite bases are still listed in the archive.
 
+## Actor secrets
+
+`secrets.store` is `postgres` (default) or `google-secret-manager`. Both need a 32-byte key in `credentialsSecret` (`openssl rand 32 > secret-key`, then `--from-file=secret-key`), which encrypts stored and cached secrets; `secrets.keySecretKey` names the entry. For `google-secret-manager`, also set `secrets.googleSecretManager.project` and grant `serviceAccount.googleServiceAccount` `roles/secretmanager.secretAccessor`. See [Secrets](../../docs/reference/configuration.md#secrets).
+
 ## Advanced settings
 
 `credentialsSecret` defaults to `actors-credentials`; it must contain `postgres-url`, `api-key`, and `jwt-signing-key`. An optional `invoke-api-key` entry sets `DURABLE_ACTORS_INVOKE_API_KEY`, a long-lived key limited to actor invocation, discovery, and WebSocket URLs; the controller does not start if it equals `api-key`. For Redis, add the keys named by `redis.urlSecretKey` and, optionally, `redis.caSecretKey`. `nodeSelector` places controllers on ordinary nodes. `networkPolicy.dnsCidrs` permits specific host-networked or link-local DNS endpoints, for example a NodeLocal DNS `/32`. Add only the address your cluster uses.

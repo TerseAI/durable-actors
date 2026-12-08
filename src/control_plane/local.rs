@@ -174,6 +174,9 @@ pub async fn serve_local(
             directory.join("local-hosts.sqlite3"),
             Duration::from_millis(options.host_ready_timeout_ms),
             Some(directory.canonicalize()?.join("slots")),
+            Arc::new(crate::sandbox::secrets::StoredSecrets(
+                storage.secrets.clone(),
+            )),
         )
         .await?,
     );
@@ -333,6 +336,7 @@ struct LocalState {
     database: Option<crate::postgres::PostgresDatabase>,
     access: Arc<RuntimeAccess>,
     region: String,
+    secrets: Arc<crate::sandbox::secrets::sqlite::SqliteSecrets>,
 }
 
 async fn local_storage(options: &DevOptions, directory: &Path) -> Result<LocalState> {
@@ -384,6 +388,18 @@ async fn local_storage(options: &DevOptions, directory: &Path) -> Result<LocalSt
         database,
         access: bootstrap,
         region: "north-america-east".into(),
+        secrets: Arc::new(
+            crate::sandbox::secrets::sqlite::SqliteSecrets::open(
+                directory,
+                Arc::new(
+                    crate::sandbox::secrets::SecretKey::load_or_create(
+                        &directory.join("secret-key"),
+                    )
+                    .await?,
+                ),
+            )
+            .await?,
+        ),
     })
 }
 
@@ -534,6 +550,10 @@ async fn local_routes(
         public_api::admin_only(observe, admin.clone())
     };
     let public = public_api::router(service.clone(), admin.clone())
+        .merge(super::secrets_api::router(
+            admin.clone(),
+            storage.secrets.clone(),
+        ))
         .merge(observe)
         .merge(super::data::local_export_router(Some(&exports)))
         .nest("/node-cache", node_cache);

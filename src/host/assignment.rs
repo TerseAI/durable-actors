@@ -10,12 +10,16 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, oneshot};
 
 use super::process::HostReadiness;
-use crate::sandbox::assignment::{
-    AssignmentDecline, AssignmentRequest, DeclineReason, InitialOperation, InitialRequest,
+use crate::sandbox::{
+    assignment::{
+        AssignmentDecline, AssignmentRequest, DeclineReason, InitialOperation, InitialRequest,
+    },
+    secrets::CustomerSecrets,
 };
 
 pub(super) struct Assignment {
     pub environment: HashMap<String, String>,
+    pub secrets: CustomerSecrets,
     pub operation: Option<InitialOperation>,
     pub ready: oneshot::Sender<Readiness>,
 }
@@ -44,7 +48,7 @@ fn send_decline(readiness: Option<oneshot::Sender<Readiness>>, decline: Assignme
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum AssignmentInput {
-    Operation(AssignmentRequest),
+    Request(AssignmentRequest),
     Environment(HashMap<String, String>),
 }
 
@@ -75,9 +79,11 @@ async fn assign(
     if !bool::from(state.authorization.as_bytes().ct_eq(supplied.as_bytes())) {
         return Err(unauthorized());
     }
-    let (environment, operation) = match input {
-        AssignmentInput::Operation(request) => (request.environment, Some(request.operation)),
-        AssignmentInput::Environment(environment) => (environment, None),
+    let (environment, secrets, operation) = match input {
+        AssignmentInput::Request(request) => {
+            (request.environment, request.secrets, request.operation)
+        }
+        AssignmentInput::Environment(environment) => (environment, Default::default(), None),
     };
     if let Some(operation) = &operation {
         validate_operation(&environment, operation)
@@ -93,6 +99,7 @@ async fn assign(
     pending
         .send(Assignment {
             environment,
+            secrets,
             operation,
             ready,
         })

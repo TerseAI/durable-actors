@@ -1,6 +1,7 @@
 use crate::payload::JsonText;
 use crate::request_tracking::HostState;
 use crate::sandbox::assignment::{AssignmentDecline, AssignmentOutcomeUnknown, InitialOperation};
+use crate::sandbox::secrets::SecretsUnavailable;
 use std::{sync::Arc, time::Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -924,7 +925,8 @@ impl ControlPlaneService {
                 Err(error)
                     if error.is::<AssignmentOutcomeUnknown>()
                         || error.is::<super::organization_limits::AdmissionFailure>()
-                        || error.is::<HostFailed>() =>
+                        || error.is::<HostFailed>()
+                        || error.is::<SecretsUnavailable>() =>
                 {
                     return Err(error);
                 }
@@ -1718,6 +1720,10 @@ impl SandboxHostProvisioner {
                 if let Some(pool) = &self.pool {
                     let _ = pool.failed(request.host_id.as_str()).await;
                 }
+                // Reported where the read failed; no host received the claim.
+                if error.is::<SecretsUnavailable>() {
+                    return Err(error.context(Unassigned));
+                }
                 warn!(
                     event = "actor_host_provisioning",
                     project_id = %spec.project_id,
@@ -1825,6 +1831,7 @@ impl SandboxHostProvisioner {
             provider_host_ready_observed_at_ms = provisioning.as_ref().and_then(|value| value.host_ready_observed_at_ms),
             provider_route_read_at_ms = provisioning.as_ref().and_then(|value| value.route_read_at_ms),
             provider_provider_completed_at_ms = provisioning.as_ref().map(|value| value.completed_at_ms),
+            secrets_ms = provisioning.as_ref().and_then(|value| value.secrets_ms),
             lease_validated_at_ms,
             completed_at_ms = elapsed_ms(started_at),
             outcome = "ready",

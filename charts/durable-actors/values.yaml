@@ -10,6 +10,12 @@ storage:
     buckets: []
     placement: all
 credentialsSecret: actors-credentials
+secrets:
+  store: postgres
+  keySecretKey: secret-key
+  googleSecretManager:
+    project: ""
+    secretId: ""
 serviceAccount:
   googleServiceAccount: ""
 ingress:

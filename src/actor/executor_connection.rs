@@ -337,10 +337,11 @@ pub(crate) struct WarmExecutor {
 }
 
 impl WarmExecutor {
+    /// Takes the secrets by value: the host's copy ends once the executor has them.
     pub(crate) async fn load(
         mut self,
         entrypoint: &str,
-        environment: &HashMap<String, String>,
+        environment: crate::sandbox::secrets::CustomerSecrets,
     ) -> Result<ActorExecutorConnection> {
         let mut bytes = serde_json::to_vec(&serde_json::json!({
             "type": "load", "entrypoint": entrypoint, "environment": environment
