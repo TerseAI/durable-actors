@@ -82,7 +82,7 @@ To move a running installation from `bucket` to `postgres`, roll out `bucket-to-
 
 ## Actor secrets
 
-`secrets.store` is `postgres` (default) or `google-secret-manager`. For `postgres`, add a 32-byte key to `credentialsSecret` (`openssl rand 32 > secret-key`, then `--from-file=secret-key`); `secrets.keySecretKey` names the entry. For `google-secret-manager`, set `secrets.googleSecretManager.project` and grant `serviceAccount.googleServiceAccount` `roles/secretmanager.secretAccessor`. See [Secrets](../../docs/reference/configuration.md#secrets).
+`secrets.store` is `postgres` (default) or `google-secret-manager`. Both need a 32-byte key in `credentialsSecret` (`openssl rand 32 > secret-key`, then `--from-file=secret-key`), which encrypts stored and cached secrets; `secrets.keySecretKey` names the entry. For `google-secret-manager`, also set `secrets.googleSecretManager.project` and grant `serviceAccount.googleServiceAccount` `roles/secretmanager.secretAccessor`. See [Secrets](../../docs/reference/configuration.md#secrets).
 
 ## Advanced settings
 

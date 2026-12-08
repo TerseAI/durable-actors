@@ -389,7 +389,16 @@ async fn local_storage(options: &DevOptions, directory: &Path) -> Result<LocalSt
         access: bootstrap,
         region: "north-america-east".into(),
         secrets: Arc::new(
-            crate::sandbox::secrets::sqlite::SqliteSecrets::open(directory, None).await?,
+            crate::sandbox::secrets::sqlite::SqliteSecrets::open(
+                directory,
+                Arc::new(
+                    crate::sandbox::secrets::SecretKey::load_or_create(
+                        &directory.join("secret-key"),
+                    )
+                    .await?,
+                ),
+            )
+            .await?,
         ),
     })
 }

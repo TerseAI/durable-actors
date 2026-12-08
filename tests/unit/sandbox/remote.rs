@@ -34,8 +34,9 @@ struct Secrets {
 }
 #[async_trait]
 impl SecretResolver for Secrets {
-    async fn resolve(&self, project_id: &str) -> Result<CustomerSecrets> {
+    async fn resolve(&self, project_id: &str, revision: &[String]) -> Result<CustomerSecrets> {
         assert_eq!(project_id, "project");
+        assert_eq!(revision, ["customer"]);
         self.resolved.fetch_add(1, Ordering::SeqCst);
         Ok(customer_secrets())
     }
@@ -268,7 +269,7 @@ async fn modal_assignment_delivers_resolved_project_secrets() -> Result<()> {
 struct UnavailableSecrets;
 #[async_trait]
 impl SecretResolver for UnavailableSecrets {
-    async fn resolve(&self, _: &str) -> Result<CustomerSecrets> {
+    async fn resolve(&self, _: &str, _: &[String]) -> Result<CustomerSecrets> {
         anyhow::bail!("secret unavailable")
     }
 }

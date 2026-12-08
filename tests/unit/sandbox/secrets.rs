@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) fn secrets(values: serde_json::Value) -> CustomerSecrets {
     serde_json::from_value(values).unwrap()
@@ -8,11 +9,15 @@ pub(crate) fn key() -> Arc<SecretKey> {
     Arc::new(SecretKey::new(&[7; 32]).unwrap())
 }
 
-struct Store;
+#[derive(Default)]
+struct Store {
+    reads: AtomicUsize,
+}
 
 #[async_trait]
 impl SecretStore for Store {
     async fn resolve(&self, project_id: &str) -> Result<CustomerSecrets> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(match project_id {
             "denied" => anyhow::bail!("403 Forbidden for https://store.example/denied"),
             _ => secrets(serde_json::json!({"API_KEY": project_id, "PATH": "/customer"})),
@@ -21,13 +26,28 @@ impl SecretStore for Store {
 }
 
 #[tokio::test]
-async fn a_start_reads_its_store_and_is_told_only_that_an_unreadable_one_failed() -> Result<()> {
-    let resolver = StoredSecrets(Arc::new(Store));
-    assert_eq!(
-        resolver.resolve("team-a").await?,
-        secrets(serde_json::json!({"API_KEY": "team-a"}))
+async fn a_revision_is_read_from_its_store_once() -> Result<()> {
+    let store = Arc::new(Store::default());
+    let resolver = CachedSecrets::new(
+        store.clone(),
+        Arc::new(cache::MemorySecretCache::default()),
+        key(),
     );
-    let error = resolver.resolve("denied").await.unwrap_err();
+    let revision = ["first".to_owned()];
+    let missed = resolver.resolve("team-a", &revision).await?;
+    tokio::task::yield_now().await;
+    assert_eq!(resolver.resolve("team-a", &revision).await?, missed);
+    assert_eq!(missed, secrets(serde_json::json!({"API_KEY": "team-a"})));
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_store_is_reported_without_its_cause() -> Result<()> {
+    let error = StoredSecrets(Arc::new(Store::default()))
+        .resolve("denied", &[])
+        .await
+        .unwrap_err();
     assert!(error.is::<SecretsUnavailable>());
     assert!(!format!("{error:#}").contains("store.example"));
     Ok(())

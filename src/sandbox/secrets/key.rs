@@ -14,6 +14,29 @@ impl SecretKey {
         Self::new(&key)
     }
 
+    /// Reads the key in `path`, or creates one there, readable by its owner only.
+    pub(crate) async fn load_or_create(path: &Path) -> Result<Self> {
+        if let Ok(key) = tokio::fs::read(path).await {
+            return Self::new(&key);
+        }
+        let mut key = [0u8; 32];
+        aws_lc_rs::rand::fill(&mut key).map_err(|_| anyhow!("no randomness for a key"))?;
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut file = tokio::fs::OpenOptions::new();
+        file.write(true).create_new(true);
+        #[cfg(unix)]
+        file.mode(0o600);
+        use tokio::io::AsyncWriteExt;
+        file.open(path)
+            .await
+            .with_context(|| format!("create {}", path.display()))?
+            .write_all(&key)
+            .await?;
+        Self::new(&key)
+    }
+
     pub(crate) fn new(key: &[u8]) -> Result<Self> {
         ensure!(key.len() == 32, "secret key must be 32 bytes");
         let key = RandomizedNonceKey::new(&AES_256_GCM, key)

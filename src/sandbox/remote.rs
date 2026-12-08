@@ -65,15 +65,15 @@ impl RemoteSandboxProvider {
 
     fn secret_fetch(&self, request: &EnsureHostRequest) -> Result<SecretFetch> {
         let actor = request.actor.as_ref().context("actor identity required")?;
-        Ok(self.fetch_secrets(&actor.project_id))
+        Ok(self.fetch_secrets(&actor.project_id, &request.secret_refs))
     }
 
-    fn fetch_secrets(&self, project_id: &str) -> SecretFetch {
+    fn fetch_secrets(&self, project_id: &str, revision: &[String]) -> SecretFetch {
         let secrets = self.secrets.clone();
-        let project_id = project_id.to_owned();
+        let (project_id, revision) = (project_id.to_owned(), revision.to_vec());
         tokio::spawn(async move {
             let started = std::time::Instant::now();
-            let secrets = secrets.resolve(&project_id).await?;
+            let secrets = secrets.resolve(&project_id, &revision).await?;
             Ok((secrets, started.elapsed().as_millis() as u64))
         })
     }

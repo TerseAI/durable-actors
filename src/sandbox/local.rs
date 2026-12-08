@@ -276,7 +276,10 @@ impl LocalRuntime {
             .actor
             .as_ref()
             .context("local actor identity missing")?;
-        let secrets = self.secrets.resolve(&actor.project_id).await?;
+        let secrets = self
+            .secrets
+            .resolve(&actor.project_id, &request.secret_refs)
+            .await?;
         let mut host = self.spawn_host(request, secrets)?;
         let ready_timeout = self.ready_timeout;
         let result = async {

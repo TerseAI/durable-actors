@@ -1,5 +1,10 @@
 use std::{
-    collections::BTreeMap, env, future::Future, net::SocketAddr, path::PathBuf, sync::Arc,
+    collections::BTreeMap,
+    env,
+    future::Future,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -33,6 +38,7 @@ pub(super) const DEFAULT_INVOCATION_AUDIENCE: &str = "durable-actors-invoke";
 pub(crate) const DEFAULT_JWT_TTL_SECONDS: u64 = 86_400;
 /// Bump the version when the bus's messages change.
 pub(super) const SOCKET_BUS_NAMESPACE: &str = "durable-actors:v1:sockets";
+const SECRET_CACHE_NAMESPACE: &str = "durable-actors:v1:secrets";
 const DEFAULT_SECRET_ID: &str = "project-{project_id}";
 
 pub struct ControlPlaneProcessConfig {
@@ -61,23 +67,23 @@ pub struct ControlPlaneProcessConfig {
     pub redis: Option<RedisConfig>,
     pub organization_limits: Option<super::OrganizationLimits>,
     pub secrets: SecretStoreConfig,
+    /// The key that encrypts stored and cached secrets; created on first use when absent.
+    pub secret_key_file: PathBuf,
 }
 
 /// Where the control plane reads the secrets it sends to actor hosts. Each keeps them encrypted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretStoreConfig {
-    /// A file in `directory`, encrypted with the key in `key_file` or one created beside it.
+    /// A file in `directory`.
     Sqlite {
         directory: PathBuf,
-        key_file: Option<PathBuf>,
     },
     GoogleSecretManager {
         project: String,
         /// A project's secret, with `{project_id}` standing for the project.
         secret_id: String,
     },
-    /// Rows encrypted with the key in `key_file`.
-    Postgres { key_file: PathBuf },
+    Postgres,
 }
 
 pub struct ControlPlaneStorageConfig {
@@ -343,7 +349,13 @@ async fn control_plane_routes(
             Some(events) => events.clone(),
             None => Arc::new(NoPlatformEvents),
         };
-    let (secrets, secret_writer) = customer_secrets(&config.secrets, &database).await?;
+    let (secrets, secret_writer) = customer_secrets(
+        &config.secrets,
+        &config.secret_key_file,
+        &database,
+        redis.as_ref(),
+    )
+    .await?;
     // Every replica watches the same pods, so only the pool manager reports their kills.
     let provider = sandbox_provider(&config.sandbox_provider, connections, None, secrets).await?;
     let mut provisioner = sandbox_provisioner(
@@ -550,18 +562,22 @@ async fn sandbox_provider(
 /// keeps them itself.
 async fn customer_secrets(
     config: &SecretStoreConfig,
+    key_file: &Path,
     database: &PostgresDatabase,
+    redis: Option<&Redis>,
 ) -> Result<(Arc<dyn SecretResolver>, Option<Arc<dyn SecretWriter>>)> {
     use crate::sandbox::secrets::{
-        SecretKey, StoredSecrets, google, postgres::PostgresSecrets, sqlite::SqliteSecrets,
+        SecretKey, SecretStore, google, postgres::PostgresSecrets, sqlite::SqliteSecrets,
     };
-    match config {
-        SecretStoreConfig::Sqlite {
-            directory,
-            key_file,
-        } => {
-            let store = Arc::new(SqliteSecrets::open(directory, key_file.as_deref()).await?);
-            Ok((Arc::new(StoredSecrets(store.clone())), Some(store)))
+    let key = Arc::new(SecretKey::load_or_create(key_file).await?);
+    let (store, writer): (Arc<dyn SecretStore>, Option<Arc<dyn SecretWriter>>) = match config {
+        SecretStoreConfig::Sqlite { directory } => {
+            let store = Arc::new(SqliteSecrets::open(directory, key.clone()).await?);
+            (store.clone(), Some(store))
+        }
+        SecretStoreConfig::Postgres => {
+            let store = Arc::new(PostgresSecrets::new(database.clone(), key.clone()));
+            (store.clone(), Some(store))
         }
         SecretStoreConfig::GoogleSecretManager { project, secret_id } => {
             let store = Arc::new(google::GoogleSecretManager::new(
@@ -569,14 +585,27 @@ async fn customer_secrets(
                 secret_id.clone(),
                 Arc::new(google::SecretManagerApi::new()?),
             ));
-            Ok((Arc::new(StoredSecrets(store)), None))
+            (store, None)
         }
-        SecretStoreConfig::Postgres { key_file } => {
-            let key = Arc::new(SecretKey::from_file(key_file).await?);
-            let store = Arc::new(PostgresSecrets::new(database.clone(), key));
-            Ok((Arc::new(StoredSecrets(store.clone())), Some(store)))
-        }
-    }
+    };
+    Ok((cached_secrets(store, key, redis)?, writer))
+}
+
+/// Resolved sets are cached in Redis, which every replica shares, or in memory without it.
+fn cached_secrets(
+    store: Arc<dyn crate::sandbox::secrets::SecretStore>,
+    key: Arc<crate::sandbox::secrets::SecretKey>,
+    redis: Option<&Redis>,
+) -> Result<Arc<dyn SecretResolver>> {
+    use crate::sandbox::secrets::{
+        CachedSecrets, SecretCache,
+        cache::{MemorySecretCache, RedisSecretCache},
+    };
+    let cache: Arc<dyn SecretCache> = match redis {
+        Some(redis) => Arc::new(RedisSecretCache::new(redis, SECRET_CACHE_NAMESPACE)?),
+        None => Arc::new(MemorySecretCache::default()),
+    };
+    Ok(Arc::new(CachedSecrets::new(store, cache, key)))
 }
 
 /// Runs the one replica that fills, trims and cleans up the warm pool for every serving replica.
@@ -779,6 +808,7 @@ impl ControlPlaneProcessConfig {
             "default region has no configured sandbox placement"
         );
         let alarm_poll_interval = alarm_poll_interval(&mut get)?;
+        let (secrets, secret_key_file) = secret_store(&mut get)?;
         Ok(Self {
             bind,
             max_socket_connections: crate::sockets::max_connections(&mut get)?,
@@ -805,22 +835,27 @@ impl ControlPlaneProcessConfig {
             max_invoke_bytes: max_invoke_bytes(&mut get)?,
             redis: redis_config(&mut get)?,
             organization_limits: super::OrganizationLimits::from_lookup(&mut get, true)?,
-            secrets: secret_store(&mut get)?,
+            secrets,
+            secret_key_file,
         })
     }
 }
 
-fn secret_store(get: &mut impl FnMut(&str) -> Option<String>) -> Result<SecretStoreConfig> {
-    Ok(match get("DURABLE_ACTORS_SECRET_STORE").as_deref() {
-        None | Some("sqlite") => SecretStoreConfig::Sqlite {
-            directory: get("DURABLE_ACTORS_DATA_DIR")
+/// The store, and the key file: replicas of a shared store must read the same key, so only the
+/// single-machine SQLite store creates one.
+fn secret_store(
+    get: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<(SecretStoreConfig, PathBuf)> {
+    const KEY_FILE: &str = "DURABLE_ACTORS_SECRET_KEY_FILE";
+    let store = match get("DURABLE_ACTORS_SECRET_STORE").as_deref() {
+        None | Some("sqlite") => {
+            let directory: PathBuf = get("DURABLE_ACTORS_DATA_DIR")
                 .unwrap_or_else(|| ".durable-actors".into())
-                .into(),
-            key_file: get("DURABLE_ACTORS_SECRET_KEY_FILE").map(Into::into),
-        },
-        Some("postgres") => SecretStoreConfig::Postgres {
-            key_file: required(get, "DURABLE_ACTORS_SECRET_KEY_FILE")?.into(),
-        },
+                .into();
+            let key_file = get(KEY_FILE).map_or_else(|| directory.join("secret-key"), Into::into);
+            return Ok((SecretStoreConfig::Sqlite { directory }, key_file));
+        }
+        Some("postgres") => SecretStoreConfig::Postgres,
         Some("google-secret-manager") => SecretStoreConfig::GoogleSecretManager {
             project: required(get, "DURABLE_ACTORS_SECRET_STORE_GCP_PROJECT")?,
             secret_id: get("DURABLE_ACTORS_SECRET_STORE_SECRET_ID")
@@ -829,7 +864,8 @@ fn secret_store(get: &mut impl FnMut(&str) -> Option<String>) -> Result<SecretSt
         Some(other) => anyhow::bail!(
             "DURABLE_ACTORS_SECRET_STORE must be sqlite, postgres, or google-secret-manager, not {other}"
         ),
-    })
+    };
+    Ok((store, required(get, KEY_FILE)?.into()))
 }
 
 fn store_kind(get: &mut impl FnMut(&str) -> Option<String>, name: &str) -> Result<StoreKind> {

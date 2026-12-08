@@ -22,7 +22,7 @@
 {{- define "actors.validate" -}}
 {{- if eq (include "actors.sandboxNamespace" .) .Release.Namespace }}{{ fail "sandbox namespace must differ from the control-plane namespace" }}{{ end -}}
 {{- if and (gt (int .Values.replicaCount) 1) (not .Values.redis.urlSecretKey) }}{{ fail "replicaCount above 1 requires redis.urlSecretKey" }}{{ end -}}
-{{- if and (eq .Values.secrets.store "postgres") (not .Values.secrets.keySecretKey) }}{{ fail "secrets.store=postgres requires secrets.keySecretKey" }}{{ end -}}
+{{- if not .Values.secrets.keySecretKey }}{{ fail "secrets.keySecretKey is required" }}{{ end -}}
 {{- if and (eq .Values.secrets.store "google-secret-manager") (not .Values.secrets.googleSecretManager.project) }}{{ fail "secrets.store=google-secret-manager requires secrets.googleSecretManager.project" }}{{ end -}}
 {{- if and .Values.actors.tiers (gt (int .Values.actors.warm) 0) }}{{ fail "actors.tiers replaces actors.warm; set warm on each tier" }}{{ end -}}
 {{- $sizes := dict -}}{{- $warm := 0 -}}

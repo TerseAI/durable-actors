@@ -1,21 +1,29 @@
 //! Secret delivery to actor hosts: the control plane resolves a project's secrets while the
 //! actor's sandbox starts and sends them with the host's assignment.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Result, anyhow, ensure};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod cache;
 pub(crate) mod google;
 mod key;
 pub(crate) mod postgres;
 pub(crate) mod sqlite;
 
+pub(crate) use cache::SecretCache;
 pub(crate) use key::SecretKey;
 
 const MAX_PROJECT_BYTES: usize = 64 * 1024;
 const MAX_VALUE_BYTES: usize = 32 * 1024;
+/// How long a failed read keeps wakes from reading the store again.
+const FAILURE_TTL: Duration = Duration::from_secs(5);
 const RESERVED_PREFIXES: [&str; 5] = [
     "DURABLE_ACTORS_",
     "DURABLE_OBJECT_",
@@ -25,10 +33,10 @@ const RESERVED_PREFIXES: [&str; 5] = [
 ];
 const RESERVED_NAMES: [&str; 3] = ["NODE_OPTIONS", "NODE_PATH", "PATH"];
 
-/// What a host's start asks for: the secrets its project's actor code reads.
+/// What a host's assignment asks for: a project's secrets at one revision of its secret set.
 #[async_trait]
 pub(crate) trait SecretResolver: Send + Sync {
-    async fn resolve(&self, project_id: &str) -> Result<CustomerSecrets>;
+    async fn resolve(&self, project_id: &str, revision: &[String]) -> Result<CustomerSecrets>;
 }
 
 /// A project's secrets could not be read. The cause is logged where the read failed and is not
@@ -61,29 +69,136 @@ pub(crate) struct NoSecrets;
 
 #[async_trait]
 impl SecretResolver for NoSecrets {
-    async fn resolve(&self, _: &str) -> Result<CustomerSecrets> {
+    async fn resolve(&self, _: &str, _: &[String]) -> Result<CustomerSecrets> {
         Ok(CustomerSecrets::default())
     }
 }
 
-/// Reads every start's secrets from `store`, which holds the only copy outside a host.
+/// Resolves from `store`, keeping each revision's set encrypted in `cache`.
+pub(crate) struct CachedSecrets {
+    store: Arc<dyn SecretStore>,
+    cache: Arc<dyn SecretCache>,
+    key: Arc<SecretKey>,
+    /// When each revision's last failed read stops being remembered.
+    failures: Mutex<HashMap<String, Instant>>,
+}
+
+impl CachedSecrets {
+    pub(crate) fn new(
+        store: Arc<dyn SecretStore>,
+        cache: Arc<dyn SecretCache>,
+        key: Arc<SecretKey>,
+    ) -> Self {
+        Self {
+            store,
+            cache,
+            key,
+            failures: Mutex::default(),
+        }
+    }
+
+    fn available(&self, entry: &str) -> Result<()> {
+        let remembered = self.failures.lock().unwrap().get(entry).copied();
+        ensure!(
+            remembered.is_none_or(|until| until <= Instant::now()),
+            SecretsUnavailable
+        );
+        Ok(())
+    }
+
+    /// Keeps wakes off a store that failed for [`FAILURE_TTL`].
+    fn remember_failure(&self, entry: String) {
+        let now = Instant::now();
+        let mut failures = self.failures.lock().unwrap();
+        failures.retain(|_, until| *until > now);
+        failures.insert(entry, now + FAILURE_TTL);
+    }
+
+    /// A cache that fails or holds an entry that doesn't decrypt is a miss.
+    async fn cached(&self, entry: &str) -> Option<CustomerSecrets> {
+        let found = async {
+            let Some(sealed) = self.cache.get(entry).await? else {
+                return Ok(None);
+            };
+            CustomerSecrets::from_json(&self.key.open(entry, sealed)?).map(Some)
+        };
+        found.await.unwrap_or_else(|error: anyhow::Error| {
+            warn_unavailable(&error);
+            None
+        })
+    }
+
+    /// Written beside the wake, which already has its secrets.
+    fn remember(&self, entry: String, secrets: &CustomerSecrets) {
+        let sealed = match self.key.seal(&entry, secrets.to_json()) {
+            Ok(sealed) => sealed,
+            Err(error) => return warn_unavailable(&error),
+        };
+        let cache = self.cache.clone();
+        tokio::spawn(async move {
+            if let Err(error) = cache.put(&entry, sealed).await {
+                warn_unavailable(&error);
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl SecretResolver for CachedSecrets {
+    async fn resolve(&self, project_id: &str, revision: &[String]) -> Result<CustomerSecrets> {
+        let entry = cache_entry(project_id, revision);
+        self.available(&entry)?;
+        if let Some(secrets) = self.cached(&entry).await {
+            return Ok(secrets);
+        }
+        let read = read(self.store.as_ref(), project_id).await;
+        match &read {
+            Ok(secrets) => self.remember(entry, secrets),
+            Err(_) => self.remember_failure(entry),
+        }
+        read
+    }
+}
+
+/// Reads local development's store at every start, so a written set applies to the next host.
 pub(crate) struct StoredSecrets(pub(crate) Arc<dyn SecretStore>);
 
 #[async_trait]
 impl SecretResolver for StoredSecrets {
-    async fn resolve(&self, project_id: &str) -> Result<CustomerSecrets> {
-        let read = self.0.resolve(project_id).await;
-        read.and_then(CustomerSecrets::deliverable)
-            .map_err(|error| {
-                tracing::warn!(
-                    event = "secret_store_unavailable",
-                    project_id,
-                    error = %format!("{error:#}"),
-                    "project secrets could not be read"
-                );
-                SecretsUnavailable.into()
-            })
+    async fn resolve(&self, project_id: &str, _: &[String]) -> Result<CustomerSecrets> {
+        read(self.0.as_ref(), project_id).await
     }
+}
+
+/// The caller is told only that the store failed; the cause is logged here.
+async fn read(store: &dyn SecretStore, project_id: &str) -> Result<CustomerSecrets> {
+    let read = store.resolve(project_id).await;
+    read.and_then(CustomerSecrets::deliverable)
+        .map_err(|error| {
+            tracing::warn!(
+                event = "secret_store_unavailable",
+                project_id,
+                error = %format!("{error:#}"),
+                "project secrets could not be read"
+            );
+            SecretsUnavailable.into()
+        })
+}
+
+/// Names a project's secret set at `revision`, so a changed set is another entry.
+fn cache_entry(project_id: &str, revision: &[String]) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let revision = serde_json::to_vec(revision).expect("revision is serializable");
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &revision);
+    format!("{project_id}:{}", URL_SAFE_NO_PAD.encode(digest.as_ref()))
+}
+
+fn warn_unavailable(error: &anyhow::Error) {
+    tracing::warn!(
+        event = "secret_cache_unavailable",
+        error = %format!("{error:#}"),
+        "secret cache unavailable; secrets resolved from their store"
+    );
 }
 
 /// A project's secrets: the environment variables its actor code reads.

@@ -163,7 +163,7 @@ paths:
             tags: [Deployments]
             summary: Set a project's secrets
             security: [{ ApiKey: [] }]
-            description: Replaces the environment variables the project's actor code reads. Available when DURABLE_ACTORS_SECRET_STORE is sqlite or postgres; the control plane stores them encrypted. Requires the administrative secret. Actors whose hosts start afterwards receive the new set.
+            description: Replaces the environment variables the project's actor code reads. Available when DURABLE_ACTORS_SECRET_STORE is sqlite or postgres; the control plane stores them encrypted. Requires the administrative secret. Register the deployment with a new secretRefs afterwards so started hosts receive the new set.
             requestBody:
                 required: true
                 content:
@@ -1329,7 +1329,7 @@ components:
                     maxItems: 16
                     default: []
                     items: { type: string, pattern: "^[A-Za-z0-9._-]{1,255}$" }
-                    description: Accepted for compatibility; secrets come from the configured secret store.
+                    description: Revision of the project's secret set. Change it whenever the secrets change; actors that start afterwards receive the new set from the configured secret store.
                 contract:
                     oneOf:
                         - { $ref: "#/components/schemas/PublicActorContract" }
