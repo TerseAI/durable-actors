@@ -139,10 +139,8 @@ class ActorSessionConnection {
         this.bindSocket()
     }
 
-    /**
-     * Waits for the host however long it takes: the host answers once the actor's database is restored, which
-     * takes minutes for a large one, and a host that is gone closes the socket.
-     */
+    // The Rust host answers once the actor's database is restored, however long that takes; it
+    // bounds startup itself and closes the socket when it gives up.
     async attach(actorNames: readonly string[]): Promise<void> {
         this.send({ type: "attach", protocol: 34, actor_names: actorNames })
         await this.attachedPromise

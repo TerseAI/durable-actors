@@ -489,3 +489,89 @@ impl SocketDispatcher for CallDispatcher {
         serde_json::json!({"type": "completed", "result": invocation.method})
     }
 }
+
+#[tokio::test]
+async fn revoking_closes_only_older_sessions_of_the_subject_even_while_busy() -> Result<()> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let issuer = super::super::service::tests::test_issuer()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64;
+    let issued = issuer.issue_session(
+        "test".into(),
+        "ada".into(),
+        now + 300_000,
+        Default::default(),
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let hub = super::super::socket_bus::MemorySocketHub::default();
+    let gateway = test_gateway(&issuer, format!("http://{address}"), &hub)?;
+    let router = gateway.clone().router(Arc::new(BusyBackend));
+    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, router).await
+    }));
+    let mut request = format!("ws://{address}/v1/socket?project=test&actorName=Room&actorId=one")
+        .into_client_request()?;
+    let protocols = format!("durable-actors, {}", issued.token);
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", protocols.parse()?);
+    let actor = crate::actor::ActorKey {
+        project_id: "test".into(),
+        actor_name: "Room".into(),
+        actor_id: "one".into(),
+    };
+    let issued_at_ms = now / 1000 * 1000;
+    let bus = gateway.connections.bus.clone();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
+        socket.send(UpstreamMessage::Text("busy".into())).await?;
+        bus.close_sessions(&actor, Some("bob"), now + 60_000)
+            .await?;
+        bus.close_sessions(&actor, Some("ada"), issued_at_ms)
+            .await?;
+        socket.send(UpstreamMessage::Ping("open".into())).await?;
+        assert_eq!(
+            socket.next().await.transpose()?,
+            Some(UpstreamMessage::Pong("open".into()))
+        );
+        bus.close_sessions(&actor, None, issued_at_ms + 1).await?;
+        assert!(matches!(
+            socket.next().await.transpose()?,
+            Some(UpstreamMessage::Close(Some(frame))) if u16::from(frame.code) == 4004
+        ));
+        anyhow::Ok(())
+    })
+    .await;
+    gateway.connections.stop.cancel();
+    result??;
+    Ok(())
+}
+
+/// Accepts connects and never finishes handling a message.
+struct BusyBackend;
+
+impl SocketBackend for BusyBackend {
+    fn dispatcher(&self, _: Arc<SocketGateway>, _: u64) -> Arc<dyn SocketDispatcher> {
+        Arc::new(BusyBackend)
+    }
+}
+
+#[async_trait::async_trait]
+impl SocketDispatcher for BusyBackend {
+    fn ensure_authority(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn dispatch(
+        &self,
+        _: &crate::sockets::browser::SocketAdmission,
+        invocation: crate::actor::ActorSocketInvocation,
+    ) -> Result<Vec<crate::actor::ActorSocketEffect>> {
+        if let crate::actor::ActorSocketEvent::Message { .. } = invocation.event {
+            std::future::pending::<()>().await;
+        }
+        Ok(vec![])
+    }
+}

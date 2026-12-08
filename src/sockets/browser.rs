@@ -44,6 +44,7 @@ impl From<SocketTicket> for SocketAdmission {
 pub(crate) struct SocketSession {
     pub token: String,
     pub subject: String,
+    pub issued_at: i64,
     pub expires_at_ms: i64,
     pub verifier: SessionVerifier,
 }
@@ -51,6 +52,7 @@ pub(crate) struct SocketSession {
 pub(crate) const SESSION_EXPIRED: u16 = 4101;
 pub(crate) const SESSION_CHANGED: u16 = 4102;
 pub(crate) const SESSION_REJECTED: u16 = 4003;
+pub(crate) const SESSION_REVOKED: u16 = 4004;
 
 #[async_trait]
 pub(crate) trait SocketDispatcher: Send + Sync {
@@ -129,6 +131,16 @@ pub(crate) async fn run(
         .await;
         return;
     }
+    let revocation = match &session {
+        Some(session) => {
+            let (subject, issued_at) = (session.subject.clone(), session.issued_at);
+            state
+                .registry
+                .admit_session(&admission.actor, &connection.id, subject, issued_at)
+                .await
+        }
+        None => CancellationToken::new(),
+    };
     state.events.record(SocketEvent::Opened {
         actor: admission.actor.clone(),
         connection_id: connection.id.clone(),
@@ -145,6 +157,7 @@ pub(crate) async fn run(
         handler: None,
         traffic: Traffic::default(),
         opened: Instant::now(),
+        revocation,
     };
     session.start(ActorSocketEvent::Connect {
         connection: session.connection.clone(),
@@ -167,6 +180,7 @@ struct Session {
     handler: Option<JoinHandle<Handled>>,
     traffic: Traffic,
     opened: Instant,
+    revocation: CancellationToken,
 }
 
 /// Messages and method calls run one at a time, in the order the socket received them.
@@ -200,6 +214,7 @@ impl Session {
             tokio::select! {
                 biased;
                 _ = self.state.stop.cancelled() => return Err(Closed::new(1012, "socket gateway stopping")),
+                _ = self.revocation.cancelled() => return Err(Closed::new(SESSION_REVOKED, "session revoked")),
                 _ = expiry(expires_at_ms) => return Err(Closed::new(SESSION_EXPIRED, "session expired")),
                 result = async { self.handler.as_mut().unwrap().await }, if self.handler.is_some() => {
                     self.handler.take();

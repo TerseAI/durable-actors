@@ -50,6 +50,10 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
         )
         .route("/v1/projects/{project_id}/sessions", post(issue_session))
         .route(
+            "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/revoke-sessions",
+            post(revoke_sessions),
+        )
+        .route(
             "/v1/projects/{project_id}/deployment",
             put(register_deployment)
                 .get(get_deployment)
@@ -205,6 +209,35 @@ struct IssueSessionRequest {
     actor_name: Option<String>,
     actor_id: Option<String>,
     metadata: Option<serde_json::Value>,
+}
+
+async fn revoke_sessions(
+    State(state): State<PublicApiState>,
+    Path(path): Path<ActorPath>,
+    headers: HeaderMap,
+    request: Result<Json<RevokeSessionsRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    authorized_admin(&state.admin, &headers)?;
+    let actor = path.into_actor();
+    actor.validate().map_err(ApiError::bad_request)?;
+    let Json(RevokeSessionsRequest { subject }) = request.map_err(ApiError::json)?;
+    if subject.as_deref() == Some("") {
+        return Err(ApiError::bad_request("subject must not be empty"));
+    }
+    let revoked_before_ms = state
+        .invocations
+        .revoke_sessions(&actor, subject.as_deref())
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(
+        serde_json::json!({ "revokedBeforeMs": revoked_before_ms }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeSessionsRequest {
+    subject: Option<String>,
 }
 
 async fn find_websocket(

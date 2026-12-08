@@ -13,7 +13,6 @@ use tracing::{error, info};
 
 use crate::{
     actor::{ActorExecutorConnection, ActorExecutorListener},
-    bucket::RAPID_OPERATION_TIMEOUT,
     bundle::ActorRuntime,
     clock::SystemClock,
     control_plane::{ActorJwtVerifier, ActorTokenPurpose, ControlPlaneClient},
@@ -37,10 +36,8 @@ const PARK_BUDGET: Duration = Duration::from_secs(10);
 /// else can do once the VM stops: a 10 GB database at 32 MiB/s, the slowest rate a transfer is
 /// allowed.
 const IDLE_BASE_UPLOAD: Duration = Duration::from_secs(300);
-/// How long the executor waits for its host to attach. Falling back from Rapid can
-/// spend two operation timeouts before Standard starts: the failed open, then
-/// deleting the replicas that did open.
-const EXECUTOR_STARTUP_TIMEOUT: Duration = RAPID_OPERATION_TIMEOUT.saturating_mul(3);
+/// How long the executor may take to load the actor's code.
+const EXECUTOR_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]

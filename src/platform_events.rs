@@ -17,6 +17,7 @@ pub(crate) mod deployments;
 pub(crate) mod feedback;
 pub(crate) mod lifecycle;
 pub(crate) mod sandboxes;
+pub(crate) mod sessions;
 pub(crate) mod sockets;
 
 /// An event observers read from the analytics store and the live feed.

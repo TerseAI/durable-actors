@@ -64,20 +64,22 @@ pub(crate) fn supported(files: &[LtxFile]) -> Result<bool> {
 }
 
 /// The files a sequential restore would apply: from `base`, each step the file that reaches
-/// furthest without passing `txid`.
-fn plan(base: Option<u64>, mut files: Vec<LtxFile>, txid: u64) -> Result<Vec<LtxFile>> {
+/// furthest without passing `txid`. Files are read in order of their first transaction once: a
+/// file a step passed over ends at or before the file it chose, so no later step can use it, and
+/// it is dropped there.
+fn plan(base: Option<u64>, files: Vec<LtxFile>, txid: u64) -> Result<Vec<LtxFile>> {
     let mut end = base.unwrap_or(0);
     ensure!(end <= txid, "base is newer than the restore target");
+    let mut files: Vec<LtxFile> = files.into_iter().filter(|ltx| ltx.last <= txid).collect();
+    files.sort_unstable_by_key(|ltx| ltx.first);
+    let mut files = files.into_iter().peekable();
     let mut plan = Vec::new();
     while end < txid {
         let next = end + 1;
-        let (index, _) = files
-            .iter()
-            .enumerate()
-            .filter(|(_, ltx)| ltx.first <= next && ltx.last > end && ltx.last <= txid)
-            .max_by_key(|(_, ltx)| (ltx.last, ltx.level))
+        let ltx = std::iter::from_fn(|| files.next_if(|ltx| ltx.first <= next))
+            .filter(|ltx| ltx.last > end)
+            .max_by_key(|ltx| (ltx.last, ltx.level))
             .with_context(|| format!("LTX files have a gap after transaction {end}"))?;
-        let ltx = files.remove(index);
         ensure!(
             end > 0 || ltx.first == 1,
             "LTX files start without a full copy"

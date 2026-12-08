@@ -136,6 +136,31 @@ class SocketProxy<Actors extends Record<string, ProxyActor>> {
         if (!response.ok) throw new Error(`Actor session could not be issued (HTTP ${response.status})`)
         return actorSession(await response.json(), this.projectId, this.origin)
     }
+
+    /**
+     * Closes a user's open sockets on one actor with code 4004, or every user's when `subject` is
+     * omitted. Needs the administrative secret. Sessions already issued stay valid until they expire.
+     */
+    async revokeSessions(revocation: {
+        actorName: keyof Actors & string
+        actorId: string
+        subject?: string
+    }): Promise<{ revokedBeforeMs: number }> {
+        const actorName = validateActorComponent("actor name", revocation.actorName)
+        const actorId = validateActorComponent("actor ID", revocation.actorId)
+        const response = await this.fetchRequest(
+            `${this.origin}${projectActorPath(this.projectId, actorName, actorId)}/revoke-sessions`,
+            {
+                method: "POST",
+                redirect: "manual",
+                headers: { ...authorizationHeaders(this.apiKey), "content-type": "application/json" },
+                body: JSON.stringify({ subject: revocation.subject }),
+                signal: AbortSignal.timeout(this.setupTimeoutMs)
+            }
+        )
+        if (!response.ok) throw new Error(`Actor sessions could not be revoked (HTTP ${response.status})`)
+        return response.json()
+    }
 }
 
 function proxySettings(options: SocketProxyOptions) {
