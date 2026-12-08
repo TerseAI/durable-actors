@@ -21,7 +21,7 @@ use super::{
     code_snapshots::{self, Code, CodeSnapshots},
     config::AgentConfig,
     disks::{self, EmptyDisks},
-    jail::{Jail, Limits},
+    jail::{IDLE_CPU_WEIGHT, Jail, Limits, cpu_weight},
     logs::{ExitNote, LogSource, relay_console, relay_host_logs},
     page_faults::{GuestMemory, Loading, Stop},
     parked::ParkedDatabases,
@@ -79,6 +79,7 @@ struct State {
     /// ports, so the control plane never reuses a connection pooled to the stopped one.
     free_slots: VecDeque<u32>,
     used_mib: u64,
+    reserved_cpu_millis: u64,
     draining: bool,
     /// The drain the control plane asked for, which it can call off.
     drain: Option<tokio::task::JoinHandle<()>>,
@@ -95,6 +96,8 @@ struct WarmVmm {
 struct Vm {
     slot: u32,
     shape: VmShape,
+    /// Its actor's CPU request, which the node reserves.
+    cpu_millis: u32,
     actor: ActorKey,
     jail: Jail,
     /// `None` while the VM is still starting.
@@ -195,6 +198,8 @@ impl Vms {
             used_mib: state.used_mib,
             held_mib: vm_held_mib.values().sum(),
             vm_held_mib,
+            cpu_millis: self.config.cpu_millis,
+            reserved_cpu_millis: state.reserved_cpu_millis,
             vms: state.vms.keys().cloned().collect(),
             draining: state.draining,
             disk_short: self.disk_short(),
@@ -448,6 +453,12 @@ impl Vms {
         if self.full(&state, shape) {
             return Err(CreateError::Unavailable("the node's VM memory is full"));
         }
+        let cpu_millis = request.resources.cpu_millis;
+        if state.reserved_cpu_millis + u64::from(cpu_millis) > self.config.cpu_millis {
+            return Err(CreateError::Unavailable(
+                "the node's VM CPU is all reserved",
+            ));
+        }
         if self.disk_short() {
             return Err(CreateError::Unavailable("the node's disk is nearly full"));
         }
@@ -460,11 +471,13 @@ impl Vms {
                 .ok_or(CreateError::Unavailable("the node has no free VM slot"))?,
         };
         state.used_mib += u64::from(shape.memory_mib);
+        state.reserved_cpu_millis += u64::from(cpu_millis);
         state.vms.insert(
             request.name.clone(),
             Vm {
                 slot,
                 shape,
+                cpu_millis,
                 actor: request.actor.clone(),
                 jail: Jail::placeholder(&self.config.jails(), &jail_id(slot), slot),
                 vmm: None,
@@ -546,6 +559,7 @@ impl Vms {
         let token = token();
         let prepared = marks.lap();
         let limits = Limits {
+            cpu_weight: cpu_weight(request.resources.cpu_millis),
             cpu_millis: request.resources.cpu_limit_millis,
             memory_mib: shape.memory_mib + VMM_OVERHEAD_MIB,
         };
@@ -616,6 +630,7 @@ impl Vms {
     async fn warm_vmm(&self, slot: u32) -> Result<WarmVmm> {
         let jail = Jail::create(&self.config.jails(), &jail_id(slot), slot).await?;
         let limits = Limits {
+            cpu_weight: IDLE_CPU_WEIGHT,
             cpu_millis: None,
             memory_mib: VMM_OVERHEAD_MIB,
         };
@@ -886,6 +901,9 @@ impl Vms {
         state.used_mib = state
             .used_mib
             .saturating_sub(u64::from(vm.shape.memory_mib));
+        state.reserved_cpu_millis = state
+            .reserved_cpu_millis
+            .saturating_sub(u64::from(vm.cpu_millis));
         state.free_slots.push_back(vm.slot);
     }
 

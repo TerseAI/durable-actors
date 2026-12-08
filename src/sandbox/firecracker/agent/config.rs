@@ -23,6 +23,8 @@ pub(super) struct AgentConfig {
     pub directory: PathBuf,
     /// Memory VMs may hold in all, counted at each VM's full size.
     pub memory_mib: u64,
+    /// CPU the CPU requests of VMs may add up to.
+    pub cpu_millis: u64,
     /// VM slots, each with its own network namespace.
     pub slots: u32,
     pub restore_concurrency: usize,
@@ -169,6 +171,10 @@ impl AgentConfig {
             pod_ip: var("FC_AGENT_POD_IP")?,
             directory: or("FC_AGENT_DIR", "/var/lib/fc-agent").into(),
             memory_mib: or("FC_AGENT_MEMORY_MIB", "16384").parse()?,
+            cpu_millis: match std::env::var("FC_AGENT_CPU_MILLIS") {
+                Ok(millis) => millis.parse()?,
+                Err(_) => u64::from(online_cpus()?) * 1000,
+            },
             slots: slots(&or("FC_AGENT_SLOTS", "256"))?,
             restore_concurrency: or("FC_AGENT_RESTORE_CONCURRENCY", "128").parse()?,
             warm_vmms: or("FC_AGENT_WARM_VMMS", "128").parse()?,
@@ -361,7 +367,11 @@ fn slots(slots: &str) -> Result<u32> {
 
 /// Firecracker runs at most 32 vCPUs in a VM.
 fn node_vcpus() -> Result<u32> {
-    Ok((std::thread::available_parallelism()?.get() as u32).min(32))
+    Ok(online_cpus()?.min(32))
+}
+
+fn online_cpus() -> Result<u32> {
+    Ok(std::thread::available_parallelism()?.get() as u32)
 }
 
 #[cfg(test)]

@@ -42,6 +42,48 @@ fn doubles_the_nodes_at_three_quarters_used() {
     assert_eq!(fleet.step(LIMITS, Duration::ZERO), Step::Hold);
 }
 
+fn reserving(node: &str, used_mib: u64, reserved_cpu_millis: u64) -> (String, Inventory) {
+    let (address, inventory) = agent(node, used_mib, 3);
+    let inventory = Inventory {
+        cpu_millis: 16000,
+        reserved_cpu_millis,
+        ..inventory
+    };
+    (address, inventory)
+}
+
+#[test]
+fn grows_at_three_quarters_of_memory_or_of_reserved_cpu() {
+    let cpu = [reserving("a", 100, 12000), reserving("b", 100, 12000)];
+    assert_eq!(observed(cpu, 2).step(LIMITS, Duration::ZERO), Step::Grow(4));
+    let memory = [reserving("a", 800, 0), reserving("b", 700, 0)];
+    assert_eq!(
+        observed(memory, 2).step(LIMITS, Duration::ZERO),
+        Step::Grow(4)
+    );
+    let neither = [reserving("a", 700, 11000), reserving("b", 700, 11000)];
+    assert_eq!(
+        observed(neither, 2).step(LIMITS, Duration::ZERO),
+        Step::Hold
+    );
+}
+
+#[test]
+fn keeps_a_node_whose_reserved_cpu_one_fewer_could_not_hold() {
+    let quiet = [
+        reserving("a", 100, 8000),
+        reserving("b", 100, 8000),
+        reserving("c", 100, 0),
+    ];
+    assert!(!observed(quiet, 3).low(LIMITS));
+    let idle = [
+        reserving("a", 100, 1000),
+        reserving("b", 100, 0),
+        reserving("c", 100, 0),
+    ];
+    assert!(observed(idle, 3).low(LIMITS));
+}
+
 #[test]
 fn does_not_grow_again_while_nodes_boot() {
     let fleet = observed([agent("a", 900, 3), agent("b", 900, 3)], 4);

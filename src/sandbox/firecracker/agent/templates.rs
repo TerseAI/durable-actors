@@ -16,7 +16,7 @@ use super::{
     code_disk,
     config::{AgentConfig, IoLimits, Limit},
     disks,
-    jail::{Jail, Limits},
+    jail::{IDLE_CPU_WEIGHT, Jail, Limits},
     memory::copy_sparse,
 };
 use crate::sandbox::firecracker::shape::VmShape;
@@ -108,6 +108,7 @@ async fn build(config: &AgentConfig, shape: VmShape) -> Result<PathBuf> {
 async fn boot_and_snapshot(config: &AgentConfig, shape: VmShape, jail: &Jail) -> Result<()> {
     link_images(config, jail, &code_disk::empty(config)).await?;
     let limits = Limits {
+        cpu_weight: IDLE_CPU_WEIGHT,
         cpu_millis: None,
         memory_mib: shape.memory_mib + 256,
     };

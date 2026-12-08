@@ -34,6 +34,8 @@ fn log(config: &AgentConfig, inventory: &Inventory) -> Result<()> {
         memory_mib = inventory.memory_mib,
         used_mib = inventory.used_mib,
         held_mib = inventory.held_mib,
+        cpu_millis = inventory.cpu_millis,
+        reserved_cpu_millis = inventory.reserved_cpu_millis,
         vm_held_mib = %serde_json::to_string(&inventory.vm_held_mib)?,
         vms = inventory.vms.len(),
         free_slots = (config.slots as usize).saturating_sub(inventory.vms.len()),

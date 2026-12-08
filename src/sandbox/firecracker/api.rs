@@ -39,6 +39,12 @@ pub(crate) struct Inventory {
     pub held_mib: u64,
     #[serde(default)]
     pub vm_held_mib: HashMap<String, u64>,
+    /// CPU the node gives VMs' requests, and how much of it running VMs request. 0 from an agent
+    /// that does not say, which is placed by memory alone.
+    #[serde(default)]
+    pub cpu_millis: u64,
+    #[serde(default)]
+    pub reserved_cpu_millis: u64,
     pub vms: Vec<String>,
     /// A draining agent starts no VMs, so its node can be removed once its VMs are gone.
     #[serde(default)]
@@ -49,10 +55,22 @@ pub(crate) struct Inventory {
 }
 
 impl Inventory {
+    /// Whether the node takes a VM of `memory_mib` that requests `cpu_millis`.
+    pub fn fits(&self, memory_mib: u64, cpu_millis: u64) -> bool {
+        self.free_mib() >= memory_mib && self.free_cpu_millis() >= cpu_millis
+    }
+
     pub fn free_mib(&self) -> u64 {
         match self.draining || self.disk_short {
             true => 0,
             false => self.memory_mib.saturating_sub(self.used_mib),
+        }
+    }
+
+    pub fn free_cpu_millis(&self) -> u64 {
+        match self.cpu_millis {
+            0 => u64::MAX,
+            cpu_millis => cpu_millis.saturating_sub(self.reserved_cpu_millis),
         }
     }
 

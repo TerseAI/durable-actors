@@ -47,10 +47,22 @@ pub(super) struct Jail {
     uid: u32,
 }
 
-/// CPU and memory caps of the VM's process, beside the guest's own.
+/// CPU and memory caps of the VM's process, beside the guest's own, and its share of a busy node.
 pub(super) struct Limits {
+    pub cpu_weight: u32,
     pub cpu_millis: Option<u32>,
     pub memory_mib: u32,
+}
+
+/// The least `cpu.weight`: a VM that builds a snapshot, or waits for an actor, yields the CPU to
+/// actors' VMs.
+pub(super) const IDLE_CPU_WEIGHT: u32 = 1;
+const MAX_CPU_WEIGHT: u32 = 10_000;
+
+/// A VM's share of a busy node's CPU against the other VMs: one weight per milli its actor
+/// requests, so equal requests get equal shares and one of 1000m four times one of 250m.
+pub(super) fn cpu_weight(request_millis: u32) -> u32 {
+    request_millis.clamp(IDLE_CPU_WEIGHT, MAX_CPU_WEIGHT)
 }
 
 impl Jail {
@@ -270,17 +282,14 @@ impl Jail {
         slot_cgroup(&self.id)
     }
 
-    /// Caps the slot's cgroup to this VM's size.
+    /// Caps the slot's cgroup to this VM's size and weighs its CPU share.
     pub async fn limit(&self, limits: &Limits) -> Result<()> {
         let cgroup = self.cgroup();
         tokio::fs::create_dir_all(&cgroup).await?;
         let memory = u64::from(limits.memory_mib) << 20;
         tokio::fs::write(cgroup.join("memory.max"), memory.to_string()).await?;
-        let cpu = match limits.cpu_millis {
-            Some(millis) => format!("{} 100000", millis * 100),
-            None => "max 100000".into(),
-        };
-        tokio::fs::write(cgroup.join("cpu.max"), cpu).await?;
+        tokio::fs::write(cgroup.join("cpu.max"), cpu_max(limits.cpu_millis)).await?;
+        tokio::fs::write(cgroup.join("cpu.weight"), limits.cpu_weight.to_string()).await?;
         Ok(())
     }
 
@@ -296,6 +305,15 @@ impl Jail {
             .ancestors()
             .nth(3)
             .expect("a jail root is <base>/firecracker/<id>/root")
+    }
+}
+
+/// The cgroup's `cpu.max`: `millis` of CPU time in each 100 ms period, across all the process's
+/// threads, vCPUs and Firecracker's own.
+pub(super) fn cpu_max(millis: Option<u32>) -> String {
+    match millis {
+        Some(millis) => format!("{} 100000", millis * 100),
+        None => "max 100000".into(),
     }
 }
 

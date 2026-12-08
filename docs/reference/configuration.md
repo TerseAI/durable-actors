@@ -257,6 +257,20 @@ Subscribers must ignore the types and fields they do not know.
 
 The pool manager reports kills, and only for Kubernetes sandboxes. When it restarts it publishes the kills it still sees again under their original `eventId`, so subscribers must skip the IDs they have handled. The control plane that serves the MCP request publishes its feedback. Publishing is best effort: a failed publication, a process that exits, or a kill whose actor takes over two seconds to read can lose an event.
 
+## Firecracker VM sizes
+
+An actor's Firecracker microVM has the actor's memory limit plus 128 MiB for the guest, rounded up to 128 MiB, and is placed at that full size: a node takes VMs while their sizes fit in `FC_AGENT_MEMORY_MIB`. With a CPU limit (`cpuLimitMillis` in `@Compute`) the VM has that many vCPUs rounded up, and its process may use the limit's CPU time in each 100 ms period across all of its threads. Without one it has `FC_AGENT_UNCAPPED_VCPUS` vCPUs and no quota, and uses whatever CPU the node has free.
+
+An actor's CPU request (`cpuMillis` in `@Compute`, or `DURABLE_ACTORS_HOST_CPU_MILLIS` for an actor that sets none) is reserved: a node takes a VM only while the requests of its VMs fit in `FC_AGENT_CPU_MILLIS`, and when the node's CPU is busy each VM gets a share in proportion to its request. Snapshot builds get the smallest share.
+
+The pool manager adds nodes when VMs take three quarters of the nodes' memory or of their CPU for requests, and gives up a node when one fewer would still be less than 35% full of both for 15 minutes.
+
+| Variable                  | Default                 | Description                                                                                              |
+| ------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------- |
+| `FC_AGENT_MEMORY_MIB`     | `16384`                 | Guest memory the node gives VMs, which their full sizes add up to at most. Set it to the huge-page pool. |
+| `FC_AGENT_CPU_MILLIS`     | The node's CPUs × 1000  | CPU the requests of the node's VMs add up to at most.                                                    |
+| `FC_AGENT_UNCAPPED_VCPUS` | The node's CPUs, ≤ 32   | vCPUs of a VM whose actor has no CPU limit.                                                              |
+
 ## Firecracker scratch disks
 
 Actor code in a Firecracker microVM can write files to `/scratch`, a 10 GiB disk that is erased whenever the actor's VM stops, idle or not, so it is empty on every wake. Actors in GKE Sandbox pods and Modal sandboxes have no `/scratch`.

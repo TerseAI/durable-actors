@@ -78,6 +78,22 @@ async fn only_a_reply_with_code_may_be_large() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_vms_cpu_share_follows_its_request_and_one_without_gets_the_least() {
+    assert_eq!(cpu_weight(0), IDLE_CPU_WEIGHT);
+    assert_eq!(cpu_weight(125), 125);
+    assert_eq!(cpu_weight(1000), 4 * cpu_weight(250));
+    assert_eq!(cpu_weight(4000), 4000);
+    assert_eq!(cpu_weight(64_000), 10_000);
+}
+
+#[test]
+fn a_cpu_limit_is_a_quota_of_each_100_ms_for_all_the_vms_threads() {
+    assert_eq!(cpu_max(Some(125)), "12500 100000");
+    assert_eq!(cpu_max(Some(4000)), "400000 100000");
+    assert_eq!(cpu_max(None), "max 100000");
+}
+
 #[cfg(target_os = "linux")]
 mod sockets {
     use std::os::unix::fs::{MetadataExt, symlink};

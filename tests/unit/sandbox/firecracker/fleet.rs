@@ -21,6 +21,29 @@ fn an_inventory_without_held_memory_parses() -> serde_json::Result<()> {
     Ok(())
 }
 
+fn size(memory_mib: u64, cpu_millis: u64) -> Size {
+    Size {
+        memory_mib,
+        cpu_millis,
+    }
+}
+
+#[test]
+fn an_agent_without_cpu_for_a_vms_request_gets_no_vm() {
+    let reserved = |reserved_cpu_millis| Inventory {
+        cpu_millis: 16000,
+        reserved_cpu_millis,
+        ..agent("node-a", 1000, 0)
+    };
+    let agents = HashMap::from([
+        ("a:7200".to_owned(), reserved(15800)),
+        ("b:7200".to_owned(), reserved(15750)),
+        ("c:7200".to_owned(), agent("node-c", 1000, 500)),
+    ]);
+    assert_eq!(order(&agents, None, size(384, 250)), ["b:7200", "c:7200"]);
+    assert_eq!(order(&agents, None, size(384, 200)).len(), 3);
+}
+
 #[test]
 fn a_draining_or_leaving_agent_gets_no_vm_but_stays_in_the_fleet() {
     let draining = Inventory {
@@ -35,7 +58,7 @@ fn a_draining_or_leaving_agent_gets_no_vm_but_stays_in_the_fleet() {
             agent("node-c", 1000, 900).leaving(false),
         ),
     ]);
-    assert_eq!(order(&agents, Some("node-a"), 100), ["c:7200"]);
+    assert_eq!(order(&agents, Some("node-a"), size(100, 0)), ["c:7200"]);
     assert_eq!(agents.len(), 3);
 }
 
@@ -45,7 +68,10 @@ fn the_actors_last_node_comes_first_when_it_has_room() {
         ("a:7200".to_owned(), agent("node-a", 1000, 900)),
         ("b:7200".to_owned(), agent("node-b", 1000, 0)),
     ]);
-    assert_eq!(order(&agents, Some("node-a"), 100), ["a:7200", "b:7200"]);
+    assert_eq!(
+        order(&agents, Some("node-a"), size(100, 0)),
+        ["a:7200", "b:7200"]
+    );
 }
 
 #[test]
@@ -55,7 +81,10 @@ fn full_agents_are_skipped_and_the_emptiest_leads() {
         ("b:7200".to_owned(), agent("node-b", 1000, 500)),
         ("c:7200".to_owned(), agent("node-c", 1000, 100)),
     ]);
-    assert_eq!(order(&agents, Some("node-a"), 384), ["c:7200", "b:7200"]);
+    assert_eq!(
+        order(&agents, Some("node-a"), size(384, 0)),
+        ["c:7200", "b:7200"]
+    );
 }
 
 #[test]
@@ -128,5 +157,5 @@ fn an_agent_short_of_disk_gets_no_vm() {
         ("a:7200".to_owned(), short),
         ("b:7200".to_owned(), agent("node-b", 1000, 900)),
     ]);
-    assert_eq!(order(&agents, Some("node-a"), 100), ["b:7200"]);
+    assert_eq!(order(&agents, Some("node-a"), size(100, 0)), ["b:7200"]);
 }

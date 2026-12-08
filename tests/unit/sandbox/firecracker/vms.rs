@@ -102,6 +102,7 @@ fn config() -> AgentConfig {
         pod_ip: "10.0.0.7".into(),
         directory: "/var/lib/fc-agent".into(),
         memory_mib: 16384,
+        cpu_millis: 16000,
         slots: 4,
         restore_concurrency: 1,
         warm_vmms: 0,
@@ -306,6 +307,32 @@ async fn a_node_takes_vms_up_to_its_memory_at_their_full_size() -> Result<()> {
         Some("the node's VM memory is full")
     );
     assert_eq!(vms.inventory().free_mib(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_reserves_its_vms_cpu_requests_until_they_stop() -> Result<()> {
+    let config = AgentConfig {
+        cpu_millis: 500,
+        slots: 8,
+        ..config()
+    };
+    let vms = Vms::new(Arc::new(config), Telemetry::connect(None, "node-a").await?);
+    let shape = vms.shape(&Default::default());
+    for name in ["do-actor-one", "do-actor-two"] {
+        vms.reserve(&request(name), shape)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
+    let refused = vms.reserve(&request("do-actor-three"), shape).err();
+    assert_eq!(
+        refused.map(|error| error.to_string()).as_deref(),
+        Some("the node's VM CPU is all reserved")
+    );
+    assert_eq!(vms.inventory().reserved_cpu_millis, 500);
+
+    vms.abandon("do-actor-one").await;
+    assert_eq!(vms.inventory().reserved_cpu_millis, 250);
+    assert!(vms.reserve(&request("do-actor-three"), shape).is_ok());
     Ok(())
 }
 

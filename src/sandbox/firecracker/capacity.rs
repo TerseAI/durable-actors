@@ -1,6 +1,6 @@
-//! Sizes the Firecracker node pool to the VM memory in use. At three quarters used it doubles the
-//! nodes; when one fewer would stay mostly empty for a while, it drains the emptiest node and gives
-//! it up once its VMs are gone.
+//! Sizes the Firecracker node pool to the VM memory in use and the CPU VMs' requests reserve. At
+//! three quarters of either it doubles the nodes; when one fewer would stay mostly empty of both
+//! for a while, it drains the emptiest node and gives it up once its VMs are gone.
 
 use std::{
     collections::HashMap,
@@ -171,7 +171,9 @@ impl Capacity {
 }
 
 fn report(observed: &Observed, step: &Step) {
-    let (memory_mib, used_mib) = (observed.memory_mib(), observed.used_mib());
+    let share = |given: u64, taken: u64| taken as f64 / given.max(1) as f64;
+    let (memory_mib, used_mib) = observed.total(Measure::Memory);
+    let (cpu_millis, reserved_cpu_millis) = observed.total(Measure::Cpu);
     tracing::info!(
         event = "firecracker_capacity",
         ready_nodes = observed.agents.len(),
@@ -179,9 +181,38 @@ fn report(observed: &Observed, step: &Step) {
         memory_mib,
         used_mib,
         held_mib = observed.held_mib(),
-        utilization = used_mib as f64 / memory_mib.max(1) as f64,
+        utilization = share(memory_mib, used_mib),
+        cpu_millis,
+        reserved_cpu_millis,
+        cpu_utilization = share(cpu_millis, reserved_cpu_millis),
         action = step.action(),
     );
+}
+
+/// What the pool is sized by: the memory each node gives VMs at their full size, and the CPU it
+/// gives their requests.
+#[derive(Clone, Copy)]
+enum Measure {
+    Memory,
+    Cpu,
+}
+
+const MEASURES: [Measure; 2] = [Measure::Memory, Measure::Cpu];
+
+impl Measure {
+    fn given(self, agent: &Inventory) -> u64 {
+        match self {
+            Self::Memory => agent.memory_mib,
+            Self::Cpu => agent.cpu_millis,
+        }
+    }
+
+    fn taken(self, agent: &Inventory) -> u64 {
+        match self {
+            Self::Memory => agent.used_mib,
+            Self::Cpu => agent.reserved_cpu_millis,
+        }
+    }
 }
 
 /// What one pass sees: every answering agent by address, the nodes asked for, and the agent being
@@ -221,24 +252,34 @@ impl Observed {
 
     /// One fewer node would still be mostly empty, and none is booting or draining.
     pub fn low(&self, limits: Limits) -> bool {
-        let one_fewer_mib = self.serving_mib().saturating_sub(self.node_mib());
         self.draining.is_none()
             && self.booting() == 0
             && self.replicas > limits.min_nodes
             && self.serving().count() > 1
-            && self.used_mib() * 100 < one_fewer_mib * LOW_BELOW_PERCENT
+            && MEASURES.into_iter().all(|measure| self.low_in(measure))
+    }
+
+    fn low_in(&self, measure: Measure) -> bool {
+        let one_fewer = self.serving_given(measure) - self.node_given(measure);
+        let taken = self.total(measure).1;
+        taken == 0 || taken * 100 < one_fewer * LOW_BELOW_PERCENT
     }
 
     /// Counts booting nodes as capacity, so one burst doubles the nodes once.
     fn grown(&self, limits: Limits) -> Option<u32> {
-        let expected_mib = self.serving_mib() + self.node_mib() * u64::from(self.booting());
-        let full = expected_mib > 0 && self.used_mib() * 100 >= expected_mib * GROW_AT_PERCENT;
+        let full = MEASURES.into_iter().any(|measure| self.full_in(measure));
         let wanted = match full {
             true => self.replicas + self.serving().count() as u32,
             false => self.replicas,
         }
         .clamp(limits.min_nodes, limits.max_nodes);
         (wanted > self.replicas).then_some(wanted)
+    }
+
+    fn full_in(&self, measure: Measure) -> bool {
+        let booting = self.node_given(measure) * u64::from(self.booting());
+        let expected = self.serving_given(measure) + booting;
+        expected > 0 && self.total(measure).1 * 100 >= expected * GROW_AT_PERCENT
     }
 
     /// A node already given up stays listed until the cluster removes it, and isn't given up twice.
@@ -265,24 +306,24 @@ impl Observed {
             .filter(|(agent, _)| self.draining.as_ref() != Some(*agent))
     }
 
-    fn serving_mib(&self) -> u64 {
-        self.serving().map(|(_, agent)| agent.memory_mib).sum()
+    fn serving_given(&self, measure: Measure) -> u64 {
+        self.serving().map(|(_, agent)| measure.given(agent)).sum()
     }
 
-    fn node_mib(&self) -> u64 {
-        self.serving_mib() / (self.serving().count() as u64).max(1)
+    fn node_given(&self, measure: Measure) -> u64 {
+        self.serving_given(measure) / (self.serving().count() as u64).max(1)
     }
 
     fn booting(&self) -> u32 {
         self.replicas.saturating_sub(self.agents.len() as u32)
     }
 
-    fn memory_mib(&self) -> u64 {
-        self.agents.values().map(|agent| agent.memory_mib).sum()
-    }
-
-    fn used_mib(&self) -> u64 {
-        self.agents.values().map(|agent| agent.used_mib).sum()
+    /// What every node gives and what VMs take of it, draining nodes included.
+    fn total(&self, measure: Measure) -> (u64, u64) {
+        let sum = |of: fn(Measure, &Inventory) -> u64| {
+            self.agents.values().map(|agent| of(measure, agent)).sum()
+        };
+        (sum(Measure::given), sum(Measure::taken))
     }
 
     fn held_mib(&self) -> u64 {

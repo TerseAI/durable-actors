@@ -72,7 +72,7 @@ pub(crate) struct Fleet {
 
 type Agents = Arc<HashMap<String, Agent>>;
 
-/// Each agent's free memory from the last survey, less the VMs placed since, so a burst costs one
+/// Each agent's free memory and CPU from the last survey, less the VMs placed since, so a burst costs one
 /// survey of the fleet rather than one per VM.
 #[derive(Default)]
 struct FleetView {
@@ -115,23 +115,19 @@ impl Fleet {
         }
     }
 
-    /// Agents that can fit `memory_mib`: the one on `node` first, then the emptiest. A stale view
-    /// is used while it is surveyed again in the background; a placement waits for the survey only
+    /// Agents that can fit `size`: the one on `node` first, then the emptiest. A stale view is
+    /// used while it is surveyed again in the background; a placement waits for the survey only
     /// when there is no view yet or the stale one has no room.
-    async fn candidates(
-        self: &Arc<Self>,
-        node: Option<&str>,
-        memory_mib: u64,
-    ) -> Result<Vec<String>> {
+    async fn candidates(self: &Arc<Self>, node: Option<&str>, size: Size) -> Result<Vec<String>> {
         let surveyed = self.view.lock().unwrap().surveyed;
         let stale = surveyed.is_none_or(|surveyed| surveyed.elapsed() > SURVEY_INTERVAL);
-        let fits = self.fits(node, memory_mib);
+        let fits = self.fits(node, size);
         if !stale {
             return Ok(fits);
         }
         if fits.is_empty() {
             self.refresh(surveyed).await?;
-            return Ok(self.fits(node, memory_mib));
+            return Ok(self.fits(node, size));
         }
         let fleet = self.clone();
         tokio::spawn(async move {
@@ -142,8 +138,8 @@ impl Fleet {
         Ok(fits)
     }
 
-    fn fits(&self, node: Option<&str>, memory_mib: u64) -> Vec<String> {
-        order(&self.view.lock().unwrap().agents, node, memory_mib)
+    fn fits(&self, node: Option<&str>, size: Size) -> Vec<String> {
+        order(&self.view.lock().unwrap().agents, node, size)
     }
 
     /// Surveys the fleet unless another survey replaced the view `seen` since.
@@ -187,12 +183,13 @@ impl Fleet {
             .collect())
     }
 
-    fn placed(&self, agent: &str, memory_mib: u64, full: bool) {
+    fn placed(&self, agent: &str, size: Size, full: bool) {
         if let Some(inventory) = self.view.lock().unwrap().agents.get_mut(agent) {
             inventory.used_mib = match full {
                 true => inventory.memory_mib,
-                false => inventory.used_mib + memory_mib,
+                false => inventory.used_mib + size.memory_mib,
             };
+            inventory.reserved_cpu_millis += size.cpu_millis;
         }
     }
 
@@ -415,7 +412,7 @@ impl SandboxCluster for Arc<Fleet> {
             .placement
             .as_ref()
             .context("Firecracker VMs start for one actor; set the spare pool's idle count to 0")?;
-        let memory_mib = u64::from(VmShape::of(&request.resources).memory_mib);
+        let size = Size::of(&request.resources);
         let vm = CreateVm {
             name: request.name.clone(),
             actor: placement.actor.clone(),
@@ -425,11 +422,8 @@ impl SandboxCluster for Arc<Fleet> {
         };
         let mut last = anyhow::Error::new(super::NoCapacity)
             .context("no Firecracker agent has room for the VM");
-        for agent in self
-            .candidates(placement.node.as_deref(), memory_mib)
-            .await?
-        {
-            self.placed(&agent, memory_mib, false);
+        for agent in self.candidates(placement.node.as_deref(), size).await? {
+            self.placed(&agent, size, false);
             match self.create_on(&agent, &vm).await {
                 Ok(spare) => {
                     return Ok(SpareHandle {
@@ -439,7 +433,7 @@ impl SandboxCluster for Arc<Fleet> {
                 }
                 Err(Placement::Unavailable(error)) => {
                     tracing::warn!(error = %format!("{error:#}"), agent, "Firecracker agent did not start the VM");
-                    self.placed(&agent, memory_mib, true);
+                    self.placed(&agent, Size::default(), true);
                     last = error;
                 }
                 Err(Placement::Failed(error)) => return Err(error),
@@ -551,11 +545,27 @@ impl Fleet {
     }
 }
 
-/// Agents with room for `memory_mib`, the one on `node` first, then by most free memory.
-fn order(agents: &HashMap<String, Inventory>, node: Option<&str>, memory_mib: u64) -> Vec<String> {
+/// What a VM takes of its node: its full memory and its CPU request.
+#[derive(Clone, Copy, Debug, Default)]
+struct Size {
+    memory_mib: u64,
+    cpu_millis: u64,
+}
+
+impl Size {
+    fn of(resources: &super::ResourceLimits) -> Self {
+        Self {
+            memory_mib: u64::from(VmShape::of(resources).memory_mib),
+            cpu_millis: u64::from(resources.cpu_millis),
+        }
+    }
+}
+
+/// Agents with room for `size`, the one on `node` first, then by most free memory.
+fn order(agents: &HashMap<String, Inventory>, node: Option<&str>, size: Size) -> Vec<String> {
     let mut fits: Vec<(&String, &Inventory)> = agents
         .iter()
-        .filter(|(_, inventory)| inventory.free_mib() >= memory_mib)
+        .filter(|(_, inventory)| inventory.fits(size.memory_mib, size.cpu_millis))
         .collect();
     fits.sort_by_key(|(agent, inventory)| {
         (

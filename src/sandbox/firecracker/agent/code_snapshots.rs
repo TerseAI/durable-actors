@@ -29,7 +29,7 @@ use serde_json::json;
 use super::{
     code_disk,
     config::{AgentConfig, CodeQuota},
-    jail::{Jail, Limits},
+    jail::{IDLE_CPU_WEIGHT, Jail, Limits},
     templates::{TEMPLATE_SLOT, Template, Templates, link_images, publish_snapshot},
 };
 use crate::{
@@ -480,6 +480,7 @@ async fn restore_and_snapshot(
     link_images(config, jail, code.disk).await?;
     template.link(config, jail).await?;
     let limits = Limits {
+        cpu_weight: IDLE_CPU_WEIGHT,
         cpu_millis: None,
         memory_mib: shape.memory_mib + 256,
     };

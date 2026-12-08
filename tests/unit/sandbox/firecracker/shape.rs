@@ -42,6 +42,34 @@ fn only_an_actor_without_a_cpu_limit_gets_the_nodes_vcpus() {
 }
 
 #[test]
+fn the_largest_actors_fit_four_vcpus_and_their_memory_plus_the_guest() {
+    let largest = resources(4000, Some(4000), 4096);
+    let shape = VmShape::of(&largest).uncapped(&largest, 16);
+    assert_eq!(
+        shape,
+        VmShape {
+            vcpus: 4,
+            memory_mib: 4224
+        }
+    );
+    assert_eq!(shape.memory_mib % 2, 0, "whole 2 MiB pages");
+}
+
+#[test]
+fn the_smallest_actors_get_the_nodes_vcpus_and_a_256_mib_vm() {
+    let smallest = resources(125, None, 128);
+    let shape = VmShape::of(&smallest).uncapped(&smallest, 16);
+    assert_eq!(
+        shape,
+        VmShape {
+            vcpus: 16,
+            memory_mib: 256
+        }
+    );
+    assert_eq!(executor_memory_max_bytes(&smallest), 128 << 20);
+}
+
+#[test]
 fn the_executor_cgroup_holds_exactly_the_limit() {
     let limit = 300 * 1024 * 1024;
     assert_eq!(executor_memory_max_bytes(&resources(250, None, 300)), limit);
