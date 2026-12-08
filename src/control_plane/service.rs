@@ -25,7 +25,7 @@ use crate::{
     platform_events::{NoPlatformEvents, PlatformEvents, deployments::DeploymentEvent},
     sandbox::{
         EnsureHostRequest, HostSandboxRuntimeConfig, HostTermination, SandboxProvider,
-        TerminateHostsRequest,
+        SandboxRetired, TerminateHostsRequest,
     },
 };
 
@@ -1722,24 +1722,32 @@ impl SandboxHostProvisioner {
                     .as_ref()
                     .map(|spare| spare.name.clone())
                     .unwrap_or_else(|| crate::sandbox::actor_sandbox_name(&request.session_id));
-                pool.remember(
-                    lease.id.as_str(),
-                    &spec.host_config_key(),
-                    &crate::sandbox::SpareHandle {
-                        node: request
-                            .spare
-                            .as_ref()
-                            .map(|spare| spare.node.clone())
-                            .unwrap_or_else(|| provisioning.node.clone()),
-                        control_route: String::new(),
-                        control_token: String::new(),
-                        name: sandbox.clone(),
-                        resource_id: provisioning.resource_id.clone(),
-                        route: lease.route.clone(),
-                        canonical_region: region.into(),
-                    },
-                )
-                .await?;
+                let remembered = pool
+                    .remember(
+                        lease.id.as_str(),
+                        &spec.host_config_key(),
+                        &crate::sandbox::SpareHandle {
+                            node: request
+                                .spare
+                                .as_ref()
+                                .map(|spare| spare.node.clone())
+                                .unwrap_or_else(|| provisioning.node.clone()),
+                            control_route: String::new(),
+                            control_token: String::new(),
+                            name: sandbox.clone(),
+                            resource_id: provisioning.resource_id.clone(),
+                            route: lease.route.clone(),
+                            canonical_region: region.into(),
+                        },
+                    )
+                    .await;
+                match remembered {
+                    // The operation ran on a host that is now stopping; its caller still gets the reply.
+                    Err(error) if handle.initial_reply.is_some() && error.is::<SandboxRetired>() => {
+                        info!(event = "actor_host_retired_during_assignment", host_id = %lease.id, "actor host was retired while its first operation ran");
+                    }
+                    remembered => remembered?,
+                }
                 pool.record_claim(actor, &sandbox, &request.resources, claimed_at_ms);
             }
             anyhow::Ok(lease)
