@@ -19,7 +19,8 @@ pub(super) const NAME: &str = "code.img";
 /// Every image is this long, sparse past its files: a restored guest keeps the size of the disk
 /// its template had, so the disk a VM is given in its place must have the same.
 const CAPACITY_BYTES: u64 = 1 << 30;
-/// The user the guest's host and executor run as, which owns every file in the image.
+/// The user the guest's host runs as, which owns every file in the image. Its executor, another
+/// user, reads them.
 const GUEST_UID: &str = "10000";
 
 /// The disk of a VM that installs its own code: templates boot with it, so every VM has the

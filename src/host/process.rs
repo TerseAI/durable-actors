@@ -25,6 +25,7 @@ use super::{
     actor_host::{ActorPhase, ActorStatus},
     config::{ActorHostConfig, ExecutorConfig, HostNetwork, InvocationAuth, LeaseTiming},
     executor_cgroup::ExecutorCgroup,
+    executor_user::ExecutorUser,
     out_of_memory::{KernelMemoryKills, MemoryWatchedExecutor},
     telemetry::HostTelemetry,
 };
@@ -705,6 +706,9 @@ pub(super) fn spawn_executor_process(
 ) -> Result<tokio::process::Child> {
     let socket = listener.socket_path().display().to_string();
     let mut command = executor_command(generic, &socket, runtime);
+    if let Some(user) = ExecutorUser::from_env()? {
+        user.run(&mut command, listener.socket_path())?;
+    }
     // Bun cannot open a socket that its thread can block on, so it inherits its database channel.
     // A Python worker process connects its own.
     if runtime != ActorRuntime::Python {

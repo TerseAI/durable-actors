@@ -4,6 +4,7 @@ mod assignment;
 mod config;
 pub(crate) mod data;
 mod executor_cgroup;
+pub(crate) mod executor_user;
 pub(crate) mod http;
 mod lease_maintenance;
 mod lifecycle;

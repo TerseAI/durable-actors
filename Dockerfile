@@ -98,7 +98,8 @@ ENV DURABLE_ACTORS_PROCESS_ROLE=control_plane
 
 FROM typescript AS firecracker-guest
 USER root
-RUN mkdir /slot
+RUN mkdir /slot \
+    && useradd --uid 10001 --no-create-home --home-dir /tmp/home executor
 COPY --from=sdk-warmup /out/warmup /node_modules/durable-actors/warmup
 
 FROM debian:bookworm-slim AS firecracker-images

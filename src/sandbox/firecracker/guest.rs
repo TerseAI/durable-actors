@@ -1,5 +1,7 @@
 //! PID 1 of a Firecracker guest. It starts the Rust host as a spare, streams the host's logs to the
-//! node over vsock and answers the node's agent on vsock 9000. Init moves the host's executor, once
+//! node over vsock and answers the node's agent on vsock 9000. The host runs as one user and
+//! starts its executor as another, so the actor's code can write to `/tmp` and nowhere on the
+//! actor's disk. Init moves the host's executor, once
 //! warm, into a memory cgroup that it caps at the actor's limit. The VM is snapshotted with the
 //! spare parked at its resume gate; each VM restored from the snapshot is resumed with its own
 //! clock, entropy and token. When the host goes idle it exits, and init unmounts the actor's disk
@@ -14,7 +16,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{fs::OpenOptionsExt, process::CommandExt},
+        unix::fs::{OpenOptionsExt, PermissionsExt},
     },
     process::{Command, Stdio},
     sync::mpsc,
@@ -44,6 +46,8 @@ use nix::{
 use serde_json::{Value, json};
 
 const UID: u32 = 10000;
+/// The executor's user: it owns its home in `/tmp` and nothing else.
+const EXECUTOR_UID: u32 = 10001;
 const READY: &str = "/tmp/spare-ready";
 const RESUME: &str = "/tmp/spare-resume";
 const PREPARE: &str = "/tmp/spare-prepare";
@@ -81,7 +85,7 @@ pub fn run() -> Result<()> {
         format!("nameserver {dns}\noptions single-request timeout:1 attempts:3\n"),
     )?;
     fs::create_dir_all("/tmp/home")?;
-    give("/tmp/home")?;
+    give("/tmp/home", EXECUTOR_UID)?;
     set_mtu("eth0", MTU)?;
     let (output, host) = start_host(&options)?;
     thread::spawn(move || reap(host));
@@ -116,24 +120,37 @@ fn allow_open_files() -> Result<()> {
 }
 
 fn mount_filesystems() -> Result<()> {
-    let owned = format!("mode=0755,uid={UID},gid={UID}");
-    // /tmp lives in memory, like gVisor's overlay, so a restored VM needs no disk of its own but
-    // the actor's database.
-    for (source, target, kind, data) in [
-        ("proc", "/proc", "proc", None),
-        ("sysfs", "/sys", "sysfs", None),
-        ("devtmpfs", "/dev", "devtmpfs", None),
-        ("cgroup2", CGROUPS, "cgroup2", None),
-        ("tmpfs", "/tmp", "tmpfs", Some("mode=1777")),
-        ("tmpfs", "/customer", "tmpfs", Some(owned.as_str())),
-        ("tmpfs", "/run", "tmpfs", Some(owned.as_str())),
-    ] {
-        match mount(Some(source), target, Some(kind), MsFlags::empty(), data) {
+    for (source, target, kind, data) in filesystems() {
+        match mount(
+            Some(source),
+            target,
+            Some(kind),
+            MsFlags::empty(),
+            data.as_deref(),
+        ) {
             Ok(()) | Err(Errno::EBUSY) => {}
             Err(error) => return Err(error).with_context(|| format!("mount {target}")),
         }
     }
     Ok(())
+}
+
+type Filesystem = (&'static str, &'static str, &'static str, Option<String>);
+
+/// /tmp lives in memory, like gVisor's overlay, so a restored VM needs no disk of its own but the
+/// actor's database. It is all the executor can write to, and what it writes there counts against
+/// the actor's memory limit. The host alone writes to `/customer` and `/run`.
+pub(crate) fn filesystems() -> [Filesystem; 7] {
+    let host = |size: &str| Some(format!("mode=0755,uid={UID},gid={UID},size={size}"));
+    [
+        ("proc", "/proc", "proc", None),
+        ("sysfs", "/sys", "sysfs", None),
+        ("devtmpfs", "/dev", "devtmpfs", None),
+        ("cgroup2", CGROUPS, "cgroup2", None),
+        ("tmpfs", "/tmp", "tmpfs", Some("mode=1777,size=50%".into())),
+        ("tmpfs", "/customer", "tmpfs", host("50%")),
+        ("tmpfs", "/run", "tmpfs", host("16m")),
+    ]
 }
 
 /// Puts what the executor allocates for the actor, and nothing else, under the actor's limit. Root
@@ -181,9 +198,11 @@ fn set_mtu(interface: &str, mtu: i32) -> Result<()> {
     Ok(())
 }
 
-/// The host runs as the actor's user, its output on a pipe init relays to the node.
+/// The host runs as the actor's user, its output on a pipe init relays to the node. It starts its
+/// executor as [`EXECUTOR_UID`].
 fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + 'static, Pid)> {
     let control_plane = options.get("fc_cp").context("fc_cp missing")?;
+    let executor_uid = EXECUTOR_UID.to_string();
     let mut environment = vec![
         ("PATH", "/usr/local/bin:/usr/bin:/bin"),
         ("HOME", "/tmp/home"),
@@ -195,6 +214,7 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
         ("DURABLE_ACTORS_GUEST_SLOT_MOUNTED", SLOT_MOUNTED),
         ("DURABLE_ACTORS_EXECUTOR_SOCKET", "/tmp/executor.sock"),
         ("DURABLE_ACTORS_EXECUTOR_CGROUP", ACTOR_CGROUP),
+        ("DURABLE_ACTORS_EXECUTOR_UID", executor_uid.as_str()),
         ("DURABLE_ACTORS_EXECUTOR_RUNTIME", "typescript"),
         ("DURABLE_ACTORS_BUN", "/usr/local/bin/bun"),
         (
@@ -217,17 +237,15 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
         environment.push(("DURABLE_ACTORS_CODE_CACHE_URL", cache.as_str()));
     }
     let (output, input) = std::io::pipe()?;
-    let host = Command::new(std::env::current_exe()?)
-        .env_clear()
+    let mut host = Command::new(std::env::current_exe()?);
+    host.env_clear()
         .envs(environment)
         .current_dir("/tmp/home")
         .stdin(Stdio::null())
         .stdout(input.try_clone()?)
-        .stderr(input)
-        .uid(UID)
-        .gid(UID)
-        .spawn()
-        .context("start the host")?;
+        .stderr(input);
+    crate::host::executor_user::run_host_as(&mut host, UID);
+    let host = host.spawn().context("start the host")?;
     Ok((output, Pid::from_raw(i32::try_from(host.id())?)))
 }
 
@@ -440,17 +458,14 @@ fn resume(request: &Value) -> Result<Value> {
     let limited_ms = elapsed_ms(started);
     let token = request["token"].as_str().context("token missing")?;
     let resumed = json!({"token": token, "secrets": request["secrets"]});
-    let pending = format!("{RESUME}.pending");
-    fs::write(&pending, resumed.to_string())?;
-    give(&pending)?;
-    fs::rename(&pending, RESUME)?;
+    hand(RESUME, &resumed.to_string(), UID)?;
     // The host looks for its code only after it has seen the slot mounted.
     if request["mount_code"] == true {
         mount_code()?;
     }
     let code_ms = elapsed_ms(started);
     mount_slot()?;
-    fs::write(SLOT_MOUNTED, "")?;
+    hand(SLOT_MOUNTED, "", UID)?;
     let mounted_ms = elapsed_ms(started);
     let timeout = request["await_s"].as_f64().context("await_s missing")?;
     await_state(&["ready"], Duration::from_secs_f64(timeout))?;
@@ -473,10 +488,7 @@ fn prepare(request: &Value) -> Result<Value> {
     set_clock_and_entropy(request)?;
     limit_memory(request)?;
     mount_code()?;
-    let pending = format!("{PREPARE}.pending");
-    fs::write(&pending, request["code"].to_string())?;
-    give(&pending)?;
-    fs::rename(&pending, PREPARE)?;
+    hand(PREPARE, &request["code"].to_string(), UID)?;
     let timeout = request["await_s"].as_f64().context("await_s missing")?;
     await_state(&["prepared"], Duration::from_secs_f64(timeout))?;
     Ok(json!({}))
@@ -625,7 +637,8 @@ pub(crate) fn decode_hex(hex: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-/// Mounts the disk the node attached for the actor's database.
+/// Mounts the disk the node attached for the actor's database, for the host alone: whatever the
+/// modes of the files on it, no other user reaches them.
 fn mount_slot() -> Result<()> {
     flush(SLOT_DISK)?;
     mount(
@@ -637,8 +650,9 @@ fn mount_slot() -> Result<()> {
     )
     .context("mount /slot")?;
     fs::create_dir_all("/slot/active")?;
-    give("/slot/active")?;
-    give("/slot")
+    give("/slot/active", UID)?;
+    give("/slot", UID)?;
+    fs::set_permissions("/slot", fs::Permissions::from_mode(0o700)).context("close /slot")
 }
 
 /// Drops whatever the kernel cached of the disk the template had in `device`'s place.
@@ -683,8 +697,24 @@ fn read_state() -> Option<String> {
         .map(|state| state.trim().to_owned())
 }
 
-fn give(path: &str) -> Result<()> {
-    chown(path, Some(Uid::from_raw(UID)), Some(Gid::from_raw(UID)))
+/// Leaves `contents` at `path` for `owner` alone to read. The executor writes to /tmp too and
+/// could have left a link under the name, so the file is made anew and moved into place.
+pub(crate) fn hand(path: &str, contents: &str, owner: u32) -> Result<()> {
+    let pending = format!("{path}.pending");
+    let _ = fs::remove_file(&pending);
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&pending)
+        .with_context(|| format!("create {pending}"))?;
+    file.write_all(contents.as_bytes())?;
+    std::os::unix::fs::fchown(&file, Some(owner), Some(owner))?;
+    fs::rename(&pending, path).with_context(|| format!("place {path}"))
+}
+
+fn give(path: &str, uid: u32) -> Result<()> {
+    chown(path, Some(Uid::from_raw(uid)), Some(Gid::from_raw(uid)))
         .with_context(|| format!("chown {path}"))
 }
 

@@ -44,3 +44,36 @@ fn the_executor_is_what_shares_the_host_cgroup_with_init_and_the_host() {
     );
     assert!(executor_processes("1\n57\n", &kept).is_empty());
 }
+
+#[test]
+fn every_memory_filesystem_has_a_size_and_only_tmp_is_open_to_the_executor() {
+    let memory: Vec<_> = filesystems()
+        .into_iter()
+        .filter(|(_, _, kind, _)| *kind == "tmpfs")
+        .map(|(_, target, _, data)| (target, data.unwrap()))
+        .collect();
+    assert_eq!(memory.len(), 3);
+    for (target, data) in memory {
+        assert!(data.contains("size="), "{target} has no size");
+        assert_eq!(data.contains("mode=1777"), target == "/tmp");
+    }
+}
+
+#[test]
+fn what_the_host_is_handed_is_its_alone_and_follows_no_link() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name).display().to_string();
+    let (resume, other) = (path("resume"), path("other"));
+    fs::write(&other, "kept").unwrap();
+    symlink(&other, &resume).unwrap();
+    symlink(&other, format!("{resume}.pending")).unwrap();
+
+    hand(&resume, "token", Uid::effective().as_raw()).unwrap();
+
+    assert_eq!(fs::read_to_string(&resume).unwrap(), "token");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "kept");
+    let handed = fs::symlink_metadata(&resume).unwrap();
+    assert!(handed.is_file());
+    assert_eq!(handed.mode() & 0o777, 0o600);
+}

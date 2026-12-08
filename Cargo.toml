@@ -85,6 +85,9 @@ chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 command-fds = { version = "0.3.3", features = ["tokio"] }
 nix = { version = "0.31", features = ["fs", "inotify", "mount", "poll", "process", "reboot", "resource", "signal", "socket", "time", "uio", "user"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+caps = "0.5"
+
 [build-dependencies]
 protoc-bin-vendored = "3"
 tonic-prost-build = "0.14"
