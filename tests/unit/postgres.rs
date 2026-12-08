@@ -342,3 +342,14 @@ async fn an_advisory_lock_admits_one_session_until_it_drops() -> Result<()> {
     })
     .await
 }
+
+#[tokio::test]
+async fn warming_opens_every_connection_the_pool_may_hold() -> Result<()> {
+    with_postgres(async |fixture| {
+        let database = PostgresDatabase::lazy_with_max_connections(&fixture.url, 3)?;
+        assert_eq!(database.open_all().await, 0);
+        assert_eq!(database.pool.status().size, 3);
+        Ok(())
+    })
+    .await
+}
