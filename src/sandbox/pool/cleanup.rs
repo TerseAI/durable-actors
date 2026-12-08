@@ -18,14 +18,14 @@ impl SparePool {
         )
         .await
         .context("sandbox inspection timed out")??;
-        let client = self.store.0.connection().await?;
-        let stopped = client.query(
+        let stopped = self.store.0.connection().await?.query(
             "SELECT name, host_id, project_id, actor_name, actor_id FROM durable_actors_spares \
              WHERE status IN ('ready', 'active') AND kind = $1 AND handle::json->>'resourceId' = ANY($2)",
             &[&self.config.kind.as_str(), &stopped],
         ).await?;
+        // Releasing a lease takes a connection from the same pool, so none is held across it.
         let released = self.release_leases(&stopped).await;
-        client.execute(
+        self.store.0.connection().await?.execute(
             "DELETE FROM durable_actors_spares WHERE status IN ('ready', 'active') AND kind = $1 AND name = ANY($2)",
             &[&self.config.kind.as_str(), &released],
         ).await?;

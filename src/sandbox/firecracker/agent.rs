@@ -74,6 +74,11 @@ async fn prepare_node(config: &AgentConfig) -> Result<()> {
             tokio::fs::remove_dir_all(&stale).await?;
         }
     }
+    copy_images(config).await
+}
+
+/// Copies the kernel and disk images to the node, read-only, so every VM shares one copy.
+async fn copy_images(config: &AgentConfig) -> Result<()> {
     let local = config.local_images();
     tokio::fs::create_dir_all(&local).await?;
     for (from, name) in [
