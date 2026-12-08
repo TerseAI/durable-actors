@@ -43,6 +43,11 @@ BATCH
 -A POSTROUTING -o veth0 -j MASQUERADE
 COMMIT
 RULES
+    # A stopped VM leaves tap0 without a carrier. Its route is then skipped, so packets for the
+    # guest turn back to veth0, where their sender gets a reset instead of silence.
+    ip netns exec "$ns" sysctl -qw net.ipv4.conf.all.ignore_routes_with_linkdown=1 &&
+        ip netns exec "$ns" iptables -A FORWARD -i veth0 -o veth0 -p tcp -j REJECT --reject-with tcp-reset ||
+        echo "netns setup: connections to a stopped VM in $ns are not reset" >&2
     exit 0
 fi
 count=${1:?Pass the number of VM slots}
