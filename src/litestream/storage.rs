@@ -137,7 +137,7 @@ impl SqliteCapture {
     pub(crate) async fn restore(
         directory: CaptureDirectory,
         replication: Arc<dyn Replicator>,
-        files: &[LtxFile],
+        files: Vec<LtxFile>,
         txid: u64,
         full_snapshots: Option<Duration>,
         resume: bool,
@@ -146,7 +146,7 @@ impl SqliteCapture {
             replication.as_ref(),
             directory.database(),
             None,
-            files.to_vec(),
+            files,
             txid,
         )
         .await?;

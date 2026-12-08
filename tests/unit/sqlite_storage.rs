@@ -22,7 +22,7 @@ async fn capture_restores_fields_and_user_tables_at_the_requested_commit() -> Re
     let restored = SqliteCapture::restore(
         CaptureDirectory::temporary()?,
         replication.clone(),
-        &files,
+        files.clone(),
         first,
         None,
         false,
@@ -46,7 +46,7 @@ async fn capture_restores_fields_and_user_tables_at_the_requested_commit() -> Re
     let restored = SqliteCapture::restore(
         CaptureDirectory::temporary()?,
         replication,
-        &combined,
+        combined,
         second,
         None,
         false,
@@ -91,7 +91,7 @@ async fn resumed_restore_captures_the_next_write_as_a_delta() -> Result<()> {
     let mut resumed = SqliteCapture::restore(
         CaptureDirectory::temporary()?,
         replication.clone(),
-        &files,
+        files.clone(),
         first,
         None,
         true,
@@ -109,7 +109,7 @@ async fn resumed_restore_captures_the_next_write_as_a_delta() -> Result<()> {
     let restored = SqliteCapture::restore(
         CaptureDirectory::temporary()?,
         replication,
-        &files,
+        files,
         second,
         None,
         false,
@@ -163,7 +163,7 @@ async fn a_closed_slot_database_reopens_in_place_and_resumes_its_history() -> Re
     let restored = SqliteCapture::restore(
         CaptureDirectory::temporary()?,
         replication,
-        &files,
+        files,
         second,
         None,
         false,

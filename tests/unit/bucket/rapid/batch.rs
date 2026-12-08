@@ -256,7 +256,7 @@ async fn archived_sqlite_parent_and_rapid_tail_restore_together() -> Result<()> 
     let restored = SqliteCapture::restore(
         CaptureDirectory::temporary()?,
         replication,
-        &files,
+        files,
         txid,
         None,
         false,
