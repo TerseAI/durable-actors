@@ -25,9 +25,8 @@ use super::config::Images;
 /// against the agent.
 pub(super) const CGROUP_PARENT: &str = "firecracker";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
-/// The VMs' share of a busy node against its pods, which hold the agent's own memory loading. At
-/// the default of 100 a burst of starting VMs waits behind that loading: 200 wakes at once had a
-/// median of 370 ms and a 99th percentile of 1.3 s, against 190 ms and 330 ms at this weight.
+/// The VMs' share of a busy node against its pods, which hold the agent's own memory loading.
+/// Above the default of 100, so a burst of starting VMs does not wait behind that loading.
 const VM_CPU_WEIGHT: u32 = 2000;
 const FIRST_UID: u32 = 100_000;
 /// The port the guest's init answers on.

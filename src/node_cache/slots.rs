@@ -142,6 +142,7 @@ impl SqliteSlots {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn park(
         &self,
         actor: &ActorKey,

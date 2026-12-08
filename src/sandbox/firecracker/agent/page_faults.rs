@@ -44,6 +44,7 @@ const ZERO_AROUND_BYTES: u64 = 1 << 20;
 #[cfg(any(target_os = "linux", test))]
 const BATCH_BYTES: u64 = 2 << 20;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) struct Loading {
     /// The snapshot's memory file, which the agent reads where the snapshot is kept: the VM's
     /// jail holds no copy.
@@ -67,6 +68,7 @@ pub(super) struct GuestMemory {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) enum Stop {
     /// The guest waited [`STARVED_AFTER`] on a page the node's pool could not give.
     Starved,

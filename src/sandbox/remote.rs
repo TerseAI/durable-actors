@@ -229,10 +229,10 @@ impl SandboxProvider for RemoteSandboxProvider {
         };
         let cluster = self.cluster.clone();
         tokio::spawn(async move {
-            if let Ok(Ok((spare, _))) = task.await {
-                if let Err(error) = cluster.retire_spare(&spare).await {
-                    tracing::warn!(%error, resource = %spare.resource_id, "failed to retire prestarted sandbox");
-                }
+            if let Ok(Ok((spare, _))) = task.await
+                && let Err(error) = cluster.retire_spare(&spare).await
+            {
+                tracing::warn!(%error, resource = %spare.resource_id, "failed to retire prestarted sandbox");
             }
         });
     }

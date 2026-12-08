@@ -18,7 +18,6 @@ fn pod(phase: &str, ip: Option<&str>) -> Pod {
             pod_ip: ip.map(Into::into),
             ..PodStatus::default()
         }),
-        ..Pod::default()
     }
 }
 

@@ -947,7 +947,7 @@ impl ControlPlaneService {
         let started = Instant::now();
         // A live lease refuses the claim below, and a sandbox started ahead of it would be retired.
         let now = SystemClock.now_ms()?;
-        if !current.is_some_and(|placement| placement.lease.expires_at_ms > now) {
+        if current.is_none_or(|placement| placement.lease.expires_at_ms <= now) {
             self.provisioner
                 .prestart(spec, &region, actor, &session, node)?;
         }
