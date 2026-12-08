@@ -18,6 +18,7 @@ struct Store {
 impl SecretStore for Store {
     async fn resolve(&self, project_id: &str) -> Result<CustomerSecrets> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        tokio::task::yield_now().await;
         Ok(match project_id {
             "denied" => anyhow::bail!("403 Forbidden for https://store.example/denied"),
             _ => secrets(serde_json::json!({"API_KEY": project_id, "PATH": "/customer"})),
@@ -34,7 +35,9 @@ async fn a_revision_is_read_from_its_store_once() -> Result<()> {
         key(),
     );
     let revision = ["first".to_owned()];
-    let missed = resolver.resolve("team-a", &revision).await?;
+    let together =
+        futures_util::future::join_all((0..5).map(|_| resolver.resolve("team-a", &revision))).await;
+    let missed = together.into_iter().next().unwrap()?;
     tokio::task::yield_now().await;
     assert_eq!(resolver.resolve("team-a", &revision).await?, missed);
     assert_eq!(missed, secrets(serde_json::json!({"API_KEY": "team-a"})));

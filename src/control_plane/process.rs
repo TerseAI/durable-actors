@@ -569,7 +569,11 @@ async fn customer_secrets(
     use crate::sandbox::secrets::{
         SecretKey, SecretStore, google, postgres::PostgresSecrets, sqlite::SqliteSecrets,
     };
-    let key = Arc::new(SecretKey::load_or_create(key_file).await?);
+    // Replicas of a shared store must read one key, so only SQLite's is created when absent.
+    let key = Arc::new(match config {
+        SecretStoreConfig::Sqlite { .. } => SecretKey::load_or_create(key_file).await?,
+        _ => SecretKey::from_file(key_file).await?,
+    });
     let (store, writer): (Arc<dyn SecretStore>, Option<Arc<dyn SecretWriter>>) = match config {
         SecretStoreConfig::Sqlite { directory } => {
             let store = Arc::new(SqliteSecrets::open(directory, key.clone()).await?);

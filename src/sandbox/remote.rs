@@ -20,6 +20,10 @@ pub(crate) struct RemoteSandboxProvider {
 type Secrets = (CustomerSecrets, u64);
 type SecretFetch = tokio::task::JoinHandle<Result<Secrets>>;
 
+fn joined<T>(task: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
+    task.unwrap_or_else(|error| Err(error.into()))
+}
+
 impl RemoteSandboxProvider {
     pub(super) fn new(
         name: &'static str,
@@ -36,22 +40,45 @@ impl RemoteSandboxProvider {
     }
 
     /// The host's sandbox, and the secrets its assignment carries unless they could not be
-    /// resolved. The sandbox is taken or created while they resolve.
+    /// resolved. A new sandbox is created while they resolve; secrets that fail first fail the
+    /// start at once, and the sandbox is retired once it exists.
     async fn spare_and_secrets(
         &self,
         request: &EnsureHostRequest,
     ) -> Result<(SpareHandle, Result<Secrets>)> {
         let secrets = self.secret_fetch(request)?;
-        let (spare, secrets) = tokio::join!(self.host_spare(request), secrets);
-        Ok((spare?, secrets.unwrap_or_else(|error| Err(error.into()))))
+        if let Some(spare) = &request.spare {
+            return Ok((spare.clone(), joined(secrets.await)));
+        }
+        let mut creation = self.spare_creation(request)?;
+        tokio::pin!(secrets);
+        tokio::select! {
+            resolved = &mut secrets => match joined(resolved) {
+                Ok(secrets) => Ok((joined(creation.await)?, Ok(secrets))),
+                Err(error) => {
+                    let cluster = self.cluster.clone();
+                    tokio::spawn(async move {
+                        if let Ok(Ok(spare)) = creation.await
+                            && let Err(cleanup) = cluster.retire_spare(&spare).await
+                        {
+                            tracing::warn!(%cleanup, resource = %spare.resource_id, "failed to retire unassigned sandbox");
+                        }
+                    });
+                    Err(error)
+                }
+            },
+            created = &mut creation => Ok((joined(created)?, joined(secrets.await))),
+        }
     }
 
-    /// The pool's spare for `request`'s host, or a new sandbox.
-    async fn host_spare(&self, request: &EnsureHostRequest) -> Result<SpareHandle> {
-        if let Some(spare) = &request.spare {
-            return Ok(spare.clone());
-        }
-        self.create_spare(&CreateSpareRequest {
+    /// Creates `request`'s sandbox in its own task, so it can be retired if the start fails first.
+    fn spare_creation(
+        &self,
+        request: &EnsureHostRequest,
+    ) -> Result<tokio::task::JoinHandle<Result<SpareHandle>>> {
+        validate_image(&request.image_ref)?;
+        let cluster = self.cluster.clone();
+        let create = CreateSpareRequest {
             control_plane_url: Some(request.control_plane_url.clone()),
             otlp_endpoint: request.otlp_endpoint.clone(),
             kind: SpareKind::Actor,
@@ -59,8 +86,10 @@ impl RemoteSandboxProvider {
             image_ref: request.image_ref.clone(),
             canonical_region: request.canonical_region.clone(),
             resources: request.resources.clone(),
-        })
-        .await
+        };
+        Ok(tokio::spawn(
+            async move { cluster.create_spare(&create).await },
+        ))
     }
 
     fn secret_fetch(&self, request: &EnsureHostRequest) -> Result<SecretFetch> {

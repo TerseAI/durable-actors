@@ -9,6 +9,10 @@ use std::{
 
 use anyhow::{Result, anyhow, ensure};
 use async_trait::async_trait;
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod cache;
@@ -81,7 +85,12 @@ pub(crate) struct CachedSecrets {
     key: Arc<SecretKey>,
     /// When each revision's last failed read stops being remembered.
     failures: Mutex<HashMap<String, Instant>>,
+    /// Reads under way, so starts that miss the same entry together share one read of the store.
+    /// A read stays until its set is cached.
+    reads: Arc<Mutex<HashMap<String, SharedRead>>>,
 }
+
+type SharedRead = Shared<BoxFuture<'static, Option<CustomerSecrets>>>;
 
 impl CachedSecrets {
     pub(crate) fn new(
@@ -94,6 +103,7 @@ impl CachedSecrets {
             cache,
             key,
             failures: Mutex::default(),
+            reads: Arc::default(),
         }
     }
 
@@ -128,19 +138,52 @@ impl CachedSecrets {
         })
     }
 
-    /// Written beside the wake, which already has its secrets.
-    fn remember(&self, entry: String, secrets: &CustomerSecrets) {
-        let sealed = match self.key.seal(&entry, secrets.to_json()) {
-            Ok(sealed) => sealed,
-            Err(error) => return warn_unavailable(&error),
+    /// Joins the read under way for `entry`, or starts one that caches what it finds.
+    async fn read_once(&self, entry: String, project_id: &str) -> Result<CustomerSecrets> {
+        let shared = {
+            let mut reads = self.reads.lock().unwrap();
+            let read = reads.entry(entry.clone()).or_insert_with(|| {
+                let (store, cache, key) =
+                    (self.store.clone(), self.cache.clone(), self.key.clone());
+                let (reads, entry, project_id) =
+                    (self.reads.clone(), entry.clone(), project_id.to_owned());
+                async move {
+                    let secrets = read(store.as_ref(), &project_id).await.ok();
+                    match &secrets {
+                        Some(secrets) => remember(cache, &key, entry, secrets, reads),
+                        None => drop(reads.lock().unwrap().remove(&entry)),
+                    }
+                    secrets
+                }
+                .boxed()
+                .shared()
+            });
+            read.clone()
         };
-        let cache = self.cache.clone();
-        tokio::spawn(async move {
-            if let Err(error) = cache.put(&entry, sealed).await {
-                warn_unavailable(&error);
-            }
-        });
+        shared.await.ok_or_else(|| {
+            self.remember_failure(entry);
+            SecretsUnavailable.into()
+        })
     }
+}
+
+/// Written beside the wake, which already has its secrets; the read under way for `entry` ends
+/// once the cache holds them.
+fn remember(
+    cache: Arc<dyn SecretCache>,
+    key: &SecretKey,
+    entry: String,
+    secrets: &CustomerSecrets,
+    reads: Arc<Mutex<HashMap<String, SharedRead>>>,
+) {
+    let sealed = key.seal(&entry, secrets.to_json());
+    tokio::spawn(async move {
+        let cached = async { cache.put(&entry, sealed?).await };
+        if let Err(error) = cached.await {
+            warn_unavailable(&error);
+        }
+        reads.lock().unwrap().remove(&entry);
+    });
 }
 
 #[async_trait]
@@ -151,12 +194,7 @@ impl SecretResolver for CachedSecrets {
         if let Some(secrets) = self.cached(&entry).await {
             return Ok(secrets);
         }
-        let read = read(self.store.as_ref(), project_id).await;
-        match &read {
-            Ok(secrets) => self.remember(entry, secrets),
-            Err(_) => self.remember_failure(entry),
-        }
-        read
+        self.read_once(entry, project_id).await
     }
 }
 

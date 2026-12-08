@@ -294,6 +294,50 @@ async fn secret_resolution_failure_retires_the_modal_spare_without_assignment() 
     Ok(())
 }
 
+/// Creates each sandbox a minute after it is asked for.
+struct SlowCluster {
+    spare: SpareHandle,
+    retires: AtomicUsize,
+}
+#[async_trait]
+impl SandboxCluster for SlowCluster {
+    async fn stopped_spares(&self, _: &[crate::sandbox::SpareHandle]) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    async fn create_spare(&self, _: &CreateSpareRequest) -> Result<SpareHandle> {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Ok(self.spare.clone())
+    }
+    fn claimed(&self, _: &SpareHandle) {}
+    async fn retire_spare(&self, _: &SpareHandle) -> Result<()> {
+        self.retires.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreadable_secrets_fail_the_start_before_its_sandbox_exists() -> Result<()> {
+    let mut request = request()?;
+    let cluster = Arc::new(SlowCluster {
+        spare: request.spare.take().unwrap(),
+        retires: AtomicUsize::new(0),
+    });
+    let provider = RemoteSandboxProvider::new(
+        "gke",
+        cluster.clone(),
+        Arc::new(UnavailableSecrets),
+        HostConnections::new()?,
+    )?;
+    let started = tokio::time::Instant::now();
+    request.image_ref = format!("registry/runtime@sha256:{}", "a".repeat(64));
+    let error = provider.ensure_host(&request).await.unwrap_err();
+    assert_eq!(error.to_string(), "secret unavailable");
+    assert!(started.elapsed() < Duration::from_secs(60));
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(cluster.retires.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn unreadable_assignment_operation_reply_has_an_unknown_outcome() -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
