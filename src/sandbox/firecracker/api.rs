@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{actor::ActorKey, sandbox::ResourceLimits};
+use crate::{
+    actor::ActorKey,
+    sandbox::{ResourceLimits, secrets::CustomerSecrets},
+};
 
 /// Starts a VM for one actor: restored from the template of its size, with the actor's parked
 /// database attached when this node holds one.
@@ -15,6 +18,10 @@ pub(crate) struct CreateVm {
     /// The actor's code bundle, encoded; VMs for it start from a snapshot that holds it loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// The secrets of the actor's project, which the snapshot's executor holds as it loads the
+    /// code. The VM's host is assigned the same ones.
+    #[serde(default, skip_serializing_if = "CustomerSecrets::is_empty")]
+    pub secrets: CustomerSecrets,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

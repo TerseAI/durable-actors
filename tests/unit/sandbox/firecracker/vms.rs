@@ -116,6 +116,7 @@ fn request(name: &str) -> CreateVm {
         },
         resources: Default::default(),
         code: None,
+        secrets: Default::default(),
     }
 }
 

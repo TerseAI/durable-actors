@@ -338,12 +338,18 @@ pub(crate) struct WarmExecutor {
 }
 
 impl WarmExecutor {
-    /// Has the executor import the customer's module ahead of `load`, which then finds it loaded.
-    /// Fails for a module that draws randomness as it loads: a snapshot taken of it would hand
-    /// every VM what it made of that.
-    pub(crate) async fn prepare(&mut self, entrypoint: &str) -> Result<()> {
-        let mut bytes =
-            serde_json::to_vec(&serde_json::json!({"type": "prepare", "entrypoint": entrypoint}))?;
+    /// Has the executor import the customer's module ahead of `load`, which then finds it loaded,
+    /// with the project's secrets in its environment as `load` puts them there. Fails for a
+    /// module that draws randomness as it loads: a snapshot taken of it would hand every VM what
+    /// it made of that.
+    pub(crate) async fn prepare(
+        &mut self,
+        entrypoint: &str,
+        environment: crate::sandbox::secrets::CustomerSecrets,
+    ) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&serde_json::json!({
+            "type": "prepare", "entrypoint": entrypoint, "environment": environment
+        }))?;
         bytes.push(b'\n');
         self.writer.write_all(&bytes).await?;
         let Some(ActorExecutorClientMessage::Warm {

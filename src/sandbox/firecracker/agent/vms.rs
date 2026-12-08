@@ -190,7 +190,7 @@ impl Vms {
             Ok(vm) => {
                 tracing::info!(event = "firecracker_vm_started", vm = %request.name, shape = %shape.key(),
                     duration_ms = started.elapsed().as_secs_f64() * 1000.0);
-                self.snapshot_code_once(&request, shape);
+                self.snapshot_code_once(request, shape);
                 Ok(vm)
             }
             Err(error) => {
@@ -459,7 +459,7 @@ impl Vms {
             "rootfs.ext4",
         )
         .await?;
-        let code = snapshot_key(&request);
+        let code = self.code_key(request);
         let template = self
             .exclusively(&request.actor, async {
                 let parked = self.parked.take(&request.actor);
@@ -584,64 +584,61 @@ impl Vms {
         })
     }
 
+    /// Names the disk and snapshot a VM's code is in: one per project, bundle and set of the
+    /// project's secrets, so a VM starts from a snapshot built with the secrets it is assigned.
+    fn code_key(&self, request: &CreateVm) -> Option<String> {
+        let bundle = ActorBundle::decode(request.code.as_deref()?).ok()?;
+        let project = &request.actor.project_id;
+        Some(self.code.key(project, &bundle, &request.secrets))
+    }
+
     /// After a deployment's first VM here, builds the code disk and the snapshot its next VMs
-    /// start from.
-    fn snapshot_code_once(self: &Arc<Self>, request: &CreateVm, shape: VmShape) {
-        let Some(code) = request.code.clone() else {
+    /// start from. The build holds the VM's request, and with it the project's secrets, until it
+    /// ends.
+    fn snapshot_code_once(self: &Arc<Self>, request: CreateVm, shape: VmShape) {
+        let Some(key) = self.code_key(&request) else {
             return;
         };
-        let Ok(bundle) = ActorBundle::decode(&code) else {
-            return;
-        };
-        let key = bundle.key_in(&request.actor.project_id);
         if !self.code.claim(shape, &key) {
             return;
         }
-        let (vms, vm) = (self.clone(), request.name.clone());
-        let project = request.actor.project_id.clone();
-        let memory_max_bytes = executor_memory_max_bytes(&request.resources);
+        let vms = self.clone();
         tokio::spawn(async move {
             let started = Instant::now();
-            let built = vms.snapshot_code(&vm, shape, &key, &code, memory_max_bytes, &bundle);
-            match built.await {
+            match vms.snapshot_code(&request, shape, &key).await {
                 Ok(()) => {
                     tracing::info!(event = "firecracker_code_snapshot_built", shape = %shape.key(),
                         duration_ms = started.elapsed().as_secs_f64() * 1000.0);
                 }
                 Err(error) => {
                     tracing::warn!(event = "firecracker_code_snapshot_failed",
-                        error = %format!("{error:#}"), vm, project_id = %project,
-                        "code snapshot not built");
+                        error = %format!("{error:#}"), vm = %request.name,
+                        project_id = %request.actor.project_id, "code snapshot not built");
                 }
             }
         });
     }
 
-    async fn snapshot_code(
-        &self,
-        vm: &str,
-        shape: VmShape,
-        key: &str,
-        code: &str,
-        memory_max_bytes: u64,
-        bundle: &ActorBundle,
-    ) -> Result<()> {
+    async fn snapshot_code(&self, request: &CreateVm, shape: VmShape, key: &str) -> Result<()> {
+        let code = request.code.as_deref().context("the VM has no code")?;
         let directory = self.code.directory(shape, key);
         let disk = directory.join(code_disk::NAME);
+        self.code.supersede(shape, key).await;
         if self.code.get(shape, key).is_none() {
-            let files = self.installed_code(vm, bundle).await?;
+            let bundle = ActorBundle::decode(code)?;
+            let files = self.installed_code(&request.name, &bundle).await?;
             code_disk::build(&files, &disk).await?;
-            self.code.built(shape, key, false);
+            self.code.keep(shape, key, false).await?;
             tracing::info!(event = "firecracker_code_disk_built", shape = %shape.key());
         }
         let code = Code {
             bundle: code,
             disk: &disk,
-            memory_max_bytes,
+            secrets: &request.secrets,
+            memory_max_bytes: executor_memory_max_bytes(&request.resources),
         };
         code_snapshots::build(&self.config, &self.templates, shape, code, &directory).await?;
-        self.code.built(shape, key, true);
-        Ok(())
+        self.code.keep(shape, key, true).await
     }
 
     /// The code `vm`'s host installs once it is assigned its actor.
@@ -924,12 +921,6 @@ struct Furnished {
     /// Its code is on the disk it was given, which a VM not restored from the deployment's
     /// snapshot has yet to mount.
     code_on_disk: bool,
-}
-
-/// Names the disk and snapshot a VM's code is in: one per project and bundle.
-fn snapshot_key(request: &CreateVm) -> Option<String> {
-    let bundle = ActorBundle::decode(request.code.as_deref()?).ok()?;
-    Some(bundle.key_in(&request.actor.project_id))
 }
 
 /// What a restored VM's init is given to start its host.

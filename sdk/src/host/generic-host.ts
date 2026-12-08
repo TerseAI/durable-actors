@@ -27,14 +27,16 @@ async function runGenericHost(): Promise<never> {
 }
 
 /**
- * The assignment, after importing any module the host asks for ahead of it. A snapshot taken after such an
- * import would repeat in every VM what the module made of the randomness it drew, so the host is told of it.
+ * The assignment, after importing any module the host asks for ahead of it, with the environment the host
+ * sends for it. A snapshot taken after such an import would repeat in every VM what the module made of the
+ * randomness it drew, so the host is told of it.
  */
 async function assignment(socket: Socket, random?: KernelRandom): Promise<z.infer<typeof assignmentSchema>> {
     for (;;) {
         const message = messageSchema.parse(JSON.parse(await readLine(socket)))
         if (message.type === "load") return message
         const drawn = random?.draws ?? 0
+        Object.assign(process.env, message.environment)
         await import(message.entrypoint)
         socket.write(warmLine((random?.draws ?? 0) - drawn))
     }
@@ -83,7 +85,7 @@ const assignmentSchema = z.object({
 
 const messageSchema = z.discriminatedUnion("type", [
     assignmentSchema,
-    z.object({ type: z.literal("prepare"), entrypoint: z.string().refine(isAbsolute, "entrypoint must be absolute") })
+    assignmentSchema.extend({ type: z.literal("prepare") })
 ])
 
 export { runGenericHost }

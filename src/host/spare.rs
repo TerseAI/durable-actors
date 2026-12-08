@@ -267,8 +267,8 @@ async fn serve_guest_slot() -> Result<(Option<crate::node_cache::GuestSlotKeys>,
 }
 
 /// Waits for the VM's token. A VM that a deployment's snapshot is taken from is first handed the
-/// deployment's code on a disk: it has the executor import it and reports `prepared`, or `failed:`
-/// with the reason.
+/// deployment's code on a disk and its project's secrets: it has the executor import the code
+/// with them and reports `prepared`, or `failed:` with the reason.
 async fn wait_for_token(
     resume: &Path,
     executor: &mut WarmExecutor,
@@ -300,19 +300,23 @@ async fn wait_for_token(
 #[derive(serde::Deserialize)]
 struct PreparedCode {
     bundle: String,
+    #[serde(default)]
+    secrets: crate::sandbox::secrets::CustomerSecrets,
 }
 
-/// Has the executor import the bundle from the disk init mounted at `/customer`.
+/// Has the executor import the bundle from the disk init mounted at `/customer`, with the
+/// project's secrets in its environment as when a host is assigned.
 async fn import_prepared(code: &str, executor: &mut WarmExecutor) -> Result<String> {
-    let code: PreparedCode = serde_json::from_str(code)?;
+    // The parser's own error can quote the text it rejects, which holds the secrets.
+    let code: PreparedCode = serde_json::from_str(code)
+        .map_err(|_| anyhow::anyhow!("the code to prepare is malformed"))?;
     let bundle = crate::bundle::ActorBundle::decode(&code.bundle)?;
     ensure!(
         bundle.is_installed(Path::new("/customer")).await,
         "the VM's code disk does not hold its bundle"
     );
-    executor
-        .prepare(&format!("/customer/{}", bundle.entrypoint()?))
-        .await?;
+    let entrypoint = format!("/customer/{}", bundle.entrypoint()?);
+    executor.prepare(&entrypoint, code.secrets).await?;
     Ok(bundle.key())
 }
 

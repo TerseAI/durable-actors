@@ -19,13 +19,17 @@ pub(crate) struct RemoteSandboxProvider {
     secrets: Arc<dyn SecretResolver>,
     assignment: Arc<dyn HostAssignment>,
     /// Sandboxes started while their host's claim was made, by name.
-    prestarts: Mutex<HashMap<String, tokio::task::JoinHandle<Result<SpareHandle>>>>,
-    /// Secrets resolved while their host's claim is made and its sandbox starts, by sandbox name.
+    prestarts: Mutex<HashMap<String, Start>>,
+    /// Secrets resolved while their host's claim is made, by sandbox name, until a sandbox
+    /// started ahead of the host takes them.
     secret_fetches: Mutex<HashMap<String, SecretFetch>>,
 }
 
 /// A project's secrets, and the milliseconds resolving them took.
-type SecretFetch = tokio::task::JoinHandle<Result<(CustomerSecrets, u64)>>;
+type Secrets = (CustomerSecrets, u64);
+type SecretFetch = tokio::task::JoinHandle<Result<Secrets>>;
+/// A sandbox that starts for its actor, and the secrets it starts with.
+type Start = tokio::task::JoinHandle<Result<(SpareHandle, Secrets)>>;
 
 impl RemoteSandboxProvider {
     pub(super) fn new(
@@ -44,18 +48,54 @@ impl RemoteSandboxProvider {
         })
     }
 
-    /// The pool's spare for `request`'s host, the sandbox prestarted for it, or a new one.
-    async fn host_spare(&self, request: &EnsureHostRequest) -> Result<SpareHandle> {
+    /// The host's sandbox, and its project's secrets unless they could not be resolved. A sandbox
+    /// that starts for its actor starts with the secrets; any other is taken or created while
+    /// they resolve.
+    async fn spare_and_secrets(
+        &self,
+        request: &EnsureHostRequest,
+    ) -> Result<(SpareHandle, Result<Secrets>)> {
+        if request.spare.is_none() && self.cluster.starts_for_actors() {
+            let (spare, secrets) = self.start_for(request)?.await??;
+            return Ok((spare, Ok(secrets)));
+        }
+        // Taken before the spare, whose pool claim abandons what was started ahead of the host.
+        let secrets = self.secret_fetch(request)?;
+        let (spare, secrets) = tokio::join!(self.host_spare(request), secrets);
+        Ok((spare?, secrets.unwrap_or_else(|error| Err(error.into()))))
+    }
+
+    /// The sandbox started ahead of `request`'s host, or one started now.
+    fn start_for(&self, request: &EnsureHostRequest) -> Result<Start> {
         let name = actor_sandbox_name(&request.session_id);
+        if let Some(start) = self.prestarts.lock().unwrap().remove(&name) {
+            return Ok(start);
+        }
+        Ok(self.start(spare_request(request), self.secret_fetch(request)?))
+    }
+
+    /// Asks for an actor's sandbox once its project's secrets are resolved: the sandbox imports
+    /// the actor's code with them before its host is assigned.
+    fn start(&self, mut request: CreateSpareRequest, secrets: SecretFetch) -> Start {
+        let cluster = self.cluster.clone();
+        tokio::spawn(async move {
+            validate_image(&request.image_ref)?;
+            let (secrets, secrets_ms) = secrets.await??;
+            if let Some(placement) = &mut request.placement {
+                placement.secrets = secrets.clone();
+            }
+            let spare = cluster.create_spare(&request).await?;
+            Ok((spare, (secrets, secrets_ms)))
+        })
+    }
+
+    /// The pool's spare for `request`'s host, or a new sandbox.
+    async fn host_spare(&self, request: &EnsureHostRequest) -> Result<SpareHandle> {
         if let Some(spare) = &request.spare {
-            self.abandon_prestart(&name);
+            self.abandon_prestart(&actor_sandbox_name(&request.session_id));
             return Ok(spare.clone());
         }
-        let prestarted = self.prestarts.lock().unwrap().remove(&name);
-        match prestarted {
-            Some(task) => task.await?,
-            None => self.create_spare(&spare_request(request)).await,
-        }
+        self.create_spare(&spare_request(request)).await
     }
 
     /// The fetch started ahead of `request`'s host, or one started now.
@@ -158,14 +198,12 @@ impl SandboxProvider for RemoteSandboxProvider {
         if !self.cluster.starts_for_actors() {
             return;
         }
-        if let Err(error) = validate_image(&request.image_ref) {
-            tracing::warn!(%error, "sandbox not prestarted");
+        let Some(secrets) = self.secret_fetches.lock().unwrap().remove(&request.name) else {
             return;
-        }
-        let cluster = self.cluster.clone();
+        };
         let name = request.name.clone();
-        let task = tokio::spawn(async move { cluster.create_spare(&request).await });
-        self.prestarts.lock().unwrap().insert(name, task);
+        let start = self.start(request, secrets);
+        self.prestarts.lock().unwrap().insert(name, start);
     }
 
     fn prefetch_secrets(&self, name: &str, project_id: &str, revision: &[String]) -> Result<()> {
@@ -187,7 +225,7 @@ impl SandboxProvider for RemoteSandboxProvider {
         };
         let cluster = self.cluster.clone();
         tokio::spawn(async move {
-            if let Ok(Ok(spare)) = task.await {
+            if let Ok(Ok((spare, _))) = task.await {
                 if let Err(error) = cluster.retire_spare(&spare).await {
                     tracing::warn!(%error, resource = %spare.resource_id, "failed to retire prestarted sandbox");
                 }
@@ -198,14 +236,11 @@ impl SandboxProvider for RemoteSandboxProvider {
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle> {
         let started_at_ms = now_ms()?;
         let reused = request.spare.is_some();
-        // Taken before the spare, whose pool claim abandons what was started ahead of the host.
-        let secrets = self.secret_fetch(request)?;
-        let (spare, secrets) = tokio::join!(self.host_spare(request), secrets);
-        let spare = spare?;
+        let (spare, secrets) = self.spare_and_secrets(request).await?;
         let spare_ready_at_ms = now_ms()?;
         self.cluster.claimed(&spare);
         let result = async {
-            let (secrets, secrets_ms) = secrets??;
+            let (secrets, secrets_ms) = secrets?;
             let handle = self.assign(request, &spare, secrets).await?;
             anyhow::Ok((handle, secrets_ms))
         }
@@ -338,6 +373,7 @@ fn spare_request(request: &EnsureHostRequest) -> CreateSpareRequest {
             actor,
             node: request.preferred_node.clone(),
             code: request.code_snapshot.clone(),
+            secrets: CustomerSecrets::default(),
         }),
     }
 }
@@ -381,6 +417,7 @@ pub(super) trait SandboxCluster: Send + Sync {
     /// Runs as `spare` is handed to an actor, without delaying the assignment.
     fn claimed(&self, _spare: &SpareHandle) {}
     /// Whether every sandbox starts for its actor, so one can start before the actor is claimed.
+    /// Such a sandbox is created with the secrets of its actor's project.
     fn starts_for_actors(&self) -> bool {
         false
     }

@@ -432,7 +432,9 @@ fn resume(request: &Value) -> Result<Value> {
 
 /// Mounts a VM's deployment's code and has the host import it before a snapshot of the VM is
 /// taken, with its own clock and randomness for whatever the code draws while it loads, under the
-/// memory limit of the actor the snapshot is built for. Replies once the executor imported it.
+/// memory limit of the actor the snapshot is built for. The request's `code` names the bundle and
+/// carries the project's secrets, which the host hands its executor for the import. Replies once
+/// the executor imported it.
 fn prepare(request: &Value) -> Result<Value> {
     set_clock_and_entropy(request)?;
     limit_memory(request)?;

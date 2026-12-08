@@ -1,5 +1,6 @@
 //! Secret delivery for Firecracker microVMs: the control plane resolves a project's secrets
-//! while the actor's VM starts and sends them with the host's assignment.
+//! before it asks a node for the actor's VM, and sends them to the node, which builds the
+//! deployment's code snapshot with them, and with the host's assignment.
 
 use std::{
     collections::{BTreeMap, HashMap},

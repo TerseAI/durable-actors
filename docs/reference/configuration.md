@@ -251,7 +251,9 @@ The pool manager reports kills, and only for Kubernetes sandboxes. When it resta
 
 ## Secrets
 
-A project's secrets are the environment variables its actor code reads. The control plane resolves them from a secret store while the actor's host starts and sends them with the host's assignment, apart from the rest of the host's environment. Firecracker microVMs, GKE Sandbox pods and Modal sandboxes all receive them this way. A host holds them in memory until its executor has loaded the actor's code; they are never written to disk or logged, and a spare holds none before it is assigned.
+A project's secrets are the environment variables its actor code reads. The control plane resolves them from a secret store while the actor's host starts and sends them with the host's assignment, apart from the rest of the host's environment. Firecracker microVMs, GKE Sandbox pods and Modal sandboxes all receive them this way. A host holds them in memory until its executor has loaded the actor's code; they are never logged, and on GKE Sandbox and Modal they are never written to disk and a spare holds none before it is assigned.
+
+For a Firecracker microVM the control plane resolves the secrets before it asks a node for the VM and sends them with that request too. The node builds each deployment's code snapshot with them in the executor's environment, so code that reads a secret as its module loads finds it, and later VMs of the deployment start from that snapshot with the secrets already in memory. The snapshot is a file on the node's local disk. A node keeps one per deployment, VM size and set of secret values: a VM starts only from a snapshot built with the secrets its host is assigned, and when a deployment's VM arrives with other values the node deletes the snapshots of that deployment and size built with the earlier ones. Snapshots that go unused for six hours are deleted, and a node that restarts keeps none.
 
 | Variable | Default | Description |
 | --- | --- | --- |

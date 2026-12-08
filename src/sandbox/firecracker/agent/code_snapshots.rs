@@ -1,7 +1,13 @@
 //! What the node keeps per deployment and VM shape: a disk image of the deployment's code, and a
 //! snapshot of the shape's template with that disk mounted and the code imported by the executor,
 //! paused again before its resume gate. Both are made after a deployment's first VM here, and hold
-//! no actor, no token and no secrets. A deployment whose snapshot cannot be taken keeps the disk.
+//! no actor and no token. A deployment whose snapshot cannot be taken keeps the disk.
+//!
+//! The executor imports the code with the project's secrets in its environment, as an assigned
+//! host's executor does, so the snapshot's memory holds them. The secrets' values are part of
+//! what names a deployment's disk and snapshot: a VM starts from a snapshot built with the
+//! secrets its host is assigned, and a build for other values deletes what the earlier ones
+//! built.
 
 use std::{
     collections::HashMap,
@@ -10,8 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, ensure};
-use aws_lc_rs::digest::{SHA256, digest};
+use anyhow::{Result, bail, ensure};
+use aws_lc_rs::digest::{Context as Digest, SHA256, digest};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -24,9 +30,15 @@ use super::{
     jail::{Jail, Limits, publish},
     templates::{TEMPLATE_SLOT, Template, Templates, link_images},
 };
-use crate::{bundle::ActorBundle, sandbox::firecracker::shape::VmShape};
+use crate::{
+    bundle::ActorBundle,
+    sandbox::{firecracker::shape::VmShape, secrets::CustomerSecrets},
+};
 
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Follows a key's project and bundle when secrets name it too; the encoding of neither part
+/// uses it.
+const SECRETS_MARK: char = '.';
 /// A deployment whose build failed gets another one after this long.
 const RETRY_AFTER: Duration = Duration::from_secs(600);
 /// Each snapshot is a VM's memory beside its code, so the least recently used go once they hold
@@ -37,6 +49,9 @@ type Snapshots = HashMap<(VmShape, String), Snapshot>;
 
 pub(super) struct CodeSnapshots {
     root: PathBuf,
+    /// Drawn as the agent starts and hashed with each set of secrets, so the name of a directory
+    /// says nothing about the values.
+    salt: [u8; 16],
     snapshots: Mutex<Snapshots>,
 }
 
@@ -65,8 +80,24 @@ impl CodeSnapshots {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
+            salt: uuid::Uuid::new_v4().into_bytes(),
             snapshots: Mutex::default(),
         }
+    }
+
+    /// Names what is kept for a VM's code: its project and bundle, and for a project with
+    /// secrets a SHA-256 digest of their names and values in name order, so each set of values
+    /// has its own.
+    pub fn key(&self, project_id: &str, bundle: &ActorBundle, secrets: &CustomerSecrets) -> String {
+        let code = bundle.key_in(project_id);
+        if secrets.is_empty() {
+            return code;
+        }
+        let mut hash = Digest::new(&SHA256);
+        hash.update(&self.salt);
+        hash.update(&secrets.to_json());
+        let secrets = URL_SAFE_NO_PAD.encode(hash.finish());
+        format!("{code}{SECRETS_MARK}{secrets}")
     }
 
     /// Snapshots hold the image's guest, so an agent that starts keeps none from before.
@@ -127,14 +158,34 @@ impl CodeSnapshots {
         self.root.join(shape.key()).join(key)
     }
 
+    /// Forgets and deletes what the deployment's code has under other secrets than `key`'s, so
+    /// the values a project replaced leave the node's disk. A build still running for them keeps
+    /// nothing.
+    pub async fn supersede(&self, shape: VmShape, key: &str) {
+        let superseded = superseded(&mut self.snapshots.lock().unwrap(), shape, key);
+        for other in superseded {
+            let _ = tokio::fs::remove_dir_all(self.directory(shape, &other)).await;
+        }
+    }
+
+    /// Records what a build left in the directory, or deletes it when the build's claim is gone.
+    pub async fn keep(&self, shape: VmShape, key: &str, snapshot: bool) -> Result<()> {
+        if self.built(shape, key, snapshot) {
+            return Ok(());
+        }
+        let _ = tokio::fs::remove_dir_all(self.directory(shape, key)).await;
+        bail!("the code's build was superseded")
+    }
+
     /// Records what the directory holds: the code's disk, and with `snapshot` the VM snapshot
-    /// too. Until then the build keeps its claim.
-    pub fn built(&self, shape: VmShape, key: &str, snapshot: bool) {
+    /// too. Until then the build keeps its claim; returns whether it still had one.
+    fn built(&self, shape: VmShape, key: &str, snapshot: bool) -> bool {
         let directory = self.directory(shape, key);
         let mut snapshots = self.snapshots.lock().unwrap();
         let claimed = match snapshots.get(&(shape, key.to_owned())) {
             Some(Snapshot::Unavailable { since }) => *since,
-            _ => Instant::now(),
+            Some(Snapshot::Built { .. }) => Instant::now(),
+            None => return false,
         };
         let built = Snapshot::Built {
             bytes: disk_bytes(&directory),
@@ -143,6 +194,7 @@ impl CodeSnapshots {
             disk_only_since: (!snapshot).then_some(claimed),
         };
         snapshots.insert((shape, key.to_owned()), built);
+        true
     }
 
     /// Deletes snapshots no VM started from for `unused`, then the least recently used until the
@@ -158,6 +210,21 @@ impl CodeSnapshots {
             let _ = tokio::fs::remove_dir_all(directory).await;
         }
     }
+}
+
+/// Forgets what `key`'s project and bundle have in `shape` under other secrets, built or being
+/// built, and returns their keys.
+fn superseded(snapshots: &mut Snapshots, shape: VmShape, key: &str) -> Vec<String> {
+    let code = code_of(key);
+    snapshots
+        .extract_if(|(of, other), _| *of == shape && other != key && code_of(other) == code)
+        .map(|((_, other), _)| other)
+        .collect()
+}
+
+/// The part of a key that names its project and bundle.
+fn code_of(key: &str) -> &str {
+    key.split_once(SECRETS_MARK).map_or(key, |(code, _)| code)
 }
 
 /// Forgets the built snapshots that are unused or over `budget` and returns their directories. One
@@ -217,10 +284,12 @@ pub(super) async fn read_code(
 }
 
 /// What the VM a snapshot is taken from is handed: the encoded bundle, the disk that holds its
-/// files, and the memory its executor may hold while it imports them.
+/// files, the project's secrets its executor imports them with, and the memory the executor may
+/// hold meanwhile.
 pub(super) struct Code<'a> {
     pub bundle: &'a str,
     pub disk: &'a Path,
+    pub secrets: &'a CustomerSecrets,
     pub memory_max_bytes: u64,
 }
 
@@ -275,7 +344,7 @@ async fn restore_and_snapshot(
         "realtime_ns": super::vms::now_ns()?,
         "entropy": super::vms::entropy()?,
         "memory_max_bytes": code.memory_max_bytes,
-        "code": {"bundle": code.bundle},
+        "code": {"bundle": code.bundle, "secrets": code.secrets},
         "await_s": PREPARE_TIMEOUT.as_secs_f64(),
     }))
     .await?;

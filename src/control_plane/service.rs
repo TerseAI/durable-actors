@@ -1826,6 +1826,7 @@ impl SandboxHostProvisioner {
                 actor: actor.clone(),
                 node: node.map(str::to_owned),
                 code: spec.code_snapshot.clone(),
+                secrets: Default::default(),
             }),
         })
     }

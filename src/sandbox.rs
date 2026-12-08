@@ -113,6 +113,9 @@ pub struct SparePlacement {
     pub node: Option<String>,
     /// The actor's encoded code bundle.
     pub code: Option<String>,
+    /// The secrets of the actor's project, which the provider fills in once it has resolved them
+    /// for a sandbox that imports the code before its host is assigned.
+    pub(crate) secrets: secrets::CustomerSecrets,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -219,7 +222,8 @@ pub struct ActorHostProvisioning {
     pub host_ready_observed_at_ms: Option<u64>,
     pub route_read_at_ms: Option<u64>,
     pub completed_at_ms: u64,
-    /// How long resolving the project's secrets took, beside the sandbox's start.
+    /// How long resolving the project's secrets took: beside the sandbox's start, or ahead of it
+    /// for a sandbox that starts with them.
     #[serde(default)]
     pub secrets_ms: Option<u64>,
     #[serde(default)]
@@ -294,8 +298,9 @@ pub trait SandboxProvider: Send + Sync {
         Ok(())
     }
 
-    /// Starts the sandbox `request` names before its host is ensured; [`Self::ensure_host`] for
-    /// that sandbox takes it.
+    /// Starts the sandbox `request` names before its host is ensured, once the secrets
+    /// [`Self::prefetch_secrets`] fetches for it are resolved; [`Self::ensure_host`] for that
+    /// sandbox takes it.
     fn prestart(&self, _request: CreateSpareRequest) {}
     /// Retires the sandbox prestarted as `name`, unless a host took it.
     fn abandon_prestart(&self, _name: &str) {}
