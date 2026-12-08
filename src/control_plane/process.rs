@@ -209,14 +209,7 @@ async fn control_plane_routes(
     config: ControlPlaneProcessConfig,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<tonic::service::Routes> {
-    let issuer = super::ActorJwtIssuer::from_base64_pkcs8(
-        &config.jwt_signing_key,
-        config.jwt_key_id,
-        config.jwt_issuer.clone(),
-        config.authority_audience.clone(),
-        config.invocation_audience,
-        config.jwt_max_lifetime,
-    )?;
+    let issuer = jwt_issuer(&config)?;
     let auth = ActorJwtVerifier::for_scope(
         issuer.verifier_keys_json()?,
         config.jwt_issuer,
@@ -351,7 +344,14 @@ async fn control_plane_routes(
     let (secrets, secret_writer) =
         customer_secrets(&config.secrets, &database, redis.as_ref()).await?;
     // Every replica watches the same pods, so only the pool manager reports their kills.
-    let provider = sandbox_provider(&config.sandbox_provider, connections, None, secrets).await?;
+    let provider = sandbox_provider(
+        &config.sandbox_provider,
+        &issuer,
+        connections,
+        None,
+        secrets,
+    )
+    .await?;
     let mut provisioner = sandbox_provisioner(
         config.sandbox_provider,
         provider,
@@ -419,6 +419,17 @@ async fn control_plane_routes(
     );
     let internal_api = service.into_internal_service();
     Ok(tonic::service::Routes::from(public_api).add_service(internal_api))
+}
+
+fn jwt_issuer(config: &ControlPlaneProcessConfig) -> Result<super::ActorJwtIssuer> {
+    super::ActorJwtIssuer::from_base64_pkcs8(
+        &config.jwt_signing_key,
+        config.jwt_key_id.clone(),
+        config.jwt_issuer.clone(),
+        config.authority_audience.clone(),
+        config.invocation_audience.clone(),
+        config.jwt_max_lifetime,
+    )
 }
 
 async fn snapshot_store(
@@ -528,6 +539,7 @@ fn sandbox_provisioner(
 
 async fn sandbox_provider(
     config: &SandboxProviderConfig,
+    issuer: &super::ActorJwtIssuer,
     connections: crate::sandbox::connections::HostConnections,
     kills: Option<KillReporting>,
     secrets: Arc<dyn SecretResolver>,
@@ -537,7 +549,13 @@ async fn sandbox_provider(
             crate::sandbox::gke::provider(gke.clone(), secrets, connections, kills).await?
         }
         SandboxBackend::Firecracker(firecracker) => {
-            crate::sandbox::firecracker::provider(firecracker.clone(), secrets, connections).await?
+            crate::sandbox::firecracker::provider(
+                firecracker.clone(),
+                issuer.clone(),
+                secrets,
+                connections,
+            )
+            .await?
         }
         SandboxBackend::Modal(modal) => {
             crate::sandbox::modal::provider(
@@ -620,7 +638,6 @@ fn firecracker_config(
             "DURABLE_ACTORS_FIRECRACKER_AGENT_PORT",
             7200,
         )? as u16,
-        agent_token: required(get, "DURABLE_ACTORS_FIRECRACKER_AGENT_TOKEN")?,
     })
 }
 
@@ -664,9 +681,12 @@ pub async fn serve_pool_manager(
         database.clone(),
     ));
     let kills = kill_reporting(&config, &database).await?;
+    // Requests to Firecracker agents carry tickets signed with the key serving replicas hold.
+    let issuer = jwt_issuer(&config)?;
     // Only serving replicas assign hosts, so the pool manager resolves no secrets.
     let provider = sandbox_provider(
         &config.sandbox_provider,
+        &issuer,
         crate::sandbox::connections::HostConnections::new()?,
         kills,
         Arc::new(NoSecrets),
@@ -705,6 +725,7 @@ pub async fn serve_pool_manager(
     if let SandboxBackend::Firecracker(firecracker) = &config.sandbox_provider.backend {
         tokio::spawn(crate::sandbox::firecracker::capacity::run(
             firecracker.clone(),
+            issuer,
             stop.clone(),
         ));
     }

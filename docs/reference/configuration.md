@@ -122,6 +122,8 @@ Every deployment must have a valid `organization_id`; local development uses `lo
 | `DURABLE_ACTORS_INVOKE_JWT_AUDIENCE`    | `durable-actors-invoke`        | Actor-call audience.                                                               |
 | `DURABLE_ACTORS_JWT_MAX_TTL_SECONDS`    | `86400`                        | Positive maximum credential lifetime in seconds.                                   |
 
+The control plane and the pool manager sign every request they make to a Firecracker node's agent with the signing key. Each request carries its own ticket, which names the node, the request's method and path and the SHA-256 of its body, and expires after 60 seconds. An agent verifies tickets with the control plane's public keys, which it fetches from `/.well-known/jwks.json` under `FC_AGENT_CONTROL_PLANE_URL` when it starts, every ten minutes after, and once more when a ticket names a key it lacks. It answers `503` until it has the keys and `401` to a request without a valid ticket for it. Where the control plane sets `DURABLE_ACTORS_JWT_ISSUER` or `DURABLE_ACTORS_AUTHORITY_JWT_AUDIENCE`, set `FC_AGENT_JWT_ISSUER` and `FC_AGENT_AUTHORITY_JWT_AUDIENCE` on the agents to the same values.
+
 ## Kubernetes hosting
 
 Use the [self-hosting guide](../self-hosting.md) and [Helm chart](../../charts/durable-actors/README.md) to run on GKE Sandbox with PostgreSQL and one Standard GCS bucket. One controller handles HTTP and WebSockets, and actor pods start on demand. The chart sets `DURABLE_ACTORS_SPARE_IDLE=0`, or `DURABLE_ACTORS_SPARE_TIERS` from `actors.tiers`; the runtime's standalone default above remains 64.

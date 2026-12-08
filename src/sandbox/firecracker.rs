@@ -16,6 +16,7 @@ use super::{
     remote::{RemoteSandboxProvider, SandboxCluster},
     secrets::SecretResolver,
 };
+use crate::control_plane::{ActorJwtIssuer, agent_ticket::AgentRequest};
 
 pub mod agent;
 mod agents;
@@ -26,27 +27,28 @@ pub mod guest;
 mod placeholders;
 mod shape;
 
+use agents::Agent;
 use api::{CreateVm, Drain, Inventory};
 use shape::VmShape;
 
 /// Where the control plane finds the agents: the pods `agent_selector` matches in `namespace`,
-/// on `agent_port`, and the token they accept.
+/// on `agent_port`.
 #[derive(Clone)]
 pub(crate) struct FirecrackerConfig {
     pub namespace: String,
     pub agent_selector: String,
     pub agent_port: u16,
-    pub agent_token: String,
     /// Set where the pool manager sizes the node pool.
     pub capacity: Option<capacity::CapacityConfig>,
 }
 
 pub(crate) async fn provider(
     config: FirecrackerConfig,
+    issuer: ActorJwtIssuer,
     secrets: Arc<dyn SecretResolver>,
     connections: super::connections::HostConnections,
 ) -> Result<RemoteSandboxProvider> {
-    let fleet = Arc::new(Fleet::new(config).await?);
+    let fleet = Arc::new(Fleet::new(config, issuer).await?);
     RemoteSandboxProvider::new("firecracker", Arc::new(fleet), secrets, connections)
 }
 
@@ -54,13 +56,18 @@ pub(crate) struct Fleet {
     http: reqwest::Client,
     pods: agents::AgentPods,
     config: FirecrackerConfig,
+    /// Signs the ticket each request to an agent carries.
+    issuer: ActorJwtIssuer,
     view: Mutex<FleetView>,
     /// Held by the one survey running, which a burst's other placements wait for.
     surveying: tokio::sync::Mutex<()>,
-    /// The agents found by the last listing, which changes only as nodes come and go, and whether
-    /// each is leaving.
-    hosts: tokio::sync::Mutex<Option<(Instant, HashMap<String, bool>)>>,
+    /// The agents found by the last listing, by address; it changes only as nodes come and go.
+    hosts: Mutex<Option<(Instant, Agents)>>,
+    /// Held by the one listing running.
+    listing: tokio::sync::Mutex<()>,
 }
+
+type Agents = Arc<HashMap<String, Agent>>;
 
 /// Each agent's free memory from the last survey, less the VMs placed since, so a burst costs one
 /// survey of the fleet rather than one per VM.
@@ -75,7 +82,7 @@ const SURVEY_INTERVAL: Duration = Duration::from_secs(1);
 const HOST_LISTING_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Fleet {
-    pub async fn new(config: FirecrackerConfig) -> Result<Self> {
+    pub async fn new(config: FirecrackerConfig, issuer: ActorJwtIssuer) -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(1))
@@ -84,9 +91,11 @@ impl Fleet {
             pods: agents::AgentPods::connect(&config.namespace, config.agent_selector.clone())
                 .await?,
             config,
+            issuer,
             view: Mutex::default(),
             surveying: tokio::sync::Mutex::new(()),
-            hosts: tokio::sync::Mutex::default(),
+            hosts: Mutex::default(),
+            listing: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -138,13 +147,13 @@ impl Fleet {
     /// Every agent's inventory; one that doesn't answer is left out.
     async fn survey(&self) -> Result<HashMap<String, Inventory>> {
         let agents = self.agents().await?;
-        let surveyed = futures_util::future::join_all(agents.iter().map(|(agent, leaving)| {
-            let inventory = self.inventory(agent);
+        let surveyed = futures_util::future::join_all(agents.iter().map(|(address, agent)| {
+            let inventory = self.inventory(address);
             async move {
                 let inventory = inventory.await;
                 (
-                    agent.clone(),
-                    inventory.map(|inventory| inventory.leaving(*leaving)),
+                    address.clone(),
+                    inventory.map(|inventory| inventory.leaving(agent.leaving)),
                 )
             }
         }))
@@ -170,32 +179,36 @@ impl Fleet {
         }
     }
 
-    async fn agents(&self) -> Result<HashMap<String, bool>> {
-        let mut hosts = self.hosts.lock().await;
-        if let Some((listed, agents)) = hosts.as_ref()
-            && listed.elapsed() < HOST_LISTING_INTERVAL
+    async fn agents(&self) -> Result<Agents> {
+        self.listed_within(HOST_LISTING_INTERVAL).await
+    }
+
+    async fn listed_within(&self, age: Duration) -> Result<Agents> {
+        let _listing = self.listing.lock().await;
+        if let Some((listed, agents)) = self.hosts.lock().unwrap().as_ref()
+            && listed.elapsed() < age
         {
             return Ok(agents.clone());
         }
-        let agents: HashMap<String, bool> = self
-            .pods
-            .running()
-            .await?
-            .into_iter()
-            .map(|agent| {
-                let address = format!("{}:{}", agent.address, self.config.agent_port);
-                (address, agent.leaving)
-            })
-            .collect();
-        *hosts = Some((Instant::now(), agents.clone()));
+        let agents: Agents = Arc::new(
+            self.pods
+                .running()
+                .await?
+                .into_iter()
+                .map(|agent| {
+                    let address = format!("{}:{}", agent.address, self.config.agent_port);
+                    (address, agent)
+                })
+                .collect(),
+        );
+        *self.hosts.lock().unwrap() = Some((Instant::now(), agents.clone()));
         Ok(agents)
     }
 
     async fn inventory(&self, agent: &str) -> Result<Inventory> {
         Ok(self
-            .http
-            .get(format!("http://{agent}/inventory"))
-            .bearer_auth(&self.config.agent_token)
+            .request(agent, reqwest::Method::GET, "/inventory", Vec::new())
+            .await?
             .timeout(Duration::from_secs(5))
             .send()
             .await?
@@ -204,12 +217,12 @@ impl Fleet {
             .await?)
     }
 
-    async fn create_on(&self, agent: &str, request: &CreateVm) -> Result<SpareHandle, Placement> {
+    async fn create_on(&self, agent: &str, vm: &CreateVm) -> Result<SpareHandle, Placement> {
+        let body = serde_json::to_vec(vm).map_err(|error| Placement::Failed(error.into()))?;
         let response = self
-            .http
-            .post(format!("http://{agent}/vms"))
-            .bearer_auth(&self.config.agent_token)
-            .json(request)
+            .request(agent, reqwest::Method::POST, "/vms", body)
+            .await
+            .map_err(Placement::Unavailable)?
             .send()
             .await
             .map_err(|error| Placement::Unavailable(error.into()))?;
@@ -222,6 +235,53 @@ impl Fleet {
             .json()
             .await
             .map_err(|error| Placement::Failed(error.into()))
+    }
+
+    /// A request to `agent` with the ticket its node's agent takes for exactly this method, path
+    /// and body.
+    async fn request(
+        &self,
+        agent: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<reqwest::RequestBuilder> {
+        let node = self.node_of(agent).await?;
+        let ticket = self.issuer.issue_agent_ticket(&AgentRequest {
+            node: &node,
+            method: method.as_str(),
+            path,
+            body: &body,
+        })?;
+        let request = self
+            .http
+            .request(method, format!("http://{agent}{path}"))
+            .bearer_auth(ticket);
+        Ok(match body.is_empty() {
+            true => request,
+            false => request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body),
+        })
+    }
+
+    /// The node `agent` runs on, as Kubernetes names it. The last listing answers, however old,
+    /// so a wake doesn't wait for one; an agent it lacks may have started since, so the listing is
+    /// taken again unless it is as fresh as a survey.
+    async fn node_of(&self, agent: &str) -> Result<String> {
+        if let Some(node) = self.listed_node(agent) {
+            return Ok(node);
+        }
+        let agents = self.listed_within(SURVEY_INTERVAL).await?;
+        let listed = agents
+            .get(agent)
+            .with_context(|| format!("Firecracker agent {agent} is not running"))?;
+        Ok(listed.node.clone())
+    }
+
+    fn listed_node(&self, agent: &str) -> Option<String> {
+        let hosts = self.hosts.lock().unwrap();
+        Some(hosts.as_ref()?.1.get(agent)?.node.clone())
     }
 }
 
@@ -353,9 +413,13 @@ fn stopped(
 impl Fleet {
     async fn delete_vm(&self, agent: &str, name: &str) -> Result<()> {
         let response = self
-            .http
-            .delete(format!("http://{agent}/vms/{name}"))
-            .bearer_auth(&self.config.agent_token)
+            .request(
+                agent,
+                reqwest::Method::DELETE,
+                &format!("/vms/{name}"),
+                Vec::new(),
+            )
+            .await?
             .send()
             .await?;
         if response.status() != reqwest::StatusCode::NOT_FOUND {
@@ -371,18 +435,17 @@ impl Fleet {
         let drain = Drain {
             deadline_seconds: Some(deadline.as_secs()),
         };
-        let request = self.http.post(format!("http://{agent}/drain")).json(&drain);
-        self.send(request).await
-    }
-
-    pub async fn undrain(&self, agent: &str) -> Result<()> {
-        self.send(self.http.delete(format!("http://{agent}/drain")))
+        self.send(agent, reqwest::Method::POST, serde_json::to_vec(&drain)?)
             .await
     }
 
-    async fn send(&self, request: reqwest::RequestBuilder) -> Result<()> {
-        request
-            .bearer_auth(&self.config.agent_token)
+    pub async fn undrain(&self, agent: &str) -> Result<()> {
+        self.send(agent, reqwest::Method::DELETE, Vec::new()).await
+    }
+
+    async fn send(&self, agent: &str, method: reqwest::Method, body: Vec<u8>) -> Result<()> {
+        self.request(agent, method, "/drain", body)
+            .await?
             .send()
             .await?
             .error_for_status()?;

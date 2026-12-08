@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use super::{FirecrackerConfig, Fleet, api::Inventory, placeholders::Placeholders};
+use crate::control_plane::ActorJwtIssuer;
 
 /// The Deployment that holds one placeholder pod on each node, which the cluster autoscaler
 /// follows, and the bounds on its replicas.
@@ -61,11 +62,15 @@ impl Drains for Arc<Fleet> {
 }
 
 /// Runs in the pool manager until `stop`.
-pub(crate) async fn run(config: FirecrackerConfig, stop: CancellationToken) {
+pub(crate) async fn run(
+    config: FirecrackerConfig,
+    issuer: ActorJwtIssuer,
+    stop: CancellationToken,
+) {
     let Some(capacity) = config.capacity.clone() else {
         return;
     };
-    let mut capacity = match Capacity::connect(config, capacity).await {
+    let mut capacity = match Capacity::connect(config, issuer, capacity).await {
         Ok(capacity) => capacity,
         Err(error) => {
             return tracing::warn!(error = %format!("{error:#}"), "Firecracker capacity disabled");
@@ -93,8 +98,12 @@ struct Capacity {
 }
 
 impl Capacity {
-    async fn connect(config: FirecrackerConfig, capacity: CapacityConfig) -> Result<Self> {
-        let fleet = Arc::new(Fleet::new(config).await?);
+    async fn connect(
+        config: FirecrackerConfig,
+        issuer: ActorJwtIssuer,
+        capacity: CapacityConfig,
+    ) -> Result<Self> {
+        let fleet = Arc::new(Fleet::new(config, issuer).await?);
         Ok(Self {
             nodes: Box::new(Placeholders::connect(&capacity.namespace, capacity.deployment).await?),
             drains: Some(Box::new(fleet.clone())),

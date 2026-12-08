@@ -2,20 +2,25 @@
 //! VM `n` lives in network namespace `fc<n>`, reached on the agent's pod IP at ports `20000 + 2n`
 //! (host) and `20001 + 2n` (assignment).
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{Path, Request, State},
+    extract::{Path, State},
     http::StatusCode,
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
+    middleware,
     routing::{delete, get, post},
 };
 
 use super::api::{CreateVm, Drain, Inventory};
-use crate::sandbox::SpareHandle;
+use crate::{
+    control_plane::{
+        agent_ticket::AgentTicketVerifier,
+        published_keys::{ControlPlaneKeySet, PublishedKeys},
+    },
+    sandbox::SpareHandle,
+};
 
 mod code_disk;
 mod code_snapshots;
@@ -29,13 +34,16 @@ mod page_faults;
 mod parked;
 mod telemetry;
 mod templates;
+mod tickets;
 mod vms;
 
 use config::AgentConfig;
+use tickets::{TicketKeys, Tickets};
 use vms::{CreateError, Retired, Vms};
 
 pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Result<()> {
     let config = Arc::new(AgentConfig::from_env()?);
+    let tickets = Arc::new(Tickets::new(ticket_keys(&config), config.node.clone()));
     prepare_node(&config).await?;
     let telemetry = telemetry::Telemetry::connect(config.telemetry.as_ref(), &config.node).await?;
     let vms = Vms::new(config.clone(), telemetry);
@@ -49,12 +57,26 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/vms", post(create))
         .route("/vms/{name}", delete(retire))
         .route("/drain", post(drain).delete(undrain))
-        .layer(middleware::from_fn_with_state(config.clone(), authorize))
-        .with_state(vms.clone());
+        .layer(middleware::from_fn_with_state(tickets, tickets::authorize))
+        .with_state(vms.clone())
+        .into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, routes)
         .with_graceful_shutdown(drained(vms, shutdown))
         .await?;
     Ok(())
+}
+
+/// The control plane's keys, fetched in the background: the agent serves without them and
+/// answers 503 until it has them.
+fn ticket_keys(config: &AgentConfig) -> Arc<TicketKeys> {
+    let (issuer, audience) = (
+        config.tickets.issuer.clone(),
+        config.tickets.audience.clone(),
+    );
+    PublishedKeys::load(
+        Arc::new(ControlPlaneKeySet::of(&config.guest.control_plane_url)),
+        move |keys| AgentTicketVerifier::new(keys, &issuer, &audience),
+    )
 }
 
 /// The agent serves until it is told to stop and its VMs are gone, so a rolling update drains
@@ -104,25 +126,6 @@ async fn prepare_node(config: &AgentConfig) -> Result<()> {
             .with_context(|| format!("make {} read-only", to.display()))?;
     }
     Ok(())
-}
-
-async fn authorize(
-    State(config): State<Arc<AgentConfig>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let expected = format!("Bearer {}", config.token);
-    let given = request
-        .headers()
-        .get("authorization")
-        .map(|value| value.as_bytes());
-    if given.is_some_and(|given| {
-        aws_lc_rs::constant_time::verify_slices_are_equal(given, expected.as_bytes()).is_ok()
-    }) {
-        next.run(request).await
-    } else {
-        StatusCode::UNAUTHORIZED.into_response()
-    }
 }
 
 async fn inventory(State(vms): State<Arc<Vms>>) -> Json<Inventory> {

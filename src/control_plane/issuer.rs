@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use super::socket_ticket::{SocketGrant, SocketTicket};
+use super::{
+    agent_ticket::{AgentRequest, AgentTicket},
+    socket_ticket::{SocketGrant, SocketTicket},
+};
 use anyhow::{Context, Result, ensure};
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use base64::{
@@ -228,6 +231,18 @@ impl ActorJwtIssuer {
             self.issuer.clone(),
             self.socket_audience(),
         )
+    }
+
+    /// The ticket a Firecracker node's agent takes for exactly this request.
+    pub(crate) fn issue_agent_ticket(&self, request: &AgentRequest<'_>) -> Result<String> {
+        let ticket = AgentTicket::issued(
+            request,
+            self.issuer.clone(),
+            super::agent_ticket::audience(&self.authority_audience),
+            unix_millis()? / 1000,
+            i64::try_from(self.max_lifetime.as_secs())?,
+        );
+        self.sign(&ticket)
     }
 
     pub(crate) fn jwks_json(&self) -> Result<Vec<u8>> {

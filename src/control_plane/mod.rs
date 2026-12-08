@@ -1,5 +1,6 @@
 mod access;
 pub(crate) mod admin;
+pub(crate) mod agent_ticket;
 mod alarms;
 mod auth;
 mod client;
@@ -32,6 +33,7 @@ pub(crate) use process::{
 mod organization_limits;
 mod protocol;
 mod public_api;
+pub(crate) mod published_keys;
 mod regions;
 mod request_log;
 mod request_outcome;

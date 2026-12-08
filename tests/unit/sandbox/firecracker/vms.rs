@@ -67,10 +67,13 @@ fn a_retired_vm_whose_host_stopped_parks_the_database() {
 }
 
 fn config() -> AgentConfig {
-    use crate::sandbox::firecracker::agent::config::{GuestSettings, Images};
+    use crate::sandbox::firecracker::agent::config::{GuestSettings, Images, TicketConfig};
     AgentConfig {
         bind: "0.0.0.0:7200".into(),
-        token: "token".into(),
+        tickets: TicketConfig {
+            issuer: "issuer".into(),
+            audience: "authority:firecracker-agent".into(),
+        },
         node: "node-a".into(),
         pod_ip: "10.0.0.7".into(),
         directory: "/var/lib/fc-agent".into(),

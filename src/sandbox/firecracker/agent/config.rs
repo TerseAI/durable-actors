@@ -2,11 +2,15 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result};
 
-use crate::sandbox::ResourceLimits;
+use crate::{
+    control_plane::{DEFAULT_AUTHORITY_AUDIENCE, DEFAULT_JWT_ISSUER, agent_ticket},
+    sandbox::ResourceLimits,
+};
 
 pub(super) struct AgentConfig {
     pub bind: String,
-    pub token: String,
+    pub tickets: TicketConfig,
+    /// The Kubernetes node's name, which the control plane's tickets name.
     pub node: String,
     pub pod_ip: String,
     /// Local SSD: templates, jails and parked databases, which must share one filesystem for
@@ -38,6 +42,12 @@ pub(super) struct AgentConfig {
     pub images: Images,
     pub guest: GuestSettings,
     pub telemetry: Option<TelemetryConfig>,
+}
+
+/// What the tickets of the agent's control plane name. Its keys come from the control plane URL.
+pub(super) struct TicketConfig {
+    pub issuer: String,
+    pub audience: String,
 }
 
 /// The files every VM on the node starts from.
@@ -78,7 +88,13 @@ impl AgentConfig {
         let work = |name: &str, file: &str| PathBuf::from(or(name, &format!("/work/{file}")));
         Ok(Self {
             bind: or("FC_AGENT_BIND", "0.0.0.0:7200"),
-            token: var("FC_AGENT_TOKEN")?,
+            tickets: TicketConfig {
+                issuer: or("FC_AGENT_JWT_ISSUER", DEFAULT_JWT_ISSUER),
+                audience: agent_ticket::audience(&or(
+                    "FC_AGENT_AUTHORITY_JWT_AUDIENCE",
+                    DEFAULT_AUTHORITY_AUDIENCE,
+                )),
+            },
             node: var("FC_AGENT_NODE")?,
             pod_ip: var("FC_AGENT_POD_IP")?,
             directory: or("FC_AGENT_DIR", "/var/lib/fc-agent").into(),

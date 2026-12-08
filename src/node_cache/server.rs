@@ -16,8 +16,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 
 use super::{
-    FILE_CHUNK_BYTES, MAX_ENTRY_BYTES,
-    keys::HostTokens,
+    FILE_CHUNK_BYTES, HostTokens, MAX_ENTRY_BYTES,
     restores::{Restores, SlotPrepare, SlotRestore},
     slots::{SlotCheckout, SlotPark, SqliteSlots},
     store::DiskStore,
@@ -289,8 +288,9 @@ impl NodeCache {
             .and_then(|value| value.to_str().ok())
             .ok_or(StatusCode::UNAUTHORIZED)?;
         self.tokens
-            .verify(authorization)
-            .map_err(|_| StatusCode::UNAUTHORIZED)
+            .with(|verifier| verifier.authenticate_authorization(authorization).ok())
+            .flatten()
+            .ok_or(StatusCode::UNAUTHORIZED)
     }
 
     async fn serve(&self, key: &str) -> Response {

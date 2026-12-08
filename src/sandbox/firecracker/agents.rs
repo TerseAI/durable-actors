@@ -32,6 +32,8 @@ impl AgentPods {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Agent {
     pub address: String,
+    /// The Kubernetes node the agent runs on, which its tickets name.
+    pub node: String,
     /// Its pod is being deleted, so it drains and takes no new VMs.
     pub leaving: bool,
 }
@@ -41,6 +43,7 @@ pub(super) fn agent(pod: &Pod) -> Option<Agent> {
     let running = status.phase.as_deref() == Some("Running");
     Some(Agent {
         address: running.then(|| status.pod_ip.clone())??,
+        node: pod.spec.as_ref()?.node_name.clone()?,
         leaving: pod.metadata.deletion_timestamp.is_some(),
     })
 }

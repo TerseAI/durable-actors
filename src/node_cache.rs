@@ -3,9 +3,13 @@ use std::{future::Future, net::SocketAddr, path::PathBuf, sync::Arc, time::Durat
 use anyhow::{Context, Result, ensure};
 use tokio::net::TcpListener;
 
+use crate::control_plane::{
+    ActorJwtVerifier, ActorTokenPurpose,
+    published_keys::{ControlPlaneKeySet, PublishedKeys},
+};
+
 mod bases;
 mod client;
-mod keys;
 mod restores;
 mod server;
 mod slots;
@@ -53,7 +57,11 @@ pub async fn serve_node_cache(shutdown: impl Future<Output = ()> + Send + 'stati
         )
         .await?,
     );
-    let tokens = keys::HostTokens::load(config.verifier);
+    let verifier = config.verifier;
+    let tokens = HostTokens::load(
+        Arc::new(ControlPlaneKeySet::of(&config.control_plane_url)),
+        move |keys| verifier.verifier(keys),
+    );
     let listener = TcpListener::bind(config.bind).await?;
     tracing::info!(bind = %config.bind, "node cache is ready");
     let router = server::router(store, slots, tokens, bucket, Some(config.control_plane_url));
@@ -68,7 +76,7 @@ pub async fn serve_node_cache(shutdown: impl Future<Output = ()> + Send + 'stati
 pub(crate) async fn local_router(
     directory: PathBuf,
     slots: PathBuf,
-    verifier: crate::control_plane::ActorJwtVerifier,
+    verifier: ActorJwtVerifier,
 ) -> Result<axum::Router> {
     let store = Arc::new(
         store::DiskStore::open(directory.clone(), LOCAL_CAPACITY_BYTES, DEFAULT_MAX_ENTRIES)
@@ -81,7 +89,7 @@ pub(crate) async fn local_router(
     Ok(server::router(
         store,
         slots,
-        keys::HostTokens::fixed(verifier),
+        HostTokens::fixed(verifier),
         None,
         None,
     ))
@@ -90,19 +98,12 @@ pub(crate) async fn local_router(
 /// The control plane's keys as the guest slot's cache checks host tokens with. Every assignment and
 /// resume of the VM's host brings the current ones, so a VM suspended across a rotation keeps up.
 #[derive(Clone)]
-pub(crate) struct GuestSlotKeys(Arc<keys::HostTokens>);
+pub(crate) struct GuestSlotKeys(Arc<HostTokens>);
 
 impl GuestSlotKeys {
     pub(crate) fn set(&self, public_keys: &str) -> Result<()> {
         let config = verifier_config(&mut |name| std::env::var(name).ok())?;
-        self.0
-            .set(crate::control_plane::ActorJwtVerifier::for_scope(
-                public_keys,
-                config.issuer,
-                config.audience,
-                crate::control_plane::ActorTokenPurpose::ControlPlane,
-                config.max_lifetime,
-            )?);
+        self.0.set(config.verifier(public_keys)?);
         Ok(())
     }
 }
@@ -120,7 +121,7 @@ pub(crate) async fn serve_guest_slot(root: PathBuf) -> Result<GuestSlotKeys> {
     let slots =
         Arc::new(slots::SqliteSlots::open(directory, layout, store.clone(), uploads).await?);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 7103)).await?;
-    let keys = keys::HostTokens::unloaded();
+    let keys = HostTokens::unloaded();
     let router = server::router(store, slots, keys.clone(), None, None);
     tokio::spawn(async move { axum::serve(listener, router).await });
     Ok(GuestSlotKeys(keys))
@@ -133,7 +134,7 @@ struct NodeCacheConfig {
     pods_directory: Option<PathBuf>,
     capacity_bytes: u64,
     max_entries: u64,
-    verifier: keys::VerifierConfig,
+    verifier: VerifierConfig,
     /// The archive bucket parked databases are uploaded to as bases; none means no uploads.
     base_bucket: Option<String>,
     /// Where restores list Rapid log manifests, with the host's token.
@@ -180,15 +181,30 @@ impl NodeCacheConfig {
     }
 }
 
-fn verifier_config(get: &mut impl FnMut(&str) -> Option<String>) -> Result<keys::VerifierConfig> {
-    Ok(keys::VerifierConfig {
-        jwks_url: format!(
-            "{}{}",
-            get("DURABLE_ACTORS_CONTROL_PLANE_URL")
-                .context("DURABLE_ACTORS_CONTROL_PLANE_URL is required")?
-                .trim_end_matches('/'),
-            crate::control_plane::JWKS_PATH
-        ),
+/// Host JWTs are verified with the control plane's published keys, refetched so rotations reach
+/// running nodes. Requests fail closed until the first fetch succeeds.
+type HostTokens = PublishedKeys<ActorJwtVerifier>;
+
+struct VerifierConfig {
+    issuer: String,
+    audience: String,
+    max_lifetime: Duration,
+}
+
+impl VerifierConfig {
+    fn verifier(&self, public_keys: &str) -> Result<ActorJwtVerifier> {
+        ActorJwtVerifier::for_scope(
+            public_keys,
+            self.issuer.clone(),
+            self.audience.clone(),
+            ActorTokenPurpose::ControlPlane,
+            self.max_lifetime,
+        )
+    }
+}
+
+fn verifier_config(get: &mut impl FnMut(&str) -> Option<String>) -> Result<VerifierConfig> {
+    Ok(VerifierConfig {
         issuer: get("DURABLE_ACTORS_JWT_ISSUER")
             .unwrap_or_else(|| crate::control_plane::DEFAULT_JWT_ISSUER.into()),
         audience: get("DURABLE_ACTORS_AUTHORITY_JWT_AUDIENCE")
