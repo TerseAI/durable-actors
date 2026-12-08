@@ -36,6 +36,7 @@ impl Fault {
             "internal"
             | "unavailable"
             | "secrets_unavailable"
+            | "actor_start_failed"
             | "outcome_unknown"
             | "host_unavailable"
             | "host_unauthenticated"

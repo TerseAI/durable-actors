@@ -209,6 +209,38 @@ async fn only_live_claims_can_become_routable() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_claim_is_extended_while_its_assignment_is_in_flight() -> Result<()> {
+    with_postgres(async |fixture| {
+        let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
+        pool.reserve_host("session", "host", "revision", None)
+            .await?;
+        let database = &pool.store.0;
+        database
+            .execute(
+                "UPDATE durable_actors_spares SET expires_at = clock_timestamp() + interval '5 seconds'",
+                &[],
+            )
+            .await?;
+
+        let assignment = tokio::time::sleep(Duration::from_millis(200));
+        pool.extending_claim("host", Duration::from_millis(20), assignment)
+            .await;
+
+        let left = database
+            .query_opt(
+                "SELECT extract(epoch FROM expires_at - clock_timestamp())::float8 FROM durable_actors_spares WHERE host_id = 'host' AND status = 'claimed'",
+                &[],
+            )
+            .await?
+            .context("the claim must remain")?
+            .get::<_, f64>(0);
+        assert!(left > 60.0, "{left}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn deferred_hosts_keep_serving_until_their_retirement_is_due() -> Result<()> {
     with_postgres(async |fixture| {
         let pool = pool(PostgresDatabase::connect(&fixture.url).await?);

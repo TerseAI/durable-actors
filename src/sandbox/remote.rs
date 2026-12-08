@@ -460,7 +460,7 @@ impl HostAssignment for HttpAssignment {
         operation: Option<assignment::InitialOperation>,
     ) -> Result<ActorHostHandle> {
         let has_operation = operation.is_some();
-        let request = self
+        let mut request = self
             .0
             .client
             .post(format!(
@@ -468,12 +468,16 @@ impl HostAssignment for HttpAssignment {
                 spare.control_route.trim_end_matches('/')
             ))
             .bearer_auth(&spare.control_token)
-            .timeout(Duration::from_secs(120))
             .json(&assignment::AssignmentRequest {
                 environment,
                 secrets,
                 operation,
             });
+        // An operation's call runs inside the assignment and may take as long as a call to a
+        // ready host, which has no time limit either: keep-alive pings notice a sandbox that is gone.
+        if !has_operation {
+            request = request.timeout(Duration::from_secs(120));
+        }
         let response = request.send().await.map_err(|error| {
             if has_operation && !error.is_connect() {
                 anyhow::Error::new(error).context(assignment::AssignmentOutcomeUnknown)

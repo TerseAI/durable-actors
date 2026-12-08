@@ -66,6 +66,9 @@ impl SpareMiss {
 /// How often the pool manager logs each pool's size.
 const STATUS_INTERVAL_MS: u64 = 60_000;
 
+/// How often an assignment in flight extends its sandbox's claim, which lasts 120 seconds.
+const CLAIM_EXTENSION_INTERVAL: Duration = Duration::from_secs(30);
+
 pub(crate) struct SparePool {
     store: PoolStore,
     provider: Arc<dyn SandboxProvider>,
@@ -207,6 +210,42 @@ impl SparePool {
             "INSERT INTO durable_actors_spares (name, pool_key, status, host_id, host_config_key, project_id, actor_name, actor_id, expires_at) \
              VALUES ($1, '', 'claimed', $2, $3, $4, $5, $6, clock_timestamp() + interval '120 seconds')",
             &[&name, &host, &config_key, &project_id, &actor_name, &actor_id],
+        ).await?;
+        Ok(())
+    }
+
+    /// Runs `assignment` for `host`, keeping the claim on its sandbox from expiring meanwhile:
+    /// the actor's first call runs inside the assignment and can outlast the claim.
+    pub async fn while_claimed<T>(&self, host: &str, assignment: impl Future<Output = T>) -> T {
+        self.extending_claim(host, CLAIM_EXTENSION_INTERVAL, assignment)
+            .await
+    }
+
+    async fn extending_claim<T>(
+        &self,
+        host: &str,
+        every: Duration,
+        assignment: impl Future<Output = T>,
+    ) -> T {
+        tokio::pin!(assignment);
+        let mut due = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        loop {
+            tokio::select! {
+                result = &mut assignment => return result,
+                _ = due.tick() => {
+                    if let Err(error) = self.extend_claim(host).await {
+                        warn!(error = %format!("{error:#}"), host, "sandbox claim not extended");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn extend_claim(&self, host: &str) -> Result<()> {
+        self.store.0.execute(
+            "UPDATE durable_actors_spares SET expires_at = clock_timestamp() + interval '120 seconds' \
+             WHERE host_id = $1 AND status = 'claimed' AND expires_at > clock_timestamp()",
+            &[&host],
         ).await?;
         Ok(())
     }
