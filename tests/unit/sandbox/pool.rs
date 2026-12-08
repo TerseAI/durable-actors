@@ -241,6 +241,29 @@ async fn a_claim_is_extended_while_its_assignment_is_in_flight() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_host_is_awaited_only_while_its_claim_is_live() -> Result<()> {
+    with_postgres(async |fixture| {
+        let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
+        pool.reserve_host("session", "host", "revision", None)
+            .await?;
+        let waited = tokio::time::timeout(MAX_READY_POLL_INTERVAL * 3, pool.wait_ready("host"));
+        assert!(waited.await.is_err());
+
+        pool.store
+            .0
+            .execute(
+                "UPDATE durable_actors_spares SET expires_at = clock_timestamp()",
+                &[],
+            )
+            .await?;
+        let abandoned = pool.wait_ready("host").await.unwrap_err();
+        assert!(abandoned.is::<crate::sandbox::HostNotReady>());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn deferred_hosts_keep_serving_until_their_retirement_is_due() -> Result<()> {
     with_postgres(async |fixture| {
         let pool = pool(PostgresDatabase::connect(&fixture.url).await?);

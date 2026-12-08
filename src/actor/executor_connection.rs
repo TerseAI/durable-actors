@@ -458,6 +458,9 @@ async fn attach_executor(
             );
             actor_names
         }
+        Some(ActorExecutorClientMessage::LoadFailed { message }) => {
+            return Err(CodeLoadFailed(message).into());
+        }
         _ => anyhow::bail!("customer executor must attach after loading code"),
     };
     let scopes = Arc::new(DatabaseScopes::default());
@@ -469,6 +472,18 @@ async fn attach_executor(
         channels: tokio::spawn(channels.serve(scopes)),
     })
 }
+
+/// The customer's code did not load, for the reason its executor gave.
+#[derive(Debug)]
+pub(crate) struct CodeLoadFailed(pub String);
+
+impl std::fmt::Display for CodeLoadFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "the actor's code did not load: {}", self.0)
+    }
+}
+
+impl std::error::Error for CodeLoadFailed {}
 
 pub(crate) struct ActorExecutorConnection {
     executor: Arc<JsActorExecutor>,
@@ -803,7 +818,7 @@ impl ExecutorDriver {
                         ActorExecutorClientMessage::GetConnections { message_id, query } => self.load_connections(message_id, query)?,
                         ActorExecutorClientMessage::ActorCall { call_id, call } => self.call_actor(call_id, call),
                         ActorExecutorClientMessage::Log { message_id, level, message } => self.log(message_id, level, message),
-                        ActorExecutorClientMessage::Warm { .. } | ActorExecutorClientMessage::Attach { .. } => anyhow::bail!("customer actor executor attached more than once"),
+                        ActorExecutorClientMessage::Warm { .. } | ActorExecutorClientMessage::Attach { .. } | ActorExecutorClientMessage::LoadFailed { .. } => anyhow::bail!("customer actor executor attached more than once"),
                     }
                 }
                 called = self.actor_calls.join_next(), if !self.actor_calls.is_empty() => {
@@ -1291,6 +1306,9 @@ enum ActorExecutorClientMessage {
     Attach {
         protocol: u32,
         actor_names: Vec<String>,
+    },
+    LoadFailed {
+        message: String,
     },
     Reply {
         message_id: u64,

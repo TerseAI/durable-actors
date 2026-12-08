@@ -1,6 +1,6 @@
 use crate::payload::JsonText;
 use crate::request_tracking::HostState;
-use crate::sandbox::assignment::{AssignmentOutcomeUnknown, InitialOperation};
+use crate::sandbox::assignment::{AssignmentDecline, AssignmentOutcomeUnknown, InitialOperation};
 use crate::sandbox::secrets::SecretsUnavailable;
 use std::{sync::Arc, time::Instant};
 
@@ -1211,27 +1211,30 @@ impl FailedHosts {
     }
 
     /// Why the request stops waiting for a host: the cause is logged here, once, and the caller
-    /// is told only that the actor did not start.
+    /// is told that the actor did not start, with the reason its host gave if it gave one.
     fn give_up(&self, actor: &ActorKey) -> anyhow::Error {
         let Some(error) = &self.last else {
             return anyhow::anyhow!("actor host is still starting; retry discovery");
         };
+        let decline = error.downcast_ref::<AssignmentDecline>();
         warn!(
             event = "actor_start_failed",
             project_id = %actor.project_id,
             actor_name = %actor.actor_name,
             actor_id = %actor.actor_id,
             hosts = self.count,
+            reason = decline.map(|decline| decline.reason.as_str()),
+            reason_message = decline.map(|decline| decline.message.as_str()),
             error = %format!("{error:#}"),
             "actor could not be started"
         );
-        ActorStartFailed.into()
+        ActorStartFailed(decline.cloned()).into()
     }
 }
 
 /// Every host the request started for the actor failed before running anything.
 #[derive(Debug)]
-pub(crate) struct ActorStartFailed;
+pub(crate) struct ActorStartFailed(pub Option<AssignmentDecline>);
 
 impl std::fmt::Display for ActorStartFailed {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

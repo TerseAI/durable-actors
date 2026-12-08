@@ -1148,7 +1148,7 @@ components:
                 application/json:
                     schema: { $ref: "#/components/schemas/Error" }
         Unavailable:
-            description: Temporarily unavailable. The code is unavailable, secrets_unavailable when the project's secrets could not be read and no actor host was started, actor_start_failed when the hosts started for the actor did not become ready and the call did not run, or capacity_unavailable when no node had room for the actor's host for 30 seconds and the call did not run. Retry shortly.
+            description: Temporarily unavailable. The code is unavailable, secrets_unavailable when the project's secrets could not be read and no actor host was started, actor_start_failed when the hosts started for the actor did not become ready and the call did not run (error.details gives the host's reason, such as the error the actor's code raised while loading), or capacity_unavailable when no node had room for the actor's host for 30 seconds and the call did not run. Retry shortly.
             content:
                 application/json:
                     schema: { $ref: "#/components/schemas/Error" }
@@ -1502,6 +1502,7 @@ components:
                       type: { const: failed }
                       code: { type: string, minLength: 1, description: "Includes actor_error, out_of_memory (the actor used more memory than its limit and was stopped; its next call starts it again), unavailable and outcome_unknown." }
                       message: { type: string }
+                      details: { $ref: "#/components/schemas/ActorStartFailure" }
                 - type: object
                   required: [type, reason]
                   properties:
@@ -1845,3 +1846,16 @@ components:
                     properties:
                         code: { type: string }
                         message: { type: string }
+                        details: { $ref: "#/components/schemas/ActorStartFailure" }
+        ActorStartFailure:
+            type: object
+            description: Why the actor's host declined to start it. Present with the code actor_start_failed when the host gave a reason.
+            required: [reason, message]
+            properties:
+                reason:
+                    type: string
+                    description: code_load_failed when the actor's code threw or timed out while loading, host_start_failed for any other failure inside the host. invalid_assignment, already_assigned and unauthorized mean the host rejected the request to start the actor.
+                message:
+                    type: string
+                    maxLength: 4096
+                    description: For code_load_failed, the error the actor's code raised while loading. A fixed sentence for every other reason.

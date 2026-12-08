@@ -69,6 +69,11 @@ const STATUS_INTERVAL_MS: u64 = 60_000;
 /// How often an assignment in flight extends its sandbox's claim, which lasts 120 seconds.
 const CLAIM_EXTENSION_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How often a request waiting for a claimed host looks at it: soon at first, as most
+/// assignments take milliseconds, then rarely, as one running a long first call may take minutes.
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const MAX_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
 pub(crate) struct SparePool {
     store: PoolStore,
     provider: Arc<dyn SandboxProvider>,
@@ -250,26 +255,27 @@ impl SparePool {
         Ok(())
     }
 
+    /// Waits for `host` while its assignment is in flight, which a live claim shows: the
+    /// assignment extends it. An actor's first call runs inside the assignment, so the wait has
+    /// no limit of its own; the request that waits is what ends it.
     pub async fn wait_ready(&self, host: &str) -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                let row = self
-                    .store
-                    .0
-                    .query_opt(
-                        "SELECT status FROM durable_actors_spares WHERE host_id = $1",
-                        &[&host],
-                    )
-                    .await?;
-                match row.as_ref().map(|row| row.get::<_, &str>(0)) {
-                    Some("active") => return Ok(()),
-                    Some("claimed") => tokio::time::sleep(Duration::from_millis(20)).await,
-                    _ => return Err(super::HostNotReady.into()),
-                }
+        let mut pause = READY_POLL_INTERVAL;
+        loop {
+            let row = self
+                .store
+                .0
+                .query_opt(
+                    "SELECT status, expires_at > clock_timestamp() FROM durable_actors_spares WHERE host_id = $1",
+                    &[&host],
+                )
+                .await?;
+            match row.as_ref().map(|row| (row.get::<_, &str>(0), row.get(1))) {
+                Some(("active", _)) => return Ok(()),
+                Some(("claimed", true)) => tokio::time::sleep(pause).await,
+                _ => return Err(super::HostNotReady.into()),
             }
-        })
-        .await
-        .map_err(|_| super::HostNotReady)?
+            pause = (pause * 2).min(MAX_READY_POLL_INTERVAL);
+        }
     }
 
     pub async fn remember(&self, host: &str, config_key: &str, spare: &SpareHandle) -> Result<()> {

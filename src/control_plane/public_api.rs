@@ -671,6 +671,7 @@ pub(super) struct ApiError {
     status: StatusCode,
     code: String,
     message: String,
+    details: Option<Value>,
     retry_after_seconds: Option<u64>,
 }
 
@@ -711,11 +712,16 @@ impl ApiError {
                 unavailable.to_string(),
             )
         } else if let Some(failed) = error.downcast_ref::<super::service::ActorStartFailed>() {
-            Self::new(
+            let mut response = Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "actor_start_failed",
                 failed.to_string(),
-            )
+            );
+            response.details = failed
+                .0
+                .as_ref()
+                .and_then(|decline| serde_json::to_value(decline).ok());
+            response
         } else if let Some(full) = error.downcast_ref::<crate::sandbox::NoCapacity>() {
             Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -781,7 +787,12 @@ impl ApiError {
     }
 
     pub(super) fn into_outcome(self) -> Value {
-        serde_json::json!({"type": "failed", "code": self.code, "message": self.message})
+        let mut outcome =
+            serde_json::json!({"type": "failed", "code": self.code, "message": self.message});
+        if let Some(details) = self.details {
+            outcome["details"] = details;
+        }
+        outcome
     }
 
     pub(super) fn new(
@@ -793,6 +804,7 @@ impl ApiError {
             status,
             code: code.into(),
             message: message.into(),
+            details: None,
             retry_after_seconds: None,
         }
     }
@@ -810,6 +822,7 @@ impl IntoResponse for ApiError {
                 error: ErrorBody {
                     code: self.code,
                     message: self.message,
+                    details: self.details,
                 },
             }),
         )
@@ -839,4 +852,6 @@ struct ErrorDocument {
 struct ErrorBody {
     code: String,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<Value>,
 }
