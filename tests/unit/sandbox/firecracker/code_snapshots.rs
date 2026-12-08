@@ -12,6 +12,7 @@ fn built(name: &str, used: Instant, bytes: u64) -> ((VmShape, String), Snapshot)
         directory: name.into(),
         used,
         bytes,
+        disk_only_since: None,
     };
     ((SHAPE, name.to_owned()), snapshot)
 }
@@ -31,8 +32,26 @@ fn a_built_snapshot_is_not_claimed() {
     let snapshots = CodeSnapshots::new("code".into());
     let now = Instant::now();
     assert!(snapshots.claim_at(SHAPE, "a", now));
-    snapshots.built(SHAPE, "a");
+    snapshots.built(SHAPE, "a", true);
     assert!(!snapshots.claim_at(SHAPE, "a", now + HOUR));
+    let code = snapshots.get(SHAPE, "a").unwrap();
+    assert_eq!(code.disk, PathBuf::from("code/v1-m256/a/code.img"));
+    assert!(code.snapshot.is_some());
+}
+
+#[test]
+fn a_deployment_with_only_its_code_disk_starts_from_it_and_is_claimed_again_after_a_while() {
+    let snapshots = CodeSnapshots::new("code".into());
+    let now = Instant::now();
+    assert!(snapshots.claim_at(SHAPE, "a", now));
+    snapshots.built(SHAPE, "a", false);
+    let code = snapshots.get(SHAPE, "a").unwrap();
+    assert_eq!(code.disk, PathBuf::from("code/v1-m256/a/code.img"));
+    assert!(code.snapshot.is_none());
+    assert!(!snapshots.claim_at(SHAPE, "a", now + 9 * MINUTE));
+    assert!(snapshots.claim_at(SHAPE, "a", now + 10 * MINUTE));
+    assert!(!snapshots.claim_at(SHAPE, "a", now + 11 * MINUTE));
+    assert!(snapshots.get(SHAPE, "a").is_some());
 }
 
 #[test]

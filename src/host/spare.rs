@@ -267,8 +267,8 @@ async fn serve_guest_slot() -> Result<(Option<crate::node_cache::GuestSlotKeys>,
 }
 
 /// Waits for the VM's token. A VM that a deployment's snapshot is taken from is first handed the
-/// deployment's code: it installs it, has the executor import it and reports `prepared`, or
-/// `failed:` with the reason.
+/// deployment's code on a disk: it has the executor import it and reports `prepared`, or `failed:`
+/// with the reason.
 async fn wait_for_token(
     resume: &Path,
     executor: &mut WarmExecutor,
@@ -284,12 +284,12 @@ async fn wait_for_token(
         if let (None, Some(path)) = (&prepared, &prepare)
             && let Some(code) = read_if_present(Path::new(path)).await?
         {
-            let installed = install_prepared(&code, executor).await;
-            if let Err(error) = &installed {
+            let imported = import_prepared(&code, executor).await;
+            if let Err(error) = &imported {
                 // Init passes the reason to the node while this host's exit powers the VM off.
                 tokio::fs::write(ready, format!("failed: {error:#}\n")).await?;
             }
-            prepared = Some(installed?);
+            prepared = Some(imported?);
             tokio::fs::remove_file(path).await?;
             tokio::fs::write(ready, b"prepared\n").await?;
         }
@@ -300,22 +300,16 @@ async fn wait_for_token(
 #[derive(serde::Deserialize)]
 struct PreparedCode {
     bundle: String,
-    /// Each file's bytes in base64, by its path in the bundle.
-    files: std::collections::HashMap<String, String>,
 }
 
-async fn install_prepared(code: &str, executor: &mut WarmExecutor) -> Result<String> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
+/// Has the executor import the bundle from the disk init mounted at `/customer`.
+async fn import_prepared(code: &str, executor: &mut WarmExecutor) -> Result<String> {
     let code: PreparedCode = serde_json::from_str(code)?;
     let bundle = crate::bundle::ActorBundle::decode(&code.bundle)?;
-    let contents = code
-        .files
-        .into_iter()
-        .map(|(path, bytes)| Ok((path, STANDARD.decode(bytes)?)))
-        .collect::<Result<_>>()?;
-    bundle
-        .install_from(Path::new("/customer"), &contents)
-        .await?;
+    ensure!(
+        bundle.is_installed(Path::new("/customer")).await,
+        "the VM's code disk does not hold its bundle"
+    );
     executor
         .prepare(&format!("/customer/{}", bundle.entrypoint()?))
         .await?;

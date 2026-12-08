@@ -17,6 +17,7 @@ use axum::{
 use super::api::{CreateVm, Drain, Inventory};
 use crate::sandbox::SpareHandle;
 
+mod code_disk;
 mod code_snapshots;
 mod config;
 mod disks;

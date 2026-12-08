@@ -55,6 +55,9 @@ const CGROUPS: &str = "/sys/fs/cgroup";
 const VM_CGROUP: &str = "/sys/fs/cgroup/vm";
 const HOST_CGROUP: &str = "/sys/fs/cgroup/vm/host";
 const ACTOR_CGROUP: &str = "/sys/fs/cgroup/vm/actor";
+/// The VM's drives after its root filesystem, in the order its template attaches them.
+const SLOT_DISK: &str = "/dev/vdb";
+const CODE_DISK: &str = "/dev/vdc";
 const HOST_CID: u32 = 2;
 const INIT_PORT: u32 = 9000;
 const LOG_PORT: u32 = 9001;
@@ -407,6 +410,11 @@ fn resume(request: &Value) -> Result<Value> {
     fs::write(&pending, token)?;
     give(&pending)?;
     fs::rename(&pending, RESUME)?;
+    // The host looks for its code only after it has seen the slot mounted.
+    if request["mount_code"] == true {
+        mount_code()?;
+    }
+    let code_ms = elapsed_ms(started);
     mount_slot()?;
     fs::write(SLOT_MOUNTED, "")?;
     let mounted_ms = elapsed_ms(started);
@@ -415,18 +423,20 @@ fn resume(request: &Value) -> Result<Value> {
     Ok(json!({
         "clock_ms": clock_ms,
         "limit_ms": limited_ms - clock_ms,
-        "mount_ms": mounted_ms - limited_ms,
+        "code_ms": code_ms - limited_ms,
+        "mount_ms": mounted_ms - code_ms,
         "ready_ms": elapsed_ms(started) - mounted_ms,
         "realtime_ns": now_ns()?,
     }))
 }
 
-/// Hands a VM its deployment's code before a snapshot of it is taken, with its own clock and
-/// randomness for whatever the code draws while it loads, under the memory limit of the actor the
-/// snapshot is built for. Replies once the executor imported it.
+/// Mounts a VM's deployment's code and has the host import it before a snapshot of the VM is
+/// taken, with its own clock and randomness for whatever the code draws while it loads, under the
+/// memory limit of the actor the snapshot is built for. Replies once the executor imported it.
 fn prepare(request: &Value) -> Result<Value> {
     set_clock_and_entropy(request)?;
     limit_memory(request)?;
+    mount_code()?;
     let pending = format!("{PREPARE}.pending");
     fs::write(&pending, request["code"].to_string())?;
     give(&pending)?;
@@ -445,9 +455,24 @@ fn limit_memory(request: &Value) -> Result<()> {
         .context("limit the actor's memory")
 }
 
+/// Mounts the disk the node attached with the deployment's code, read-only, over the `/customer`
+/// a VM without one installs its code in. A VM restored from a snapshot taken after this keeps
+/// the mount.
+fn mount_code() -> Result<()> {
+    flush(CODE_DISK)?;
+    mount(
+        Some(CODE_DISK),
+        "/customer",
+        Some("squashfs"),
+        MsFlags::MS_RDONLY | MsFlags::MS_NODEV | MsFlags::MS_NOSUID,
+        None::<&str>,
+    )
+    .context("mount /customer")
+}
+
 const MAX_CODE_FILE: u64 = 32 << 20;
 
-/// One file of the code the host installed, for the agent to check and build a snapshot from.
+/// One file of the code the host installed, for the agent to check and build a disk from.
 fn read_code(request: &Value) -> Result<Value> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let path = request["path"].as_str().context("path missing")?;
@@ -564,14 +589,11 @@ pub(crate) fn decode_hex(hex: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-/// Mounts the disk the node attached, dropping whatever the kernel cached of the template's.
+/// Mounts the disk the node attached for the actor's database.
 fn mount_slot() -> Result<()> {
-    let device = File::open("/dev/vdb")?;
-    Errno::result(unsafe { libc::ioctl(device.as_raw_fd(), BLKFLSBUF as _) })
-        .context("flush /dev/vdb")?;
-    drop(device);
+    flush(SLOT_DISK)?;
     mount(
-        Some("/dev/vdb"),
+        Some(SLOT_DISK),
         "/slot",
         Some("ext4"),
         MsFlags::MS_NOATIME,
@@ -581,6 +603,14 @@ fn mount_slot() -> Result<()> {
     fs::create_dir_all("/slot/active")?;
     give("/slot/active")?;
     give("/slot")
+}
+
+/// Drops whatever the kernel cached of the disk the template had in `device`'s place.
+fn flush(device: &str) -> Result<()> {
+    let disk = File::open(device)?;
+    Errno::result(unsafe { libc::ioctl(disk.as_raw_fd(), BLKFLSBUF as _) })
+        .with_context(|| format!("flush {device}"))?;
+    Ok(())
 }
 
 /// Waits for the host to write one of `states` to its ready file, woken by each write in /tmp.

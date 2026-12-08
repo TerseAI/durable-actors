@@ -1,6 +1,7 @@
-//! One snapshot per deployment and VM shape: the shape's template with the deployment's code
-//! installed and imported by the executor, paused again before its resume gate. It is taken after
-//! a deployment's first VM here, and holds no actor, no token and no secrets.
+//! What the node keeps per deployment and VM shape: a disk image of the deployment's code, and a
+//! snapshot of the shape's template with that disk mounted and the code imported by the executor,
+//! paused again before its resume gate. Both are made after a deployment's first VM here, and hold
+//! no actor, no token and no secrets. A deployment whose snapshot cannot be taken keeps the disk.
 
 use std::{
     collections::HashMap,
@@ -18,6 +19,7 @@ use base64::{
 use serde_json::json;
 
 use super::{
+    code_disk,
     config::AgentConfig,
     jail::{Jail, Limits, publish},
     templates::{TEMPLATE_SLOT, Template, Templates, link_images},
@@ -27,7 +29,8 @@ use crate::{bundle::ActorBundle, sandbox::firecracker::shape::VmShape};
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 /// A deployment whose build failed gets another one after this long.
 const RETRY_AFTER: Duration = Duration::from_secs(600);
-/// Each snapshot is a VM's memory, so the least recently used go once they hold this much disk.
+/// Each snapshot is a VM's memory beside its code, so the least recently used go once they hold
+/// this much disk.
 const BUDGET_BYTES: u64 = 20 << 30;
 
 type Snapshots = HashMap<(VmShape, String), Snapshot>;
@@ -45,7 +48,17 @@ enum Snapshot {
         directory: PathBuf,
         used: Instant,
         bytes: u64,
+        /// When the snapshot's build last started, while the directory holds the code's disk
+        /// alone.
+        disk_only_since: Option<Instant>,
     },
+}
+
+/// What a deployment's VM starts with.
+pub(super) struct BuiltCode {
+    pub disk: PathBuf,
+    /// The snapshot with the code imported, unless only the disk is built.
+    pub snapshot: Option<Template>,
 }
 
 impl CodeSnapshots {
@@ -64,34 +77,48 @@ impl CodeSnapshots {
         Ok(())
     }
 
-    pub fn get(&self, shape: VmShape, key: &str) -> Option<Template> {
+    pub fn get(&self, shape: VmShape, key: &str) -> Option<BuiltCode> {
         let mut snapshots = self.snapshots.lock().unwrap();
         match snapshots.get_mut(&(shape, key.to_owned()))? {
             Snapshot::Unavailable { .. } => None,
             Snapshot::Built {
-                directory, used, ..
+                directory,
+                used,
+                disk_only_since,
+                ..
             } => {
                 *used = Instant::now();
-                Some(Template::at(directory))
+                Some(BuiltCode {
+                    disk: directory.join(code_disk::NAME),
+                    snapshot: disk_only_since.is_none().then(|| Template::at(directory)),
+                })
             }
         }
     }
 
-    /// Whether the caller is the one to build the snapshot.
+    /// Whether the caller is the one to build what the deployment still lacks.
     pub fn claim(&self, shape: VmShape, key: &str) -> bool {
         self.claim_at(shape, key, Instant::now())
     }
 
     fn claim_at(&self, shape: VmShape, key: &str, now: Instant) -> bool {
         let mut snapshots = self.snapshots.lock().unwrap();
-        let unclaimed = match snapshots.get(&(shape, key.to_owned())) {
-            None => true,
-            Some(Snapshot::Unavailable { since }) => now.duration_since(*since) >= RETRY_AFTER,
-            Some(Snapshot::Built { .. }) => false,
+        let claimed = match snapshots.get_mut(&(shape, key.to_owned())) {
+            None => {
+                let claimed = Snapshot::Unavailable { since: now };
+                snapshots.insert((shape, key.to_owned()), claimed);
+                return true;
+            }
+            Some(Snapshot::Unavailable { since }) => since,
+            Some(Snapshot::Built {
+                disk_only_since: Some(since),
+                ..
+            }) => since,
+            Some(Snapshot::Built { .. }) => return false,
         };
+        let unclaimed = now.duration_since(*claimed) >= RETRY_AFTER;
         if unclaimed {
-            let claimed = Snapshot::Unavailable { since: now };
-            snapshots.insert((shape, key.to_owned()), claimed);
+            *claimed = now;
         }
         unclaimed
     }
@@ -100,17 +127,22 @@ impl CodeSnapshots {
         self.root.join(shape.key()).join(key)
     }
 
-    pub fn built(&self, shape: VmShape, key: &str) {
+    /// Records what the directory holds: the code's disk, and with `snapshot` the VM snapshot
+    /// too. Until then the build keeps its claim.
+    pub fn built(&self, shape: VmShape, key: &str, snapshot: bool) {
         let directory = self.directory(shape, key);
+        let mut snapshots = self.snapshots.lock().unwrap();
+        let claimed = match snapshots.get(&(shape, key.to_owned())) {
+            Some(Snapshot::Unavailable { since }) => *since,
+            _ => Instant::now(),
+        };
         let built = Snapshot::Built {
             bytes: disk_bytes(&directory),
             directory,
             used: Instant::now(),
+            disk_only_since: (!snapshot).then_some(claimed),
         };
-        self.snapshots
-            .lock()
-            .unwrap()
-            .insert((shape, key.to_owned()), built);
+        snapshots.insert((shape, key.to_owned()), built);
     }
 
     /// Deletes snapshots no VM started from for `unused`, then the least recently used until the
@@ -153,7 +185,7 @@ fn evict(snapshots: &mut Snapshots, now: Instant, unused: Duration, budget: u64)
     evicted
 }
 
-/// What the snapshot's files hold on disk: its memory file is sparse.
+/// What the directory's files hold on disk: the memory file and the code's disk are sparse.
 fn disk_bytes(directory: &Path) -> u64 {
     let Ok(files) = std::fs::read_dir(directory) else {
         return 0;
@@ -165,35 +197,35 @@ fn disk_bytes(directory: &Path) -> u64 {
         .sum()
 }
 
-/// The bundle's files as a running VM's host installed them, in base64, each checked against the
-/// bundle's digest: the guest that hands them over is not trusted.
+/// The bundle's files as a running VM's host installed them, each checked against the bundle's
+/// digest: the guest that hands them over is not trusted.
 pub(super) async fn read_code(
     jail: &Jail,
     bundle: &ActorBundle,
-) -> Result<HashMap<String, String>> {
+) -> Result<HashMap<String, Vec<u8>>> {
     let mut files = HashMap::new();
     for file in &bundle.files {
         let reply = jail.guest(json!({"op": "read", "path": file.path})).await?;
-        let data = reply["data"].as_str().unwrap_or_default();
-        let sha256 = URL_SAFE_NO_PAD.encode(digest(&SHA256, &STANDARD.decode(data)?));
+        let data = STANDARD.decode(reply["data"].as_str().unwrap_or_default())?;
         ensure!(
-            sha256 == file.sha256,
+            URL_SAFE_NO_PAD.encode(digest(&SHA256, &data)) == file.sha256,
             "installed code does not match its bundle"
         );
-        files.insert(file.path.clone(), data.to_owned());
+        files.insert(file.path.clone(), data);
     }
     Ok(files)
 }
 
-/// What the VM a snapshot is taken from is handed: the encoded bundle, its files in base64 by
-/// path, and the memory its executor may hold while it imports them.
+/// What the VM a snapshot is taken from is handed: the encoded bundle, the disk that holds its
+/// files, and the memory its executor may hold while it imports them.
 pub(super) struct Code<'a> {
     pub bundle: &'a str,
-    pub files: HashMap<String, String>,
+    pub disk: &'a Path,
     pub memory_max_bytes: u64,
 }
 
-/// Restores the shape's template, hands the VM the code and snapshots it into `directory`.
+/// Restores the shape's template with the code's disk attached, has the VM import the code and
+/// snapshots it into `directory`.
 pub(super) async fn build(
     config: &AgentConfig,
     templates: &Templates,
@@ -227,7 +259,7 @@ async fn restore_and_snapshot(
     jail: &Jail,
     code: Code<'_>,
 ) -> Result<()> {
-    link_images(config, jail).await?;
+    link_images(config, jail, code.disk).await?;
     jail.link(&template.vmstate, "vmstate").await?;
     jail.link(&template.memory, "memory").await?;
     let limits = Limits {
@@ -243,7 +275,7 @@ async fn restore_and_snapshot(
         "realtime_ns": super::vms::now_ns()?,
         "entropy": super::vms::entropy()?,
         "memory_max_bytes": code.memory_max_bytes,
-        "code": {"bundle": code.bundle, "files": code.files},
+        "code": {"bundle": code.bundle},
         "await_s": PREPARE_TIMEOUT.as_secs_f64(),
     }))
     .await?;

@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -13,6 +13,7 @@ use serde_json::json;
 use tokio::sync::OnceCell;
 
 use super::{
+    code_disk,
     config::AgentConfig,
     jail::{Jail, Limits, publish},
 };
@@ -93,7 +94,7 @@ async fn build(config: &AgentConfig, shape: VmShape) -> Result<PathBuf> {
 }
 
 async fn boot_and_snapshot(config: &AgentConfig, shape: VmShape, jail: &Jail) -> Result<()> {
-    link_images(config, jail).await?;
+    link_images(config, jail, &code_disk::empty(config)).await?;
     let limits = Limits {
         cpu_millis: None,
         memory_mib: shape.memory_mib + 256,
@@ -122,11 +123,13 @@ async fn boot_and_snapshot(config: &AgentConfig, shape: VmShape, jail: &Jail) ->
     super::memory::drop_zero_pages(jail.path("memory")).await
 }
 
-/// Every path is relative to the jail, so VMs restored in their own jails open their own copies.
-pub(super) async fn link_images(config: &AgentConfig, jail: &Jail) -> Result<()> {
+/// Every path is relative to the jail, so VMs restored in their own jails open their own copies,
+/// and their own deployment's `code_disk`.
+pub(super) async fn link_images(config: &AgentConfig, jail: &Jail, code_disk: &Path) -> Result<()> {
     let local = config.local_images();
     jail.link(&local.join("vmlinux"), "vmlinux").await?;
     jail.link(&local.join("rootfs.ext4"), "rootfs.ext4").await?;
+    jail.link(code_disk, code_disk::NAME).await?;
     let slot = jail.path("slot.pending");
     tokio::fs::copy(local.join("slot.ext4"), &slot).await?;
     jail.adopt(&slot, "slot.img").await
@@ -154,6 +157,11 @@ async fn configure(jail: &Jail, shape: VmShape, huge_pages: bool, boot_args: &st
             "PUT",
             "/drives/slot",
             json!({"drive_id": "slot", "path_on_host": "slot.img", "is_root_device": false, "is_read_only": false}),
+        ),
+        (
+            "PUT",
+            "/drives/code",
+            json!({"drive_id": "code", "path_on_host": code_disk::NAME, "is_root_device": false, "is_read_only": true}),
         ),
         (
             "PUT",

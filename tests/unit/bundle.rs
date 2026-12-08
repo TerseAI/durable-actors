@@ -119,6 +119,30 @@ async fn streamed_code_is_published_only_after_its_digest_matches() -> Result<()
 }
 
 #[tokio::test]
+async fn files_already_in_place_are_not_downloaded() -> Result<()> {
+    use google_cloud_auth::credentials::anonymous;
+
+    let root = tempfile::tempdir()?;
+    tokio::fs::write(root.path().join("actors.mjs"), b"code").await?;
+    let bundle = ActorBundle {
+        bucket: "code-bucket".into(),
+        files: vec![artifact("actors.mjs", b"code")],
+    };
+    let unreachable = Storage::builder()
+        .with_endpoint("http://127.0.0.1:1")
+        .with_credentials(anonymous::Builder::new().build())
+        .build()
+        .await?;
+
+    assert!(bundle.is_installed(root.path()).await);
+    bundle.install(root.path(), &unreachable, None).await?;
+
+    tokio::fs::write(root.path().join("actors.mjs"), b"other").await?;
+    assert!(!bundle.is_installed(root.path()).await);
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_code_downloads_preserve_existing_files_and_remove_staging() -> Result<()> {
     let root = tempfile::tempdir()?;
     tokio::fs::write(root.path().join("actors.mjs"), b"old").await?;

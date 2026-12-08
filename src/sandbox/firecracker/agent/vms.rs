@@ -16,6 +16,7 @@ use serde_json::json;
 use tokio::{process::Child, sync::Semaphore};
 
 use super::{
+    code_disk,
     code_snapshots::{self, Code, CodeSnapshots},
     config::AgentConfig,
     disks::EmptyDisks,
@@ -151,6 +152,7 @@ impl Vms {
     pub async fn prepare(&self) -> Result<()> {
         tokio::fs::create_dir_all(self.config.parked()).await?;
         self.code.clear().await?;
+        code_disk::build(&HashMap::new(), &code_disk::empty(&self.config)).await?;
         let cgroups = super::jail::create_slot_cgroups(
             (1..=self.config.slots).collect(),
             self.config.numa_pin,
@@ -491,20 +493,22 @@ impl Vms {
         let tasks = vec![relay_host_logs(&jail, exit.clone(), Some(source))?];
         self.attach(&request.name, vmm, exit, tasks)?;
         let wired = marks.lap();
-        let from_code = template.from_code;
+        let (from_code, code_on_disk) = (template.from_code, template.code_on_disk);
         load_snapshot(&jail, &self.config, Some(template.hot)).await?;
         let loaded = marks.lap();
         let start = GuestStart {
             token: &token,
             memory_max_bytes: executor_memory_max_bytes(&request.resources),
+            mount_code: code_on_disk && !from_code,
             timeout: self.config.ready_timeout,
         };
         let steps = resume(&jail, start, &request.name).await?;
         let guest = marks.lap();
         tracing::info!(event = "firecracker_vm_marks", vm = %request.name,
             queued_ms = queued, prepared_ms = prepared, spawned_ms = spawned, wired_ms = wired,
-            loaded_ms = loaded, guest_ms = guest, code_snapshot = from_code, guest_clock_ms = steps.clock_ms,
-            guest_limit_ms = steps.limit_ms, guest_mount_ms = steps.mount_ms,
+            loaded_ms = loaded, guest_ms = guest, code_snapshot = from_code, code_disk = code_on_disk,
+            guest_clock_ms = steps.clock_ms, guest_limit_ms = steps.limit_ms,
+            guest_code_ms = steps.code_ms, guest_mount_ms = steps.mount_ms,
             guest_ready_ms = steps.ready_ms);
         Ok(self.handle(&request.name, slot, token))
     }
@@ -545,8 +549,8 @@ impl Vms {
     }
 
     /// Puts the files the VM restores from in its jail: the snapshot of its deployment's code when
-    /// the node built one, otherwise its size's template, with the actor's parked disk or an empty
-    /// one.
+    /// the node built one, otherwise its size's template; the disk of its deployment's code when
+    /// the node built one, otherwise an empty one; and the actor's parked disk or an empty one.
     async fn furnish(
         &self,
         jail: &Jail,
@@ -554,7 +558,10 @@ impl Vms {
         parked: Option<PathBuf>,
         code: Option<&str>,
     ) -> Result<Furnished> {
-        let snapshot = code.and_then(|key| self.code.get(shape, key));
+        let (code, snapshot) = match code.and_then(|key| self.code.get(shape, key)) {
+            Some(code) => (Some(code.disk), code.snapshot),
+            None => (None, None),
+        };
         let from_code = snapshot.is_some();
         let template = match snapshot {
             Some(snapshot) => snapshot,
@@ -562,6 +569,9 @@ impl Vms {
         };
         jail.link(&template.vmstate, "vmstate").await?;
         jail.link(&template.memory, "memory").await?;
+        let empty = code_disk::empty(&self.config);
+        jail.link(code.as_ref().unwrap_or(&empty), code_disk::NAME)
+            .await?;
         let disk = match parked {
             Some(disk) => disk,
             None => self.disks.take().await?,
@@ -570,10 +580,12 @@ impl Vms {
         Ok(Furnished {
             hot: template.hot,
             from_code,
+            code_on_disk: code.is_some(),
         })
     }
 
-    /// After a deployment's first VM here, builds the snapshot its next VMs start from.
+    /// After a deployment's first VM here, builds the code disk and the snapshot its next VMs
+    /// start from.
     fn snapshot_code_once(self: &Arc<Self>, request: &CreateVm, shape: VmShape) {
         let Some(code) = request.code.clone() else {
             return;
@@ -593,7 +605,6 @@ impl Vms {
             let built = vms.snapshot_code(&vm, shape, &key, &code, memory_max_bytes, &bundle);
             match built.await {
                 Ok(()) => {
-                    vms.code.built(shape, &key);
                     tracing::info!(event = "firecracker_code_snapshot_built", shape = %shape.key(),
                         duration_ms = started.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -615,13 +626,22 @@ impl Vms {
         memory_max_bytes: u64,
         bundle: &ActorBundle,
     ) -> Result<()> {
+        let directory = self.code.directory(shape, key);
+        let disk = directory.join(code_disk::NAME);
+        if self.code.get(shape, key).is_none() {
+            let files = self.installed_code(vm, bundle).await?;
+            code_disk::build(&files, &disk).await?;
+            self.code.built(shape, key, false);
+            tracing::info!(event = "firecracker_code_disk_built", shape = %shape.key());
+        }
         let code = Code {
             bundle: code,
-            files: self.installed_code(vm, bundle).await?,
+            disk: &disk,
             memory_max_bytes,
         };
-        let directory = self.code.directory(shape, key);
-        code_snapshots::build(&self.config, &self.templates, shape, code, &directory).await
+        code_snapshots::build(&self.config, &self.templates, shape, code, &directory).await?;
+        self.code.built(shape, key, true);
+        Ok(())
     }
 
     /// The code `vm`'s host installs once it is assigned its actor.
@@ -629,7 +649,7 @@ impl Vms {
         &self,
         vm: &str,
         bundle: &ActorBundle,
-    ) -> Result<HashMap<String, String>> {
+    ) -> Result<HashMap<String, Vec<u8>>> {
         for _ in 0..CODE_INSTALL_CHECKS {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let jail = self
@@ -901,9 +921,12 @@ async fn load(jail: &Jail, memory: serde_json::Value) -> Result<()> {
 struct Furnished {
     hot: PathBuf,
     from_code: bool,
+    /// Its code is on the disk it was given, which a VM not restored from the deployment's
+    /// snapshot has yet to mount.
+    code_on_disk: bool,
 }
 
-/// The snapshot a VM's code is in: one per project and bundle.
+/// Names the disk and snapshot a VM's code is in: one per project and bundle.
 fn snapshot_key(request: &CreateVm) -> Option<String> {
     let bundle = ActorBundle::decode(request.code.as_deref()?).ok()?;
     Some(bundle.key_in(&request.actor.project_id))
@@ -913,6 +936,7 @@ fn snapshot_key(request: &CreateVm) -> Option<String> {
 struct GuestStart<'a> {
     token: &'a str,
     memory_max_bytes: u64,
+    mount_code: bool,
     timeout: Duration,
 }
 
@@ -921,13 +945,15 @@ struct GuestStart<'a> {
 struct GuestSteps {
     clock_ms: f64,
     limit_ms: f64,
+    code_ms: f64,
     mount_ms: f64,
     ready_ms: f64,
 }
 
 /// Starts a VM restored from a template: init sets the clock, re-seeds the kernel's random pool,
 /// caps the executor's memory at the actor's limit, hands the spare its token and mounts the
-/// actor's disk while the spare opens its connections, then replies once the host is ready.
+/// actor's disk, and the code's where the template has none, while the spare opens its
+/// connections, then replies once the host is ready.
 async fn resume(jail: &Jail, start: GuestStart<'_>, name: &str) -> Result<GuestSteps> {
     let reply = jail
         .guest(json!({
@@ -935,6 +961,7 @@ async fn resume(jail: &Jail, start: GuestStart<'_>, name: &str) -> Result<GuestS
             "realtime_ns": now_ns()?,
             "entropy": entropy()?,
             "memory_max_bytes": start.memory_max_bytes,
+            "mount_code": start.mount_code,
             "token": start.token,
             "await_s": start.timeout.as_secs_f64(),
         }))
@@ -944,6 +971,7 @@ async fn resume(jail: &Jail, start: GuestStart<'_>, name: &str) -> Result<GuestS
     Ok(GuestSteps {
         clock_ms: step("clock_ms"),
         limit_ms: step("limit_ms"),
+        code_ms: step("code_ms"),
         mount_ms: step("mount_ms"),
         ready_ms: step("ready_ms"),
     })
