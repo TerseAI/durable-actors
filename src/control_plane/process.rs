@@ -162,6 +162,7 @@ pub struct SandboxProviderConfig {
 pub(crate) enum SandboxBackend {
     Gke(GkeConfig),
     Modal(ModalConfig),
+    Firecracker(crate::sandbox::firecracker::FirecrackerConfig),
 }
 
 impl ControlPlaneProcessConfig {
@@ -200,10 +201,13 @@ async fn serve_routes(
     routes: tonic::service::Routes,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    axum::serve(listener, routes.into_axum_router())
-        .with_graceful_shutdown(shutdown)
-        .await
-        .context("serve durable-actors control plane")
+    axum::serve(
+        crate::entrypoint::accept_options(listener),
+        routes.into_axum_router(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .context("serve durable-actors control plane")
 }
 
 async fn control_plane_routes(
@@ -519,6 +523,7 @@ fn sandbox_provisioner(
         config.pool,
         Some(config.runtime_images.clone()),
         claims,
+        None,
     );
     pool.start(stop);
     super::service::SandboxHostProvisioner::new(
@@ -543,6 +548,9 @@ async fn sandbox_provider(
         SandboxBackend::Gke(gke) => {
             crate::sandbox::gke::provider(gke.clone(), secrets, connections, kills).await?
         }
+        SandboxBackend::Firecracker(firecracker) => {
+            crate::sandbox::firecracker::provider(firecracker.clone(), secrets, connections).await?
+        }
         SandboxBackend::Modal(modal) => {
             crate::sandbox::modal::provider(
                 modal.clone(),
@@ -556,6 +564,26 @@ async fn sandbox_provider(
             .await?
         }
     }))
+}
+
+fn firecracker_config(
+    get: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<crate::sandbox::firecracker::FirecrackerConfig> {
+    let number = |value: Option<String>, name: &str, default: u64| -> Result<u64> {
+        value
+            .map_or(Ok(default), |value| value.parse())
+            .with_context(|| format!("{name} must be an integer"))
+    };
+    Ok(crate::sandbox::firecracker::FirecrackerConfig {
+        namespace: required(get, "DURABLE_ACTORS_FIRECRACKER_NAMESPACE")?,
+        agent_selector: required(get, "DURABLE_ACTORS_FIRECRACKER_AGENT_SELECTOR")?,
+        agent_port: number(
+            get("DURABLE_ACTORS_FIRECRACKER_AGENT_PORT"),
+            "DURABLE_ACTORS_FIRECRACKER_AGENT_PORT",
+            7200,
+        )? as u16,
+        agent_token: required(get, "DURABLE_ACTORS_FIRECRACKER_AGENT_TOKEN")?,
+    })
 }
 
 /// What resolves a project's secrets for its hosts, and what writes them where the control plane
@@ -633,6 +661,8 @@ pub async fn serve_pool_manager(
         Arc::new(NoSecrets),
     )
     .await?;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let abandoned_leases = abandoned_leases(&config, &database, &stop).await?;
     // Serving replicas claim sandboxes; the pool manager only fills and trims the pool.
     let pool = crate::sandbox::pool::SparePool::with_runtime_images(
         database.clone(),
@@ -640,6 +670,7 @@ pub async fn serve_pool_manager(
         config.sandbox_provider.pool,
         Some(config.sandbox_provider.runtime_images),
         Arc::new(NoPlatformEvents),
+        abandoned_leases,
     );
     let stale_after = (pool.config.refill_interval * 3).max(Duration::from_secs(60));
     let health = pool.clone();
@@ -659,7 +690,6 @@ pub async fn serve_pool_manager(
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .context("bind durable-actors pool manager")?;
-    let stop = tokio_util::sync::CancellationToken::new();
     let housekeeping = tokio::spawn(pool.run(registry, stop.clone()));
     let sweep = history_sweep(&config.storage, &database, stop.clone())?;
     info!(bind = %config.bind, "durable-actors pool manager is ready");
@@ -673,6 +703,33 @@ pub async fn serve_pool_manager(
         sweep.await??;
     }
     Ok(())
+}
+
+/// Ends the lease of an actor whose Firecracker VM stopped. Only a Firecracker agent proves its
+/// VM's process is gone; a pod missing from the Kubernetes API may still run on a lost node.
+async fn abandoned_leases(
+    config: &ControlPlaneProcessConfig,
+    database: &PostgresDatabase,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Option<Arc<dyn crate::host_leases::AbandonedLeases>>> {
+    if !matches!(
+        config.sandbox_provider.backend,
+        SandboxBackend::Firecracker(_)
+    ) {
+        return Ok(None);
+    }
+    let authority = Arc::new(GcsBucket::new(&config.storage.bucket).await?);
+    // Ending a lease reads no snapshot, so the Rapid snapshot store is not built here.
+    let storage =
+        RuntimeStorageReader::new(authority.clone(), Arc::new(crate::clock::SystemClock))?
+            .with_persistence(
+                config.storage.persistence.clone(),
+                Arc::new(crate::bucket::BucketSnapshots(authority.clone())),
+            )?;
+    Ok(Some(Arc::new(crate::ownership::Ownerships::new(
+        ownership_store(config.storage.ownership, database, authority, stop),
+        Arc::new(storage),
+    ))))
 }
 
 /// The history sweep of a Rapid installation, which runs beside the pool's housekeeping because
@@ -1234,6 +1291,10 @@ fn sandbox_backend(
                 regions,
             ))
         }
+        "firecracker" => Ok((
+            SandboxBackend::Firecracker(firecracker_config(get)?),
+            placement_zones(get)?.into_keys().collect(),
+        )),
         "modal" => {
             let url = reqwest::Url::parse(control_plane_url)?;
             ensure!(

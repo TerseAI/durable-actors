@@ -1,0 +1,196 @@
+//! One snapshot per VM shape: a VM booted at that size with the Rust host and Bun started and
+//! warmed, paused at its resume gate. It holds no customer code and no secrets.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Result, bail, ensure};
+use serde_json::json;
+use tokio::sync::OnceCell;
+
+use super::{
+    config::AgentConfig,
+    jail::{Jail, Limits},
+};
+use crate::sandbox::firecracker::shape::VmShape;
+
+/// The network namespace reserved for building templates; VMs use 1 and up.
+pub(super) const TEMPLATE_SLOT: u32 = 0;
+const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub(super) struct Templates {
+    built: Mutex<HashMap<VmShape, Arc<OnceCell<PathBuf>>>>,
+    /// Builds share network namespace 0, so they run one at a time.
+    building: tokio::sync::Mutex<()>,
+}
+
+pub(super) struct Template {
+    pub vmstate: PathBuf,
+    pub memory: PathBuf,
+    /// The pages VMs restored from it wait on while starting, once one recorded them.
+    pub hot: PathBuf,
+}
+
+impl Template {
+    pub fn at(directory: &std::path::Path) -> Self {
+        Self {
+            vmstate: directory.join("vmstate"),
+            memory: directory.join("memory"),
+            hot: directory.join("hot"),
+        }
+    }
+}
+
+impl Templates {
+    pub fn new() -> Self {
+        Self {
+            built: Mutex::default(),
+            building: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// The shape's template, built the first time it is asked for.
+    pub async fn get(&self, config: &AgentConfig, shape: VmShape) -> Result<Template> {
+        let cell = self.built.lock().unwrap().entry(shape).or_default().clone();
+        let directory = cell
+            .get_or_try_init(|| async {
+                let _building = self.building.lock().await;
+                build(config, shape).await
+            })
+            .await?;
+        Ok(Template::at(directory))
+    }
+
+    /// Held by whoever uses the network namespace templates and snapshots are built in.
+    pub async fn building(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.building.lock().await
+    }
+}
+
+async fn build(config: &AgentConfig, shape: VmShape) -> Result<PathBuf> {
+    let started = Instant::now();
+    let directory = config.templates().join(shape.key());
+    if tokio::fs::try_exists(&directory).await? {
+        tokio::fs::remove_dir_all(&directory).await?;
+    }
+    tokio::fs::create_dir_all(&directory).await?;
+    let jail = Jail::create(&config.jails(), &format!("template-{}", shape.key()), 0).await?;
+    let result = boot_and_snapshot(config, shape, &jail).await;
+    if result.is_ok() {
+        for file in ["vmstate", "memory"] {
+            let to = directory.join(file);
+            tokio::fs::rename(jail.path(file), &to).await?;
+            tokio::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o444))
+                .await?;
+        }
+    }
+    jail.remove().await;
+    result?;
+    tracing::info!(event = "firecracker_template_built", shape = %shape.key(),
+        duration_ms = started.elapsed().as_secs_f64() * 1000.0);
+    Ok(directory)
+}
+
+async fn boot_and_snapshot(config: &AgentConfig, shape: VmShape, jail: &Jail) -> Result<()> {
+    link_images(config, jail).await?;
+    let limits = Limits {
+        cpu_millis: None,
+        memory_mib: shape.memory_mib + 256,
+    };
+    let mut vmm = jail.spawn(&config.images, TEMPLATE_SLOT, &limits).await?;
+    let exit = super::logs::relay_console(&mut vmm, &jail.id);
+    let logs = super::logs::relay_host_logs(jail, exit, None)?;
+    configure(jail, shape, config.huge_pages, &boot_args(config).await?).await?;
+    let started = Instant::now();
+    while jail.guest(json!({"op": "status"})).await.is_err() {
+        if let Some(status) = vmm.try_wait()? {
+            bail!("template VM exited with {status}");
+        }
+        ensure!(started.elapsed() < BOOT_TIMEOUT, "template VM did not park");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    jail.api("PATCH", "/vm", json!({"state": "Paused"})).await?;
+    jail.api(
+        "PUT",
+        "/snapshot/create",
+        json!({"snapshot_type": "Full", "snapshot_path": "vmstate", "mem_file_path": "memory"}),
+    )
+    .await?;
+    vmm.kill().await?;
+    logs.abort();
+    super::memory::drop_zero_pages(jail.path("memory")).await
+}
+
+/// Every path is relative to the jail, so VMs restored in their own jails open their own copies.
+pub(super) async fn link_images(config: &AgentConfig, jail: &Jail) -> Result<()> {
+    let local = config.local_images();
+    jail.link(&local.join("vmlinux"), "vmlinux").await?;
+    jail.link(&local.join("rootfs.ext4"), "rootfs.ext4").await?;
+    let slot = jail.path("slot.pending");
+    tokio::fs::copy(local.join("slot.ext4"), &slot).await?;
+    jail.adopt(&slot, "slot.img").await
+}
+
+async fn configure(jail: &Jail, shape: VmShape, huge_pages: bool, boot_args: &str) -> Result<()> {
+    let huge_pages = if huge_pages { "2M" } else { "None" };
+    for (method, path, body) in [
+        (
+            "PUT",
+            "/machine-config",
+            json!({"vcpu_count": shape.vcpus, "mem_size_mib": shape.memory_mib, "huge_pages": huge_pages}),
+        ),
+        (
+            "PUT",
+            "/boot-source",
+            json!({"kernel_image_path": "vmlinux", "boot_args": boot_args}),
+        ),
+        (
+            "PUT",
+            "/drives/rootfs",
+            json!({"drive_id": "rootfs", "path_on_host": "rootfs.ext4", "is_root_device": true, "is_read_only": true}),
+        ),
+        (
+            "PUT",
+            "/drives/slot",
+            json!({"drive_id": "slot", "path_on_host": "slot.img", "is_root_device": false, "is_read_only": false}),
+        ),
+        (
+            "PUT",
+            "/network-interfaces/eth0",
+            json!({"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": "06:00:ac:10:00:02"}),
+        ),
+        (
+            "PUT",
+            "/vsock",
+            json!({"guest_cid": 3, "uds_path": "vsock"}),
+        ),
+        ("PUT", "/entropy", json!({})),
+        ("PUT", "/actions", json!({"action_type": "InstanceStart"})),
+    ] {
+        jail.api(method, path, body).await?;
+    }
+    Ok(())
+}
+
+async fn boot_args(config: &AgentConfig) -> Result<String> {
+    let mut args = format!(
+        "console=ttyS0 reboot=k panic=1 ro quiet init=/usr/local/bin/durable-actors \
+         DURABLE_ACTORS_PROCESS_ROLE=firecracker_init ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off \
+         fc_dns={} fc_cp={}",
+        config.guest.dns, config.guest.control_plane_url
+    );
+    if let Some(endpoint) = &config.guest.otlp_endpoint {
+        args.push_str(&format!(" fc_otlp={endpoint}"));
+    }
+    if let Some(cache) = &config.guest.code_cache_url {
+        args.push_str(&format!(" fc_code_cache={cache}"));
+    }
+    if let Some(extra) = &config.guest.boot_args_extra {
+        args.push_str(&format!(" {extra}"));
+    }
+    Ok(args)
+}

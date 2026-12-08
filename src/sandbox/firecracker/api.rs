@@ -1,0 +1,34 @@
+//! What the control plane and a node's agent say to each other.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{actor::ActorKey, sandbox::ResourceLimits};
+
+/// Starts a VM for one actor: restored from the template of its size, with the actor's parked
+/// database attached when this node holds one.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreateVm {
+    pub name: String,
+    pub actor: ActorKey,
+    pub resources: ResourceLimits,
+    /// The actor's code bundle, encoded; VMs for it start from a snapshot that holds it loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Inventory {
+    pub node: String,
+    /// Memory the node gives VMs, and how much running VMs hold, at their full size.
+    pub memory_mib: u64,
+    pub used_mib: u64,
+    pub vms: Vec<String>,
+}
+
+impl Inventory {
+    pub fn free_mib(&self) -> u64 {
+        self.memory_mib.saturating_sub(self.used_mib)
+    }
+}

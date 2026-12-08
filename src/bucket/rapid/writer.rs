@@ -206,8 +206,15 @@ impl Session {
         self.healthy = false;
         let started = Instant::now();
         tokio::time::timeout_at(deadline, async {
-            self.seal_head(storage.clone()).await?;
-            self.find_base(&storage).await;
+            let unbased = self.unbased_head();
+            let (sealed, base) = tokio::join!(
+                self.seal_head(storage.clone()),
+                find_base(&storage, unbased)
+            );
+            sealed?;
+            if let Some(base) = base {
+                self.checkpoint.found(base);
+            }
             anyhow::Ok(())
         })
         .await
@@ -229,15 +236,9 @@ impl Session {
 
     /// A session that reopened a parked database never listed the actor's bases, so it lists them
     /// before deciding whether one is due.
-    async fn find_base(&mut self, storage: &LogStorage) {
-        let Some((head, _)) = self.latest.as_ref().filter(|_| !self.checkpoint.based()) else {
-            return;
-        };
-        match storage.newest_base(head).await {
-            Ok(base) => self.checkpoint.found(base.map(|base| base.name)),
-            Err(error) => tracing::warn!(error = %format!("{error:#}"),
-                "SQLite bases unavailable; a base is due"),
-        }
+    fn unbased_head(&self) -> Option<SnapshotRef> {
+        let (head, _) = self.latest.as_ref().filter(|_| !self.checkpoint.based())?;
+        Some(head.clone())
     }
 
     async fn seal_head(&mut self, storage: Arc<LogStorage>) -> Result<()> {
@@ -252,6 +253,20 @@ impl Session {
             .await?;
         }
         Ok(())
+    }
+}
+
+/// The newest base of `head`'s actor, if any; `None` when there was no need or no way to look.
+async fn find_base(
+    storage: &LogStorage,
+    head: Option<SnapshotRef>,
+) -> Option<Option<super::base::BaseName>> {
+    match storage.newest_base(&head?).await {
+        Ok(base) => Some(base.map(|base| base.name)),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "SQLite bases unavailable; a base is due");
+            None
+        }
     }
 }
 

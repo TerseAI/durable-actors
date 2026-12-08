@@ -33,8 +33,11 @@ pub async fn serve_role(
 ) -> anyhow::Result<()> {
     return_large_allocations_when_freed()?;
     match role {
-        "spare" => serve_spare(shutdown).await,
+        "spare" => Box::pin(serve_spare(shutdown)).await,
         "host" => serve_actor_host(shutdown).await,
+        // PID 1 of a Firecracker guest, which never returns while the VM runs.
+        #[cfg(target_os = "linux")]
+        "firecracker_init" => crate::sandbox::firecracker::guest::run(),
         role => anyhow::bail!("unsupported DURABLE_ACTORS_PROCESS_ROLE {role:?}"),
     }
 }

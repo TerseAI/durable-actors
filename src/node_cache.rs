@@ -57,7 +57,7 @@ pub async fn serve_node_cache(shutdown: impl Future<Output = ()> + Send + 'stati
     let listener = TcpListener::bind(config.bind).await?;
     tracing::info!(bind = %config.bind, "node cache is ready");
     let router = server::router(store, slots, tokens, bucket, Some(config.control_plane_url));
-    axum::serve(listener, router)
+    axum::serve(crate::entrypoint::accept_options(listener), router)
         .with_graceful_shutdown(shutdown)
         .await
         .context("serve node cache")
@@ -85,6 +85,45 @@ pub(crate) async fn local_router(
         None,
         None,
     ))
+}
+
+/// The control plane's keys as the guest slot's cache checks host tokens with. Every assignment and
+/// resume of the VM's host brings the current ones, so a VM suspended across a rotation keeps up.
+#[derive(Clone)]
+pub(crate) struct GuestSlotKeys(Arc<keys::HostTokens>);
+
+impl GuestSlotKeys {
+    pub(crate) fn set(&self, public_keys: &str) -> Result<()> {
+        let config = verifier_config(&mut |name| std::env::var(name).ok())?;
+        self.0
+            .set(crate::control_plane::ActorJwtVerifier::for_scope(
+                public_keys,
+                config.issuer,
+                config.audience,
+                crate::control_plane::ActorTokenPurpose::ControlPlane,
+                config.max_lifetime,
+            )?);
+        Ok(())
+    }
+}
+
+/// The node cache of a host inside its own VM. The VM's slot disk at `root` holds this cache and
+/// the host's one slot, so a database parked on it moves with the disk to the actor's next VM.
+pub(crate) async fn serve_guest_slot(root: PathBuf) -> Result<GuestSlotKeys> {
+    let directory = root.join("cache");
+    let store = Arc::new(
+        store::DiskStore::open(directory.clone(), LOCAL_CAPACITY_BYTES, DEFAULT_MAX_ENTRIES)
+            .await?,
+    );
+    let layout = Some(slots::SlotLayout::Guest(root.join("active")));
+    let uploads = bases::BaseUploads::new(None, store.staging().join("bases"));
+    let slots =
+        Arc::new(slots::SqliteSlots::open(directory, layout, store.clone(), uploads).await?);
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 7103)).await?;
+    let keys = keys::HostTokens::unloaded();
+    let router = server::router(store, slots, keys.clone(), None, None);
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    Ok(GuestSlotKeys(keys))
 }
 
 struct NodeCacheConfig {
@@ -135,27 +174,33 @@ impl NodeCacheConfig {
                 .filter(|name| !name.is_empty()),
             capacity_bytes,
             max_entries,
-            control_plane_url: control_plane_url.clone(),
-            verifier: keys::VerifierConfig {
-                jwks_url: format!(
-                    "{}{}",
-                    control_plane_url.trim_end_matches('/'),
-                    crate::control_plane::JWKS_PATH
-                ),
-                issuer: get("DURABLE_ACTORS_JWT_ISSUER")
-                    .unwrap_or_else(|| crate::control_plane::DEFAULT_JWT_ISSUER.into()),
-                audience: get("DURABLE_ACTORS_AUTHORITY_JWT_AUDIENCE")
-                    .unwrap_or_else(|| crate::control_plane::DEFAULT_AUTHORITY_AUDIENCE.into()),
-                max_lifetime: Duration::from_secs(
-                    get("DURABLE_ACTORS_JWT_MAX_TTL_SECONDS")
-                        .map(|value| value.parse())
-                        .transpose()
-                        .context("DURABLE_ACTORS_JWT_MAX_TTL_SECONDS must be an integer")?
-                        .unwrap_or(crate::control_plane::DEFAULT_JWT_TTL_SECONDS),
-                ),
-            },
+            verifier: verifier_config(&mut get)?,
+            control_plane_url,
         })
     }
+}
+
+fn verifier_config(get: &mut impl FnMut(&str) -> Option<String>) -> Result<keys::VerifierConfig> {
+    Ok(keys::VerifierConfig {
+        jwks_url: format!(
+            "{}{}",
+            get("DURABLE_ACTORS_CONTROL_PLANE_URL")
+                .context("DURABLE_ACTORS_CONTROL_PLANE_URL is required")?
+                .trim_end_matches('/'),
+            crate::control_plane::JWKS_PATH
+        ),
+        issuer: get("DURABLE_ACTORS_JWT_ISSUER")
+            .unwrap_or_else(|| crate::control_plane::DEFAULT_JWT_ISSUER.into()),
+        audience: get("DURABLE_ACTORS_AUTHORITY_JWT_AUDIENCE")
+            .unwrap_or_else(|| crate::control_plane::DEFAULT_AUTHORITY_AUDIENCE.into()),
+        max_lifetime: Duration::from_secs(
+            get("DURABLE_ACTORS_JWT_MAX_TTL_SECONDS")
+                .map(|value| value.parse())
+                .transpose()
+                .context("DURABLE_ACTORS_JWT_MAX_TTL_SECONDS must be an integer")?
+                .unwrap_or(crate::control_plane::DEFAULT_JWT_TTL_SECONDS),
+        ),
+    })
 }
 
 /// Actor state is keyed by a digest of the actor, so paths never carry customer names.

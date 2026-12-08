@@ -103,6 +103,36 @@ impl ActorBundle {
         Ok(hits.into_inner())
     }
 
+    /// Names the bundle's contents, whichever objects hold them.
+    pub fn key(&self) -> String {
+        let mut files: Vec<_> = self
+            .files
+            .iter()
+            .map(|file| (&file.path, &file.sha256))
+            .collect();
+        files.sort();
+        let mut hash = Digest::new(&SHA256);
+        for (path, sha256) in files {
+            hash.update(format!("{path}\0{sha256}\n").as_bytes());
+        }
+        URL_SAFE_NO_PAD.encode(hash.finish().as_ref())
+    }
+
+    /// Installs files whose bytes are at hand, each checked against the bundle's digest.
+    pub async fn install_from(
+        &self,
+        root: &Path,
+        contents: &std::collections::HashMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        self.validate()?;
+        for file in &self.files {
+            let bytes = contents.get(&file.path).context("bundle file missing")?;
+            let chunks = futures_util::stream::once(async { Ok(Bytes::copy_from_slice(bytes)) });
+            install_file(root, file, chunks).await?;
+        }
+        Ok(())
+    }
+
     pub fn entrypoint(&self) -> Result<&str> {
         let names: Vec<_> = self
             .files

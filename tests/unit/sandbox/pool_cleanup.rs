@@ -1,5 +1,5 @@
 use super::*;
-use crate::{postgres::testing::with_postgres, sandbox::*};
+use crate::{host_leases::AbandonedLeases, postgres::testing::with_postgres, sandbox::*};
 
 struct Provider {
     fail: std::sync::atomic::AtomicBool,
@@ -212,4 +212,91 @@ async fn reconciliation_excludes_evicted_spares_from_subsequent_claims() -> Resu
         assert!(pool.store.claim("warm", "another", "revision", None, None).await?.is_none());
         Ok(())
     }).await
+}
+
+#[derive(Default)]
+struct ReleasedLeases(std::sync::Mutex<Vec<(ActorKey, String, String)>>);
+
+#[async_trait::async_trait]
+impl AbandonedLeases for ReleasedLeases {
+    async fn release(
+        &self,
+        actor: &ActorKey,
+        host: &crate::host::HostId,
+        session: &str,
+    ) -> Result<()> {
+        let released = (actor.clone(), host.as_str().to_owned(), session.to_owned());
+        self.0.lock().unwrap().push(released);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_hosts_lease_is_released_but_a_stopped_spare_has_none() -> Result<()> {
+    with_postgres(async |fixture| {
+        let provider = Arc::new(Provider {
+            fail: false.into(),
+            pause: None.into(),
+            reaped: 0.into(),
+        });
+        let leases = Arc::new(ReleasedLeases::default());
+        let pool = SparePool::with_runtime_images(
+            PostgresDatabase::connect(&fixture.url).await?,
+            provider,
+            PoolConfig {
+                otlp_endpoint: None,
+                control_plane_url: None,
+                kind: SpareKind::Actor,
+                fleet_maximum: 0,
+                max_starting: 1,
+                idle_ttl_seconds: 600,
+                refill_interval: Duration::from_secs(1),
+                retire_concurrency: 8,
+                reap_interval: Duration::from_secs(30),
+                pod_reap_interval: Duration::from_secs(1),
+                regions: vec![],
+                tiers: vec![],
+            },
+            None,
+            Arc::new(crate::platform_events::NoPlatformEvents),
+            Some(leases.clone()),
+        );
+        let actor = ActorKey {
+            project_id: "project".into(),
+            actor_name: "Counter".into(),
+            actor_id: "one".into(),
+        };
+        let spare = |name: &str| SpareHandle {
+            node: String::new(),
+            name: name.into(),
+            resource_id: format!("sandboxes/{name}/uid"),
+            route: "http://host:7101".into(),
+            canonical_region: "region".into(),
+            control_route: "http://host:7102".into(),
+            control_token: "token".into(),
+        };
+        pool.reserve_host("done", "host", "revision", Some(&actor))
+            .await?;
+        pool.remember("host", "revision", &spare("do-actor-done"))
+            .await?;
+        pool.store.0.execute(
+            "INSERT INTO durable_actors_spares (name, pool_key, status, handle, expires_at) VALUES ('do-actor-evicted', 'warm', 'ready', $1, clock_timestamp() + interval '10 minutes')",
+            &[&serde_json::to_string(&spare("do-actor-evicted"))?],
+        ).await?;
+        pool.forget_stopped().await?;
+        assert_eq!(
+            *leases.0.lock().unwrap(),
+            [(actor, "host".to_owned(), "done".to_owned())]
+        );
+        assert_eq!(
+            pool.store
+                .0
+                .query_one("SELECT count(*) FROM durable_actors_spares", &[])
+                .await?
+                .get::<_, i64>(0),
+            0
+        );
+        Ok(())
+    })
+    .await
 }

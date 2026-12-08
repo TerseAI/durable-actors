@@ -48,6 +48,7 @@ async fn platform_spares_follow_current_images_while_custom_spares_remain_pinned
                 python: "im-python".into(),
             }),
             Arc::new(crate::platform_events::NoPlatformEvents),
+            None,
         );
         let registry = LocalAdminRegistry::default();
         let platform: HostLaunchSpec = serde_json::from_value(serde_json::json!({
@@ -437,6 +438,7 @@ async fn claims_record_the_actor_each_sandbox_was_claimed_for() -> Result<()> {
             config(1),
             None,
             recorded.clone(),
+            None,
         );
         let claims = PoolClaims(database);
         let actor = ActorKey {

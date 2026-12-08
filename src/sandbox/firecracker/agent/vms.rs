@@ -1,0 +1,854 @@
+//! The node's VMs, one actor each, restored from the template of the actor's size with the actor's
+//! parked disk, or an empty one, attached. A VM whose host goes idle stops, and its disk is parked
+//! on the node's SSD for the actor's next wake here.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, ensure};
+use futures_util::future::join_all;
+use serde_json::json;
+use tokio::{process::Child, sync::Semaphore};
+
+use super::{
+    code_snapshots::{self, CodeSnapshots},
+    config::AgentConfig,
+    disks::EmptyDisks,
+    jail::{Jail, Limits},
+    logs::{ExitNote, LogSource, relay_console, relay_host_logs},
+    page_faults::Loading,
+    parked::ParkedDatabases,
+    telemetry::{self, Sample, Telemetry},
+    templates::Templates,
+};
+use crate::{
+    actor::ActorKey,
+    bundle::ActorBundle,
+    platform_events::sandboxes::KillReason,
+    sandbox::{
+        SpareHandle,
+        firecracker::{
+            api::{CreateVm, Inventory},
+            shape::VmShape,
+        },
+    },
+};
+
+/// Memory the VM's process may use beyond the guest's, for Firecracker itself.
+const VMM_OVERHEAD_MIB: u32 = 64;
+const REAP_INTERVAL: Duration = Duration::from_millis(250);
+/// A guest too busy to answer in time misses one usage sample.
+const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
+const CODE_SNAPSHOT_UNUSED: Duration = Duration::from_secs(6 * 60 * 60);
+/// How long a deployment's first VM is given to install its code before a snapshot is built.
+const CODE_INSTALL_CHECKS: u32 = 60;
+
+pub(super) struct Vms {
+    config: Arc<AgentConfig>,
+    templates: Arc<Templates>,
+    code: CodeSnapshots,
+    parked: ParkedDatabases,
+    disks: Arc<EmptyDisks>,
+    restores: Semaphore,
+    telemetry: Telemetry,
+    state: Mutex<State>,
+    /// Held while a VM takes the actor's parked files or parks new ones.
+    actors: Mutex<HashMap<ActorKey, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Started Firecracker processes waiting for a VM, oldest slot first.
+    warm: VecDeque<WarmVmm>,
+    /// Used oldest first: a VM restored right after its actor's previous VM stopped gets other
+    /// ports, so the control plane never reuses a connection pooled to the stopped one.
+    free_slots: VecDeque<u32>,
+    used_mib: u64,
+    vms: HashMap<String, Vm>,
+}
+
+/// A jailed Firecracker process with its API up and no VM yet.
+struct WarmVmm {
+    slot: u32,
+    jail: Jail,
+    vmm: Child,
+}
+
+struct Vm {
+    slot: u32,
+    shape: VmShape,
+    actor: ActorKey,
+    jail: Jail,
+    /// `None` while the VM is still starting.
+    vmm: Option<Child>,
+    exit: ExitNote,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// The platform asked for it to stop, so its exit is no kill.
+    retiring: bool,
+    cpu_usec: Option<(u64, Instant)>,
+    /// The slot cgroup's out-of-memory kills before this VM started.
+    oom_kills: u64,
+    /// It took what the node held for its actor, so its state is newer than older VMs'.
+    furnished: bool,
+}
+
+/// Why a VM stopped, read from its init's last line and its cgroup.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Exit {
+    /// The host stopped; init unmounted the database, which can be parked.
+    Unmounted,
+    /// The host failed; init still unmounted the database, which can be parked.
+    Failed,
+    Retired,
+    Killed(KillReason),
+}
+
+impl Vms {
+    pub fn new(config: Arc<AgentConfig>, telemetry: Telemetry) -> Arc<Self> {
+        // As many empty disks as warm Firecracker processes, so a burst the pool covers copies none.
+        let disks = EmptyDisks::new(
+            config.local_images().join("slot.ext4"),
+            config.stock(),
+            config.warm_vmms,
+        );
+        Arc::new(Self {
+            templates: Arc::new(Templates::new()),
+            code: CodeSnapshots::new(config.templates().join("code")),
+            parked: ParkedDatabases::new(
+                config.parked(),
+                config.parked_retention,
+                config.parked_disk_share,
+            ),
+            disks,
+            restores: Semaphore::new(config.restore_concurrency.max(1)),
+            telemetry,
+            state: Mutex::new(State {
+                free_slots: (1..=config.slots).collect(),
+                ..State::default()
+            }),
+            actors: Mutex::default(),
+            config,
+        })
+    }
+
+    /// Builds the default size's template and fills the stock of empty disks.
+    pub async fn prepare(&self) -> Result<()> {
+        tokio::fs::create_dir_all(self.config.parked()).await?;
+        self.code.clear().await?;
+        let cgroups = super::jail::create_slot_cgroups(
+            (1..=self.config.slots).collect(),
+            self.config.numa_pin,
+        );
+        match self.config.numa_pin {
+            // A VM started in a slot not yet pinned would run on any NUMA node.
+            true => cgroups.await,
+            false => {
+                tokio::spawn(cgroups);
+            }
+        }
+        tokio::spawn(self.disks.clone().restock());
+        self.templates
+            .get(&self.config, self.shape(&self.config.default_resources))
+            .await?;
+        Ok(())
+    }
+
+    pub fn inventory(&self) -> Inventory {
+        let state = self.state.lock().unwrap();
+        Inventory {
+            node: self.config.node.clone(),
+            memory_mib: self.config.memory_mib,
+            used_mib: state.used_mib,
+            vms: state.vms.keys().cloned().collect(),
+        }
+    }
+
+    pub async fn create(self: &Arc<Self>, request: CreateVm) -> Result<SpareHandle, CreateError> {
+        let shape = self.shape(&request.resources);
+        let (slot, warm) = self.reserve(&request, shape)?;
+        let started = Instant::now();
+        match self.start(&request, shape, slot, warm).await {
+            Ok(vm) => {
+                tracing::info!(event = "firecracker_vm_started", vm = %request.name, shape = %shape.key(),
+                    duration_ms = started.elapsed().as_secs_f64() * 1000.0);
+                self.snapshot_code_once(&request, shape);
+                Ok(vm)
+            }
+            Err(error) => {
+                self.abandon(&request.name).await;
+                Err(CreateError::Failed(error))
+            }
+        }
+    }
+
+    /// Stops a VM the platform no longer wants; the reaper cleans it up.
+    pub async fn retire(&self, name: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let Some(vm) = state.vms.get_mut(name) else {
+            return false;
+        };
+        vm.retiring = true;
+        if let Some(vmm) = vm.vmm.as_mut() {
+            let _ = vmm.start_kill();
+        }
+        true
+    }
+
+    /// Cleans up exited VMs, collects parked actors and reports usage, until the agent stops.
+    pub async fn maintain(self: Arc<Self>) {
+        let mut reap = tokio::time::interval(REAP_INTERVAL);
+        let mut usage = tokio::time::interval(telemetry::USAGE_INTERVAL);
+        let mut collect = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tokio::select! {
+                _ = reap.tick() => self.reap().await,
+                _ = usage.tick() => self.report_usage().await,
+                _ = collect.tick() => {
+                    self.code.collect(CODE_SNAPSHOT_UNUSED).await;
+                    if let Err(error) = self.parked.collect().await {
+                        tracing::warn!(error = %format!("{error:#}"), "parked actors not collected");
+                    }
+                }
+            }
+        }
+    }
+
+    fn shape(&self, resources: &crate::sandbox::ResourceLimits) -> VmShape {
+        VmShape::of(resources).uncapped(resources, self.config.uncapped_vcpus)
+    }
+
+    fn reserve(
+        &self,
+        request: &CreateVm,
+        shape: VmShape,
+    ) -> Result<(u32, Option<WarmVmm>), CreateError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(existing) = state.vms.get(&request.name) {
+            if !existing.retiring {
+                return Err(CreateError::Exists);
+            }
+            // The control plane replaces a VM it retired under the same name; the reaper still
+            // cleans up the old one.
+            let old = state.vms.remove(&request.name).expect("checked above");
+            state
+                .vms
+                .insert(format!("{}~retired-{}", request.name, old.slot), old);
+        }
+        if state.used_mib + u64::from(shape.memory_mib) > self.config.memory_mib {
+            return Err(CreateError::Unavailable("the node's VM memory is full"));
+        }
+        let warm = state.warm.pop_front();
+        let slot = match &warm {
+            Some(warm) => warm.slot,
+            None => state
+                .free_slots
+                .pop_front()
+                .ok_or(CreateError::Unavailable("the node has no free VM slot"))?,
+        };
+        state.used_mib += u64::from(shape.memory_mib);
+        state.vms.insert(
+            request.name.clone(),
+            Vm {
+                slot,
+                shape,
+                actor: request.actor.clone(),
+                jail: Jail::placeholder(&self.config.jails(), &jail_id(slot), slot),
+                vmm: None,
+                exit: ExitNote::default(),
+                tasks: Vec::new(),
+                retiring: false,
+                cpu_usec: None,
+                oom_kills: 0,
+                furnished: false,
+            },
+        );
+        Ok((slot, warm))
+    }
+
+    async fn start(
+        self: &Arc<Self>,
+        request: &CreateVm,
+        shape: VmShape,
+        slot: u32,
+        warm: Option<WarmVmm>,
+    ) -> Result<SpareHandle> {
+        let marks = Marks::start();
+        let _permit = self.restores.acquire().await?;
+        let queued = marks.lap();
+        let (jail, vmm) = match warm.and_then(WarmVmm::alive) {
+            Some(warm) => (warm.jail, Some(warm.vmm)),
+            None => (
+                Jail::create(&self.config.jails(), &jail_id(slot), slot).await?,
+                None,
+            ),
+        };
+        jail.link(
+            &self.config.local_images().join("rootfs.ext4"),
+            "rootfs.ext4",
+        )
+        .await?;
+        let code = snapshot_key(&request);
+        let template = self
+            .exclusively(&request.actor, async {
+                let parked = self.parked.take(&request.actor);
+                let furnished = self.furnish(&jail, shape, parked, code.as_deref()).await;
+                self.parked.discard(&request.actor).await;
+                if let Some(vm) = self.state.lock().unwrap().vms.get_mut(&request.name) {
+                    vm.furnished = true;
+                }
+                furnished
+            })
+            .await?;
+        let token = token();
+        let prepared = marks.lap();
+        let limits = Limits {
+            cpu_millis: request.resources.cpu_limit_millis,
+            memory_mib: shape.memory_mib + VMM_OVERHEAD_MIB,
+        };
+        let mut vmm = match vmm {
+            Some(vmm) => {
+                jail.limit(&limits).await?;
+                vmm
+            }
+            None => jail.spawn(&self.config.images, slot, &limits).await?,
+        };
+        let spawned = marks.lap();
+        let exit = relay_console(&mut vmm, &request.name);
+        let source = LogSource {
+            sandbox: request.name.clone(),
+            actor: request.actor.clone(),
+        };
+        let tasks = vec![relay_host_logs(&jail, exit.clone(), Some(source))?];
+        self.attach(&request.name, vmm, exit, tasks)?;
+        let wired = marks.lap();
+        let from_code = template.from_code;
+        load_snapshot(&jail, &self.config, Some(template.hot)).await?;
+        let loaded = marks.lap();
+        let steps = resume(&jail, &token, self.config.ready_timeout, &request.name).await?;
+        let guest = marks.lap();
+        tracing::info!(event = "firecracker_vm_marks", vm = %request.name,
+            queued_ms = queued, prepared_ms = prepared, spawned_ms = spawned, wired_ms = wired,
+            loaded_ms = loaded, guest_ms = guest, code_snapshot = from_code, guest_clock_ms = steps.clock_ms,
+            guest_mount_ms = steps.mount_ms, guest_ready_ms = steps.ready_ms);
+        Ok(self.handle(&request.name, slot, token))
+    }
+
+    /// Keeps [`AgentConfig::warm_vmms`] Firecracker processes started on free slots.
+    pub async fn keep_vmms_warm(self: Arc<Self>) {
+        loop {
+            let slot = {
+                let mut state = self.state.lock().unwrap();
+                match state.warm.len() < self.config.warm_vmms {
+                    true => state.free_slots.pop_front(),
+                    false => None,
+                }
+            };
+            let Some(slot) = slot else {
+                tokio::time::sleep(REAP_INTERVAL).await;
+                continue;
+            };
+            match self.warm_vmm(slot).await {
+                Ok(warm) => self.state.lock().unwrap().warm.push_back(warm),
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), slot, "warm VMM did not start");
+                    self.state.lock().unwrap().free_slots.push_back(slot);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
+    async fn warm_vmm(&self, slot: u32) -> Result<WarmVmm> {
+        let jail = Jail::create(&self.config.jails(), &jail_id(slot), slot).await?;
+        let limits = Limits {
+            cpu_millis: None,
+            memory_mib: VMM_OVERHEAD_MIB,
+        };
+        let vmm = jail.spawn(&self.config.images, slot, &limits).await?;
+        Ok(WarmVmm { slot, jail, vmm })
+    }
+
+    /// Puts the files the VM restores from in its jail: the snapshot of its deployment's code when
+    /// the node built one, otherwise its size's template, with the actor's parked disk or an empty
+    /// one.
+    async fn furnish(
+        &self,
+        jail: &Jail,
+        shape: VmShape,
+        parked: Option<PathBuf>,
+        code: Option<&str>,
+    ) -> Result<Furnished> {
+        let snapshot = code.and_then(|key| self.code.get(shape, key));
+        let from_code = snapshot.is_some();
+        let template = match snapshot {
+            Some(snapshot) => snapshot,
+            None => self.templates.get(&self.config, shape).await?,
+        };
+        jail.link(&template.vmstate, "vmstate").await?;
+        jail.link(&template.memory, "memory").await?;
+        let disk = match parked {
+            Some(disk) => disk,
+            None => self.disks.take().await?,
+        };
+        jail.adopt(&disk, "slot.img").await?;
+        Ok(Furnished {
+            hot: template.hot,
+            from_code,
+        })
+    }
+
+    /// After a deployment's first VM here, builds the snapshot its next VMs start from.
+    fn snapshot_code_once(self: &Arc<Self>, request: &CreateVm, shape: VmShape) {
+        let Some(code) = request.code.clone() else {
+            return;
+        };
+        let Ok(bundle) = ActorBundle::decode(&code) else {
+            return;
+        };
+        let key = bundle.key();
+        if !self.code.claim(shape, &key) {
+            return;
+        }
+        let (vms, vm) = (self.clone(), request.name.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            match vms.snapshot_code(&vm, shape, &key, &code, &bundle).await {
+                Ok(()) => {
+                    vms.code.built(shape, &key);
+                    tracing::info!(event = "firecracker_code_snapshot_built", shape = %shape.key(),
+                        duration_ms = started.elapsed().as_secs_f64() * 1000.0);
+                }
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), vm, "code snapshot not built");
+                }
+            }
+        });
+    }
+
+    async fn snapshot_code(
+        &self,
+        vm: &str,
+        shape: VmShape,
+        key: &str,
+        code: &str,
+        bundle: &ActorBundle,
+    ) -> Result<()> {
+        let files = self.installed_code(vm, bundle).await?;
+        let directory = self.code.directory(shape, key);
+        code_snapshots::build(
+            &self.config,
+            &self.templates,
+            shape,
+            code,
+            files,
+            &directory,
+        )
+        .await
+    }
+
+    /// The code `vm`'s host installs once it is assigned its actor.
+    async fn installed_code(
+        &self,
+        vm: &str,
+        bundle: &ActorBundle,
+    ) -> Result<HashMap<String, String>> {
+        for _ in 0..CODE_INSTALL_CHECKS {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let jail = self
+                .state
+                .lock()
+                .unwrap()
+                .vms
+                .get(vm)
+                .map(|vm| vm.jail.clone());
+            let jail = jail.context("the VM stopped before its code was read")?;
+            if let Ok(files) = code_snapshots::read_code(&jail, bundle).await {
+                return Ok(files);
+            }
+        }
+        anyhow::bail!("the VM did not install its code")
+    }
+
+    /// Hands the running process to the VM's entry, so a failed start or a retirement kills it.
+    fn attach(
+        &self,
+        name: &str,
+        vmm: Child,
+        exit: ExitNote,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let vm = state
+            .vms
+            .get_mut(name)
+            .context("VM retired while starting")?;
+        vm.vmm = Some(vmm);
+        vm.oom_kills = telemetry::oom_kills(&vm.jail.cgroup());
+        vm.exit = exit;
+        vm.tasks = tasks;
+        ensure!(!vm.retiring, "VM retired while starting");
+        Ok(())
+    }
+
+    /// Whether another VM of `actor` took what the node held for it after `name` did.
+    fn superseded(&self, name: &str, actor: &ActorKey) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .vms
+            .iter()
+            .any(|(other, vm)| other != name && vm.actor == *actor && vm.furnished && !vm.retiring)
+    }
+
+    /// Runs `work` while no other VM of `actor` takes or parks its files on this node.
+    async fn exclusively<T>(&self, actor: &ActorKey, work: impl Future<Output = T>) -> T {
+        let lock = self
+            .actors
+            .lock()
+            .unwrap()
+            .entry(actor.clone())
+            .or_default()
+            .clone();
+        let result = {
+            let _held = lock.lock().await;
+            work.await
+        };
+        drop(lock);
+        self.actors
+            .lock()
+            .unwrap()
+            .retain(|_, lock| Arc::strong_count(lock) > 1);
+        result
+    }
+
+    /// Undoes a start that failed. Whatever the node held for the actor went into the jail and is
+    /// deleted with it: the next wake restores from GCS.
+    async fn abandon(&self, name: &str) {
+        let vm = self.state.lock().unwrap().vms.remove(name);
+        if let Some(vm) = vm {
+            self.dispose(vm).await;
+        }
+    }
+
+    async fn reap(&self) {
+        let exited: Vec<(Vm, String)> = {
+            let mut state = self.state.lock().unwrap();
+            let names: Vec<String> = state
+                .vms
+                .iter_mut()
+                .filter_map(|(name, vm)| {
+                    vm.vmm
+                        .as_mut()
+                        .is_some_and(|vmm| !matches!(vmm.try_wait(), Ok(None)))
+                        .then(|| name.clone())
+                })
+                .collect();
+            names
+                .into_iter()
+                .filter_map(|name| Some((state.vms.remove(&name)?, name)))
+                .collect()
+        };
+        for (vm, name) in exited {
+            self.finish(vm, name).await;
+        }
+    }
+
+    async fn finish(&self, vm: Vm, sandbox: String) {
+        let exit = classify(
+            vm.retiring,
+            vm.exit.reason().as_deref(),
+            telemetry::oom_kills(&vm.jail.cgroup()) > vm.oom_kills,
+        );
+        tracing::info!(event = "firecracker_vm_exited", vm = %sandbox, exit = ?exit);
+        let kept = match &exit {
+            Exit::Unmounted => self.park(&vm, &sandbox).await,
+            Exit::Failed => {
+                self.telemetry
+                    .killed(&vm.actor, &sandbox, KillReason::Killed);
+                self.park(&vm, &sandbox).await
+            }
+            Exit::Killed(reason) => {
+                self.telemetry.killed(&vm.actor, &sandbox, *reason);
+                Ok(())
+            }
+            Exit::Retired => Ok(()),
+        };
+        if let Err(error) = kept {
+            tracing::warn!(error = %format!("{error:#}"), vm = %sandbox, "idle actor not kept");
+        }
+        self.dispose(vm).await;
+    }
+
+    async fn park(&self, vm: &Vm, sandbox: &str) -> Result<()> {
+        self.exclusively(&vm.actor, async {
+            ensure!(
+                !self.superseded(sandbox, &vm.actor),
+                "a newer VM of the actor started"
+            );
+            self.parked.park(&vm.actor, &vm.jail.path("slot.img")).await
+        })
+        .await
+    }
+
+    async fn dispose(&self, mut vm: Vm) {
+        if let Some(vmm) = vm.vmm.as_mut() {
+            let _ = vmm.kill().await;
+        }
+        for task in vm.tasks.drain(..) {
+            task.abort();
+        }
+        vm.jail.remove().await;
+        let mut state = self.state.lock().unwrap();
+        state.used_mib = state
+            .used_mib
+            .saturating_sub(u64::from(vm.shape.memory_mib));
+        state.free_slots.push_back(vm.slot);
+    }
+
+    async fn report_usage(&self) {
+        let running: Vec<(String, Jail)> = {
+            let state = self.state.lock().unwrap();
+            let running = state.vms.iter().filter(|(_, vm)| vm.vmm.is_some());
+            running
+                .map(|(name, vm)| (name.clone(), vm.jail.clone()))
+                .collect()
+        };
+        let measured = join_all(running.into_iter().map(|(name, jail)| async move {
+            let usage = tokio::time::timeout(USAGE_TIMEOUT, jail.guest(json!({"op": "usage"})));
+            Some((name, usage.await.ok()?.ok()?))
+        }))
+        .await;
+        let samples = self.samples(measured.into_iter().flatten().collect());
+        if let Err(error) = self.telemetry.usage(samples).await {
+            tracing::warn!(error = %format!("{error:#}"), "VM usage not reported");
+        }
+    }
+
+    /// Each guest's answer as a sample, its CPU time turned into cores since the VM's last one.
+    fn samples(&self, measured: Vec<(String, serde_json::Value)>) -> Vec<Sample> {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        measured
+            .into_iter()
+            .filter_map(|(sandbox, usage)| {
+                let vm = state.vms.get_mut(&sandbox)?;
+                let used = usage["cpu_usec"].as_u64()?;
+                let cores = vm.cpu_usec.map(|(before, at)| {
+                    used.saturating_sub(before) as f64
+                        / now.duration_since(at).as_micros().max(1) as f64
+                });
+                vm.cpu_usec = Some((used, now));
+                Some(Sample {
+                    sandbox,
+                    memory_bytes: usage["memory_bytes"].as_u64()?,
+                    cores,
+                })
+            })
+            .collect()
+    }
+
+    fn handle(&self, name: &str, slot: u32, token: String) -> SpareHandle {
+        let address = &self.config.pod_ip;
+        let port = self
+            .config
+            .bind
+            .rsplit_once(':')
+            .map_or("7200", |(_, port)| port);
+        SpareHandle {
+            control_route: format!("http://{address}:{}", 20001 + 2 * slot),
+            control_token: token,
+            name: name.into(),
+            resource_id: format!("{address}:{port}/{name}"),
+            route: format!("http://{address}:{}", 20000 + 2 * slot),
+            canonical_region: String::new(),
+            node: self.config.node.clone(),
+        }
+    }
+}
+
+pub(super) enum CreateError {
+    Exists,
+    Unavailable(&'static str),
+    Failed(anyhow::Error),
+}
+
+/// Loads the jail's snapshot and returns once the pages its VMs start with are in. `hot` is where
+/// the snapshot keeps that list; without one the VM only gets its memory in the background.
+pub(super) async fn load_snapshot(
+    jail: &Jail,
+    config: &AgentConfig,
+    hot: Option<PathBuf>,
+) -> Result<()> {
+    let (memory, starts) = match config.huge_pages {
+        true => {
+            let loading = Loading {
+                preload: config.preload_memory,
+                hot,
+            };
+            let starts = super::page_faults::serve(jail, loading)?;
+            (
+                json!({"backend_type": "Uffd", "backend_path": super::page_faults::SOCKET}),
+                Some(starts),
+            )
+        }
+        false => (
+            json!({"backend_type": "File", "backend_path": "memory"}),
+            None,
+        ),
+    };
+    load(jail, memory).await?;
+    if let Some(starts) = starts {
+        let _ = starts.await;
+    }
+    Ok(())
+}
+
+async fn load(jail: &Jail, memory: serde_json::Value) -> Result<()> {
+    jail.api(
+        "PUT",
+        "/snapshot/load",
+        json!({
+            "snapshot_path": "vmstate",
+            "mem_backend": memory,
+            "resume_vm": true,
+        }),
+    )
+    .await
+}
+
+/// What a VM's jail was given to restore from.
+struct Furnished {
+    hot: PathBuf,
+    from_code: bool,
+}
+
+/// The snapshot a VM's code is in: one per bundle.
+fn snapshot_key(request: &CreateVm) -> Option<String> {
+    let bundle = ActorBundle::decode(request.code.as_deref()?).ok()?;
+    Some(bundle.key())
+}
+
+/// How long each step of a template VM's start took inside the guest.
+#[derive(Default)]
+struct GuestSteps {
+    clock_ms: f64,
+    mount_ms: f64,
+    ready_ms: f64,
+}
+
+/// Starts a VM restored from a template: init sets the clock, re-seeds the kernel's random pool,
+/// hands the spare its token and mounts the actor's disk while the spare opens its connections,
+/// then replies once the host is ready.
+async fn resume(jail: &Jail, token: &str, timeout: Duration, name: &str) -> Result<GuestSteps> {
+    let reply = jail
+        .guest(json!({
+            "op": "resume",
+            "realtime_ns": now_ns()?,
+            "entropy": entropy()?,
+            "token": token,
+            "await_s": timeout.as_secs_f64(),
+        }))
+        .await?;
+    correct_clock(jail, &reply, name).await?;
+    let step = |key: &str| reply[key].as_f64().unwrap_or(f64::NAN);
+    Ok(GuestSteps {
+        clock_ms: step("clock_ms"),
+        mount_ms: step("mount_ms"),
+        ready_ms: step("ready_ms"),
+    })
+}
+
+/// The clock a guest was given lagged by the time its request took to arrive; sets it again now
+/// that the guest runs.
+async fn correct_clock(jail: &Jail, reply: &serde_json::Value, name: &str) -> Result<()> {
+    let now = now_ns()?;
+    if let Some(guest) = reply["realtime_ns"].as_u64() {
+        let offset_ms = (guest as f64 - now as f64) / 1e6;
+        tracing::info!(event = "firecracker_guest_clock", vm = %name, offset_ms);
+    }
+    jail.guest(json!({"op": "clock", "realtime_ns": now_ns()?}))
+        .await?;
+    Ok(())
+}
+
+pub(super) fn now_ns() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64)
+}
+
+pub(super) fn entropy() -> Result<String> {
+    let mut entropy = [0u8; 64];
+    aws_lc_rs::rand::fill(&mut entropy).map_err(|_| anyhow::anyhow!("entropy unavailable"))?;
+    Ok(entropy.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+pub(super) fn classify(retiring: bool, note: Option<&str>, host_oom: bool) -> Exit {
+    if retiring {
+        return Exit::Retired;
+    }
+    if host_oom {
+        return Exit::Killed(KillReason::OutOfMemory);
+    }
+    match note {
+        Some(note) if note.starts_with("out_of_memory") => Exit::Killed(KillReason::OutOfMemory),
+        Some(note) if note.contains("unmounted") => match note.starts_with("failed") {
+            true => Exit::Failed,
+            false => Exit::Unmounted,
+        },
+        Some(_) | None => Exit::Killed(KillReason::Killed),
+    }
+}
+
+impl WarmVmm {
+    /// The process, if it is still running.
+    fn alive(mut self) -> Option<Self> {
+        matches!(self.vmm.try_wait(), Ok(None)).then_some(self)
+    }
+}
+
+/// Milliseconds spent in each phase of a VM start, for its timing event.
+struct Marks(std::sync::Mutex<Instant>);
+
+impl Marks {
+    fn start() -> Self {
+        Self(std::sync::Mutex::new(Instant::now()))
+    }
+
+    fn lap(&self) -> f64 {
+        let mut last = self.0.lock().unwrap();
+        let lap = last.elapsed().as_secs_f64() * 1000.0;
+        *last = Instant::now();
+        lap
+    }
+}
+
+/// Jails are named by slot, not by VM: socket paths in them must stay under 108 bytes.
+pub(super) fn jail_id(slot: u32) -> String {
+    format!("vm{slot}")
+}
+
+fn token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+impl std::fmt::Display for CreateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exists => formatter.write_str("VM exists"),
+            Self::Unavailable(reason) => formatter.write_str(reason),
+            Self::Failed(error) => write!(formatter, "{error:#}"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/vms.rs"]
+mod tests;

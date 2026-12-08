@@ -40,6 +40,9 @@ pub(crate) struct NodeCacheConnection {
     /// For restores, which answer after a silence that each request bounds itself.
     unhurried: reqwest::Client,
     url: reqwest::Url,
+    /// Where code is read and stored: `url`, unless the node keeps code apart, as a Firecracker
+    /// node does for its VMs, whose own caches hold only their actor's database.
+    code: reqwest::Url,
 }
 
 impl NodeCacheConnection {
@@ -53,12 +56,24 @@ impl NodeCacheConnection {
 
     pub(crate) fn from_env() -> Result<Option<Self>> {
         match std::env::var("DURABLE_ACTORS_NODE_CACHE_URL") {
-            Ok(url) if !url.is_empty() => Ok(Some(Self::new(&url)?)),
+            Ok(url) if !url.is_empty() => {
+                let connection = Self::new(&url)?;
+                match std::env::var("DURABLE_ACTORS_CODE_CACHE_URL") {
+                    Ok(code) if !code.is_empty() => Ok(Some(connection.with_code_url(&code)?)),
+                    _ => Ok(Some(connection)),
+                }
+            }
             _ => Ok(None),
         }
     }
 
+    pub(crate) fn with_code_url(mut self, url: &str) -> Result<Self> {
+        self.code = reqwest::Url::parse(url).context("code cache URL is invalid")?;
+        Ok(self)
+    }
+
     pub(crate) fn new(url: &str) -> Result<Self> {
+        let url = reqwest::Url::parse(url).context("node cache URL is invalid")?;
         Ok(Self {
             http: reqwest::Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
@@ -68,7 +83,8 @@ impl NodeCacheConnection {
             unhurried: reqwest::Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
                 .build()?,
-            url: reqwest::Url::parse(url).context("node cache URL is invalid")?,
+            code: url.clone(),
+            url,
         })
     }
 
@@ -89,7 +105,17 @@ impl NodeCacheConnection {
         }
     }
 
-    pub(super) async fn preconnect(&self) {
+    /// Opens the connection code is fetched on, where another cache than the host's own serves it.
+    pub(crate) async fn preconnect_code(&self) {
+        if self.code == self.url {
+            return;
+        }
+        if let Ok(url) = self.code.join("healthz") {
+            let _ = self.http.get(url).send().await;
+        }
+    }
+
+    pub(crate) async fn preconnect(&self) {
         let Ok(url) = self.url.join("healthz") else {
             return;
         };
@@ -256,7 +282,7 @@ impl NodeCacheClient {
         let response = self
             .connection
             .http
-            .get(self.connection.url.join(entry)?)
+            .get(self.connection.code.join(entry)?)
             .header(AUTHORIZATION, self.authorization.header()?)
             .send()
             .await?;
@@ -270,7 +296,7 @@ impl NodeCacheClient {
     async fn write(&self, entry: &str, body: reqwest::Body) -> Result<()> {
         self.connection
             .http
-            .put(self.connection.url.join(entry)?)
+            .put(self.connection.code.join(entry)?)
             .header(AUTHORIZATION, self.authorization.header()?)
             .body(body)
             .send()

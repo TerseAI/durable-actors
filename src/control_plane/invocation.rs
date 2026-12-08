@@ -364,7 +364,10 @@ async fn send_invocation(
                 json!({"type":"not_executed", "reason":"upstream_not_reached"}),
             ));
         }
-        Err(_) => return Err(outcome_unknown()),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "actor invocation failed after dispatch");
+            return Err(outcome_unknown());
+        }
     };
     if response.status() == StatusCode::UNAUTHORIZED {
         return Ok(HostReply::not_run(
@@ -373,6 +376,10 @@ async fn send_invocation(
         ));
     }
     if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        tracing::warn!(%status, body = %body.chars().take(300).collect::<String>(),
+            "actor host refused an invocation");
         return Err(outcome_unknown());
     }
     HostReply::read(response).await
