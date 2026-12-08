@@ -202,6 +202,7 @@ async fn control_plane_routes(
         &config.storage.postgres_url,
         config.storage.postgres_max_connections,
     )?;
+    database.warm();
     let (traces, lifecycle) = telemetry_stores(&config.storage, redis.clone(), stop.clone())?;
     let retention = config
         .jwt_max_lifetime
