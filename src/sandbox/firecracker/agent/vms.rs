@@ -5,7 +5,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -494,7 +494,7 @@ impl Vms {
         self.attach(&request.name, vmm, exit, tasks)?;
         let wired = marks.lap();
         let (from_code, code_on_disk) = (template.from_code, template.code_on_disk);
-        load_snapshot(&jail, &self.config, Some(template.hot)).await?;
+        load_snapshot(&jail, &self.config, &template.memory, Some(template.hot)).await?;
         let loaded = marks.lap();
         let start = GuestStart {
             token: &token,
@@ -549,8 +549,9 @@ impl Vms {
     }
 
     /// Puts the files the VM restores from in its jail: the snapshot of its deployment's code when
-    /// the node built one, otherwise its size's template; the disk of its deployment's code when
-    /// the node built one, otherwise an empty one; and the actor's parked disk or an empty one.
+    /// the node built one, otherwise its size's template, less the memory the agent serves
+    /// itself; the disk of its deployment's code when the node built one, otherwise an empty one;
+    /// and the actor's parked disk or an empty one.
     async fn furnish(
         &self,
         jail: &Jail,
@@ -567,8 +568,7 @@ impl Vms {
             Some(snapshot) => snapshot,
             None => self.templates.get(&self.config, shape).await?,
         };
-        jail.link(&template.vmstate, "vmstate").await?;
-        jail.link(&template.memory, "memory").await?;
+        template.link(&self.config, jail).await?;
         let empty = code_disk::empty(&self.config);
         jail.link(code.as_ref().unwrap_or(&empty), code_disk::NAME)
             .await?;
@@ -578,6 +578,7 @@ impl Vms {
         };
         jail.adopt(&disk, "slot.img").await?;
         Ok(Furnished {
+            memory: template.memory,
             hot: template.hot,
             from_code,
             code_on_disk: code.is_some(),
@@ -870,16 +871,20 @@ pub(super) enum CreateError {
     Failed(anyhow::Error),
 }
 
-/// Loads the jail's snapshot and returns once the pages its VMs start with are in. `hot` is where
-/// the snapshot keeps that list; without one the VM only gets its memory in the background.
+/// Loads the jail's snapshot and returns once the pages its VMs start with are in. With huge
+/// pages the agent serves the VM from the snapshot's `memory` file; otherwise Firecracker maps the
+/// link to it in the jail. `hot` is where the snapshot keeps the list of those pages; without one
+/// the VM only gets its memory in the background.
 pub(super) async fn load_snapshot(
     jail: &Jail,
     config: &AgentConfig,
+    memory: &Path,
     hot: Option<PathBuf>,
 ) -> Result<()> {
     let (memory, starts) = match config.huge_pages {
         true => {
             let loading = Loading {
+                memory: memory.to_owned(),
                 preload: config.preload_memory,
                 hot,
             };
@@ -914,8 +919,10 @@ async fn load(jail: &Jail, memory: serde_json::Value) -> Result<()> {
     .await
 }
 
-/// What a VM's jail was given to restore from.
+/// What a VM's jail was given to restore from, and where the snapshot's memory and hot pages
+/// are kept.
 struct Furnished {
+    memory: PathBuf,
     hot: PathBuf,
     from_code: bool,
     /// Its code is on the disk it was given, which a VM not restored from the deployment's

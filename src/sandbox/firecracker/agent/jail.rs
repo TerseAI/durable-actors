@@ -88,6 +88,14 @@ impl Jail {
         Ok(())
     }
 
+    /// Leaves the jail's directory to the agent alone, for a VM whose files others on the node
+    /// must not read. The VM's process sees only the chroot below it.
+    pub async fn seclude(&self) -> Result<()> {
+        let directory = self.root.parent().context("a jail root has a parent")?;
+        tokio::fs::set_permissions(directory, PermissionsExt::from_mode(0o700)).await?;
+        Ok(())
+    }
+
     pub fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
@@ -255,13 +263,14 @@ impl Jail {
     }
 }
 
-/// Moves a file a VM wrote out of its jail to `to`, as the agent's own and read-only: it is
-/// linked into other jails, whose VMs must not be able to change it.
-pub(super) async fn publish(from: PathBuf, to: PathBuf) -> Result<()> {
+/// Moves a file a VM wrote out of its jail to `to`, as the agent's own and read-only: VMs that
+/// start from it must not be able to change it. `mode` says who reads it: the VMs' users when it
+/// is linked into their jails, or the agent alone.
+pub(super) async fn publish(from: PathBuf, to: PathBuf, mode: u32) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         let file = open_guest_file(&from)?;
         std::os::unix::fs::fchown(&file, Some(0), Some(0))?;
-        file.set_permissions(PermissionsExt::from_mode(0o444))?;
+        file.set_permissions(PermissionsExt::from_mode(mode))?;
         Ok(std::fs::rename(from, to)?)
     })
     .await?

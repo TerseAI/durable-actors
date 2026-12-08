@@ -215,3 +215,27 @@ async fn a_vm_is_asked_to_stop_only_once() -> Result<()> {
     assert_eq!(asked(&vms), Some(false));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_jail_holds_a_snapshots_memory_only_when_its_firecracker_maps_it() -> Result<()> {
+    use crate::sandbox::firecracker::agent::templates::Template;
+    let root = tempfile::tempdir()?;
+    let template = Template::at(root.path());
+    for file in [&template.vmstate, &template.memory] {
+        std::fs::write(file, b"")?;
+    }
+    for (huge_pages, mapped) in [(true, false), (false, true)] {
+        let jail = Jail::placeholder(root.path(), &format!("vm-{huge_pages}"), 1);
+        std::fs::create_dir_all(&jail.root)?;
+        let config = AgentConfig {
+            huge_pages,
+            ..config()
+        };
+
+        template.link(&config, &jail).await?;
+
+        assert!(jail.path("vmstate").exists());
+        assert_eq!(jail.path("memory").exists(), mapped);
+    }
+    Ok(())
+}

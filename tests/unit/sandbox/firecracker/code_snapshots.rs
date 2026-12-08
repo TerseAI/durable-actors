@@ -179,3 +179,23 @@ fn unused_snapshots_go_even_within_the_budget() {
 
     assert_eq!(evicted, vec![PathBuf::from("unused")]);
 }
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test]
+async fn only_the_agent_enters_a_snapshots_directory_and_the_jail_it_is_built_in() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join("v1-m256").join("code.new");
+    std::fs::create_dir_all(&directory)?;
+    let jail = Jail::placeholder(root.path(), "code-v1-m256", TEMPLATE_SLOT);
+    std::fs::create_dir_all(&jail.root)?;
+
+    create_private(&directory).await?;
+    jail.seclude().await?;
+
+    assert_eq!(mode(&directory), 0o700);
+    assert_eq!(mode(jail.root.parent().unwrap()), 0o700);
+    Ok(())
+}

@@ -44,6 +44,16 @@ impl Template {
             hot: directory.join("hot"),
         }
     }
+
+    /// Puts in `jail` what its Firecracker opens itself to restore from the snapshot: the VM's
+    /// state, and the memory unless the agent serves it.
+    pub async fn link(&self, config: &AgentConfig, jail: &Jail) -> Result<()> {
+        jail.link(&self.vmstate, "vmstate").await?;
+        if !config.huge_pages {
+            jail.link(&self.memory, "memory").await?;
+        }
+        Ok(())
+    }
 }
 
 impl Templates {
@@ -82,9 +92,7 @@ async fn build(config: &AgentConfig, shape: VmShape) -> Result<PathBuf> {
     let jail = Jail::create(&config.jails(), &format!("template-{}", shape.key()), 0).await?;
     let result = boot_and_snapshot(config, shape, &jail).await;
     if result.is_ok() {
-        for file in ["vmstate", "memory"] {
-            publish(jail.path(file), directory.join(file)).await?;
-        }
+        publish_snapshot(config, &jail, "", &directory).await?;
     }
     jail.remove().await;
     result?;
@@ -121,6 +129,23 @@ async fn boot_and_snapshot(config: &AgentConfig, shape: VmShape, jail: &Jail) ->
     vmm.kill().await?;
     logs.abort();
     super::memory::drop_zero_pages(jail.path("memory")).await
+}
+
+/// Moves the snapshot the VM in `jail` wrote under `prefix` into `directory`. Every VM's
+/// Firecracker opens the state under the VM's own user. The memory is the agent's alone when it
+/// serves it, as it does for huge pages; otherwise each VM's Firecracker maps it too.
+pub(super) async fn publish_snapshot(
+    config: &AgentConfig,
+    jail: &Jail,
+    prefix: &str,
+    directory: &Path,
+) -> Result<()> {
+    let memory_mode = if config.huge_pages { 0o400 } else { 0o444 };
+    for (file, mode) in [("vmstate", 0o444), ("memory", memory_mode)] {
+        let written = jail.path(&format!("{prefix}{file}"));
+        publish(written, directory.join(file), mode).await?;
+    }
+    Ok(())
 }
 
 /// Every path is relative to the jail, so VMs restored in their own jails open their own copies,

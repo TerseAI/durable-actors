@@ -7,10 +7,12 @@
 //! host's executor does, so the snapshot's memory holds them. The secrets' values are part of
 //! what names a deployment's disk and snapshot: a VM starts from a snapshot built with the
 //! secrets its host is assigned, and a build for other values deletes what the earlier ones
-//! built.
+//! built. The agent alone can enter a snapshot's directory and the jail it is built in, and
+//! alone reads the memory file when it serves the memory to VMs itself.
 
 use std::{
     collections::HashMap,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
@@ -27,8 +29,8 @@ use serde_json::json;
 use super::{
     code_disk,
     config::AgentConfig,
-    jail::{Jail, Limits, publish},
-    templates::{TEMPLATE_SLOT, Template, Templates, link_images},
+    jail::{Jail, Limits},
+    templates::{TEMPLATE_SLOT, Template, Templates, link_images, publish_snapshot},
 };
 use crate::{
     bundle::ActorBundle,
@@ -312,13 +314,18 @@ pub(super) async fn build(
     .await?;
     let result = restore_and_snapshot(config, shape, &template, &jail, code).await;
     if result.is_ok() {
-        tokio::fs::create_dir_all(directory).await?;
-        for (from, to) in [("code.vmstate", "vmstate"), ("code.memory", "memory")] {
-            publish(jail.path(from), directory.join(to)).await?;
-        }
+        create_private(directory).await?;
+        publish_snapshot(config, &jail, "code.", directory).await?;
     }
     jail.remove().await;
     result
+}
+
+/// Leaves `directory` to the agent alone before a snapshot goes in it.
+async fn create_private(directory: &Path) -> Result<()> {
+    tokio::fs::create_dir_all(directory).await?;
+    tokio::fs::set_permissions(directory, PermissionsExt::from_mode(0o700)).await?;
+    Ok(())
 }
 
 async fn restore_and_snapshot(
@@ -328,9 +335,9 @@ async fn restore_and_snapshot(
     jail: &Jail,
     code: Code<'_>,
 ) -> Result<()> {
+    jail.seclude().await?;
     link_images(config, jail, code.disk).await?;
-    jail.link(&template.vmstate, "vmstate").await?;
-    jail.link(&template.memory, "memory").await?;
+    template.link(config, jail).await?;
     let limits = Limits {
         cpu_millis: None,
         memory_mib: shape.memory_mib + 256,
@@ -338,7 +345,7 @@ async fn restore_and_snapshot(
     let mut vmm = jail.spawn(&config.images, TEMPLATE_SLOT, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
     let logs = super::logs::relay_host_logs(jail, exit, None)?;
-    super::vms::load_snapshot(jail, config, None).await?;
+    super::vms::load_snapshot(jail, config, &template.memory, None).await?;
     jail.guest(json!({
         "op": "prepare",
         "realtime_ns": super::vms::now_ns()?,

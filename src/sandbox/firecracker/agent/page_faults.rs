@@ -17,6 +17,9 @@ pub(super) const SOCKET: &str = "uffd.sock";
 const MAX_HOT_BYTES: u64 = 256 << 20;
 
 pub(super) struct Loading {
+    /// The snapshot's memory file, which the agent reads where the snapshot is kept: the VM's
+    /// jail holds no copy.
+    pub memory: PathBuf,
     /// Copy the whole file in the background.
     pub preload: bool,
     /// Where the snapshot keeps the pages its VMs wait on while starting. The first VM restored
@@ -24,8 +27,8 @@ pub(super) struct Loading {
     pub hot: Option<PathBuf>,
 }
 
-/// Starts answering for the snapshot Firecracker is about to load from the jail's memory file.
-/// The receiver resolves once the pages the VM starts with are in.
+/// Starts answering for the snapshot the jail's Firecracker is about to load, from the snapshot's
+/// memory file. The receiver resolves once the pages the VM starts with are in.
 pub(super) fn serve(jail: &Jail, loading: Loading) -> Result<oneshot::Receiver<()>> {
     #[cfg(target_os = "linux")]
     return linux::serve(jail, loading);
@@ -98,7 +101,7 @@ mod linux {
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
         jail.give(SOCKET)?;
-        let memory = File::open(jail.path("memory"))?;
+        let memory = File::open(&loading.memory)?;
         let vm = jail.id.clone();
         let (started, starts) = oneshot::channel();
         std::thread::spawn(move || {
