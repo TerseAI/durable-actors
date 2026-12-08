@@ -22,7 +22,7 @@ use super::{
     disks::EmptyDisks,
     jail::{Jail, Limits},
     logs::{ExitNote, LogSource, relay_console, relay_host_logs},
-    page_faults::Loading,
+    page_faults::{GuestMemory, Loading, Stop},
     parked::ParkedDatabases,
     telemetry::{self, Sample, Telemetry},
     templates::Templates,
@@ -107,6 +107,9 @@ struct Vm {
     oom_kills: u64,
     /// It took what the node held for its actor, so its state is newer than older VMs'.
     furnished: bool,
+    memory: Arc<GuestMemory>,
+    /// Why the agent killed it for its memory, if it did.
+    stopped: Option<Stop>,
 }
 
 /// Why a VM stopped, read from its init's last line and its cgroup.
@@ -165,18 +168,21 @@ impl Vms {
             }
         }
         tokio::spawn(self.disks.clone().restock());
-        self.templates
-            .get(&self.config, self.shape(&self.config.default_resources))
-            .await?;
+        let shape = self.shape(&self.config.default_resources);
+        let _memory = self.reserve_build(shape)?;
+        self.templates.get(&self.config, shape).await?;
         Ok(())
     }
 
     pub fn inventory(&self) -> Inventory {
         let state = self.state.lock().unwrap();
+        let vm_held_mib = held_mib(&state.vms);
         Inventory {
             node: self.config.node.clone(),
             memory_mib: self.config.memory_mib,
             used_mib: state.used_mib,
+            held_mib: vm_held_mib.values().sum(),
+            vm_held_mib,
             vms: state.vms.keys().cloned().collect(),
             draining: state.draining,
         }
@@ -272,6 +278,7 @@ impl Vms {
             tokio::select! {
                 _ = capacity.tick() => super::node_capacity::report(self.config.clone(), self.inventory()),
                 _ = reap.tick() => {
+                    self.kill_unserved();
                     self.kill_overdue(Instant::now());
                     self.reap().await;
                 }
@@ -324,6 +331,26 @@ impl Vms {
                     "retired VM killed before its host stopped");
                 let _ = vmm.start_kill();
             }
+        }
+    }
+
+    /// Kills the running VMs whose memory the agent gave up on: their guests wait on pages that
+    /// do not come, and their pages go back to the node's pool.
+    fn kill_unserved(&self) {
+        let mut state = self.state.lock().unwrap();
+        for (name, vm) in &mut state.vms {
+            let (Some(stop), None, Some(vmm)) = (vm.memory.stop(), vm.stopped, vm.vmm.as_mut())
+            else {
+                continue;
+            };
+            if !matches!(vmm.try_wait(), Ok(None)) {
+                continue;
+            }
+            tracing::warn!(event = "firecracker_vm_memory_stopped", vm = %name, reason = ?stop,
+                shape = %vm.shape.key(), held_mib = vm.memory.held_mib(),
+                "VM killed: its guest waited on memory the agent could not give");
+            vm.stopped = Some(stop);
+            let _ = vmm.start_kill();
         }
     }
 
@@ -432,9 +459,28 @@ impl Vms {
                 cpu_usec: None,
                 oom_kills: 0,
                 furnished: false,
+                memory: Arc::default(),
+                stopped: None,
             },
         );
         Ok((slot, warm))
+    }
+
+    /// Counts a VM that builds a template or a snapshot against the node's memory until the
+    /// build ends: it draws on the pool the actors' VMs do. A new size's first VM needs none for
+    /// its template, which is built and gone before the VM takes the memory it reserved.
+    fn reserve_build(&self, shape: VmShape) -> Result<BuildMemory<'_>> {
+        let mib = u64::from(shape.memory_mib);
+        let mut state = self.state.lock().unwrap();
+        ensure!(
+            state.used_mib + mib <= self.config.memory_mib,
+            "the node's VM memory is full"
+        );
+        state.used_mib += mib;
+        Ok(BuildMemory {
+            state: &self.state,
+            mib,
+        })
     }
 
     async fn start(
@@ -491,10 +537,11 @@ impl Vms {
             actor: request.actor.clone(),
         };
         let tasks = vec![relay_host_logs(&jail, exit.clone(), Some(source))?];
-        self.attach(&request.name, vmm, exit, tasks)?;
+        let held = self.attach(&request.name, vmm, exit, tasks)?;
         let wired = marks.lap();
         let (from_code, code_on_disk) = (template.from_code, template.code_on_disk);
-        load_snapshot(&jail, &self.config, &template.memory, Some(template.hot)).await?;
+        let hot = Some(template.hot);
+        load_snapshot(&jail, &self.config, &template.memory, hot, held).await?;
         let loaded = marks.lap();
         let start = GuestStart {
             token: &token,
@@ -639,6 +686,7 @@ impl Vms {
             secrets: &request.secrets,
             memory_max_bytes: executor_memory_max_bytes(&request.resources),
         };
+        let _memory = self.reserve_build(shape)?;
         code_snapshots::build(&self.config, &self.templates, shape, code, &directory).await?;
         self.code.keep(shape, key, true).await
     }
@@ -667,13 +715,14 @@ impl Vms {
     }
 
     /// Hands the running process to the VM's entry, so a failed start or a retirement kills it.
+    /// Returns where the memory the VM is given is counted.
     fn attach(
         &self,
         name: &str,
         vmm: Child,
         exit: ExitNote,
         tasks: Vec<tokio::task::JoinHandle<()>>,
-    ) -> Result<()> {
+    ) -> Result<Arc<GuestMemory>> {
         let mut state = self.state.lock().unwrap();
         let vm = state
             .vms
@@ -684,7 +733,7 @@ impl Vms {
         vm.exit = exit;
         vm.tasks = tasks;
         ensure!(!vm.retiring, "VM retired while starting");
-        Ok(())
+        Ok(vm.memory.clone())
     }
 
     /// Whether another VM of `actor` took what the node held for it after `name` did.
@@ -751,13 +800,14 @@ impl Vms {
     }
 
     async fn finish(&self, vm: Vm, sandbox: String) {
-        let exit = classify(
+        let exit = exit_of(
+            vm.stopped,
             vm.retiring,
             vm.exit.reason().as_deref(),
             telemetry::oom_kills(&vm.jail.cgroup()) > vm.oom_kills,
         );
         tracing::info!(event = "firecracker_vm_exited", vm = %sandbox, exit = ?exit,
-            retired = vm.retiring);
+            retired = vm.retiring, held_mib = vm.memory.held_mib());
         let kept = match &exit {
             Exit::Unmounted => self.park(&vm, &sandbox).await,
             Exit::Failed => {
@@ -866,6 +916,26 @@ pub(super) enum Retired {
     Unknown,
 }
 
+/// What each VM holds of the 2 MiB pages the agent gave it.
+fn held_mib(vms: &HashMap<String, Vm>) -> HashMap<String, u64> {
+    vms.iter()
+        .map(|(name, vm)| (name.clone(), vm.memory.held_mib()))
+        .collect()
+}
+
+/// Memory counted for a VM that builds a template or a snapshot.
+struct BuildMemory<'a> {
+    state: &'a Mutex<State>,
+    mib: u64,
+}
+
+impl Drop for BuildMemory<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        state.used_mib = state.used_mib.saturating_sub(self.mib);
+    }
+}
+
 pub(super) enum CreateError {
     Exists,
     Unavailable(&'static str),
@@ -881,6 +951,7 @@ pub(super) async fn load_snapshot(
     config: &AgentConfig,
     memory: &Path,
     hot: Option<PathBuf>,
+    held: Arc<GuestMemory>,
 ) -> Result<()> {
     let (memory, starts) = match config.huge_pages {
         true => {
@@ -888,6 +959,7 @@ pub(super) async fn load_snapshot(
                 memory: memory.to_owned(),
                 preload: config.preload_memory,
                 hot,
+                held,
             };
             let starts = super::page_faults::serve(jail, loading)?;
             (
@@ -1010,6 +1082,22 @@ async fn stop_host(vm: &str, jail: &Jail) -> bool {
         tracing::warn!(vm, "host not asked to stop");
     }
     asked
+}
+
+/// A VM the agent killed for the node's memory was not killed by its actor's limit, whatever its
+/// init said last. The node ran short, so it is an eviction; a guest whose memory could not be
+/// served at all was simply killed.
+pub(super) fn exit_of(
+    stopped: Option<Stop>,
+    retiring: bool,
+    note: Option<&str>,
+    host_oom: bool,
+) -> Exit {
+    match stopped {
+        Some(Stop::Starved) if !retiring => Exit::Killed(KillReason::Evicted),
+        Some(Stop::Unserved) if !retiring => Exit::Killed(KillReason::Killed),
+        _ => classify(retiring, note, host_oom),
+    }
 }
 
 pub(super) fn classify(retiring: bool, note: Option<&str>, host_oom: bool) -> Exit {

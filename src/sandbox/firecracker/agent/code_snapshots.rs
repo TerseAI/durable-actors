@@ -345,7 +345,8 @@ async fn restore_and_snapshot(
     let mut vmm = jail.spawn(&config.images, TEMPLATE_SLOT, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
     let logs = super::logs::relay_host_logs(jail, exit, None)?;
-    super::vms::load_snapshot(jail, config, &template.memory, None).await?;
+    let held = Default::default();
+    super::vms::load_snapshot(jail, config, &template.memory, None, held).await?;
     jail.guest(json!({
         "op": "prepare",
         "realtime_ns": super::vms::now_ns()?,

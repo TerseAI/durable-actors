@@ -28,6 +28,8 @@ fn log(config: &AgentConfig, inventory: &Inventory) -> Result<()> {
         node = %inventory.node,
         memory_mib = inventory.memory_mib,
         used_mib = inventory.used_mib,
+        held_mib = inventory.held_mib,
+        vm_held_mib = %serde_json::to_string(&inventory.vm_held_mib)?,
         vms = inventory.vms.len(),
         free_slots = (config.slots as usize).saturating_sub(inventory.vms.len()),
         huge_pages_total_mib = huge_pages("nr_hugepages") * HUGE_PAGE_MIB,

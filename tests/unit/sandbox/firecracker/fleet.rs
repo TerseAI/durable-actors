@@ -7,7 +7,18 @@ fn agent(node: &str, memory_mib: u64, used_mib: u64) -> Inventory {
         used_mib,
         vms: Vec::new(),
         draining: false,
+        ..Default::default()
     }
+}
+
+#[test]
+fn an_inventory_without_held_memory_parses() -> serde_json::Result<()> {
+    let inventory: Inventory =
+        serde_json::from_str(r#"{"node":"node-a","memoryMib":1000,"usedMib":384,"vms":["a"]}"#)?;
+    assert_eq!(inventory.held_mib, 0);
+    assert!(inventory.vm_held_mib.is_empty());
+    assert_eq!(inventory.free_mib(), 616);
+    Ok(())
 }
 
 #[test]

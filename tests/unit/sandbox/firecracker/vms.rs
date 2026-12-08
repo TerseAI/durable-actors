@@ -66,6 +66,26 @@ fn a_retired_vm_whose_host_stopped_parks_the_database() {
     assert_eq!(classify(true, Some("failed:1"), false), Exit::Retired);
 }
 
+#[test]
+fn a_vm_killed_for_the_nodes_memory_did_not_run_out_of_its_own() {
+    assert_eq!(
+        exit_of(Some(Stop::Starved), false, Some("out_of_memory"), true),
+        Exit::Killed(KillReason::Evicted)
+    );
+    assert_eq!(
+        exit_of(Some(Stop::Unserved), false, None, false),
+        Exit::Killed(KillReason::Killed)
+    );
+    assert_eq!(
+        exit_of(Some(Stop::Starved), true, None, false),
+        Exit::Retired
+    );
+    assert_eq!(
+        exit_of(None, false, Some("out_of_memory unmounted"), false),
+        Exit::Killed(KillReason::OutOfMemory)
+    );
+}
+
 fn config() -> AgentConfig {
     use crate::sandbox::firecracker::agent::config::{
         GuestSettings, Images, IoLimits, TicketConfig,
@@ -220,6 +240,72 @@ async fn a_vm_is_asked_to_stop_only_once() -> Result<()> {
     };
     assert_eq!(asked(&vms), Some(true));
     assert_eq!(asked(&vms), Some(false));
+    Ok(())
+}
+
+fn memory_of(vms: &Vms, name: &str) -> Result<Arc<GuestMemory>> {
+    let state = vms.state.lock().unwrap();
+    Ok(state.vms.get(name).context("VM missing")?.memory.clone())
+}
+
+#[tokio::test]
+async fn a_vm_whose_guest_waits_on_memory_too_long_is_killed() -> Result<()> {
+    let vms = vms().await?;
+    running(&vms, "do-actor-one")?;
+    let memory = memory_of(&vms, "do-actor-one")?;
+
+    vms.kill_unserved();
+    assert_eq!(vms.state.lock().unwrap().vms["do-actor-one"].stopped, None);
+
+    memory.give_up(Stop::Starved);
+    vms.kill_unserved();
+    let stopped = vms.state.lock().unwrap().vms["do-actor-one"].stopped;
+    assert_eq!(stopped, Some(Stop::Starved));
+    let reaped = tokio::time::timeout(Duration::from_secs(5), async {
+        while !vms.inventory().vms.is_empty() {
+            vms.reap().await;
+            tokio::time::sleep(KILL_POLL).await;
+        }
+    });
+    reaped.await?;
+    assert_eq!(vms.inventory().used_mib, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_inventory_reports_what_each_vm_holds() -> Result<()> {
+    let vms = vms().await?;
+    running(&vms, "do-actor-one")?;
+    running(&vms, "do-actor-two")?;
+
+    memory_of(&vms, "do-actor-one")?.give(6 << 20);
+    memory_of(&vms, "do-actor-two")?.give(2 << 20);
+
+    let inventory = vms.inventory();
+    assert_eq!(inventory.held_mib, 8);
+    assert_eq!(inventory.vm_held_mib["do-actor-one"], 6);
+    assert_eq!(inventory.vm_held_mib["do-actor-two"], 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_build_vm_counts_against_the_nodes_memory_while_it_runs() -> Result<()> {
+    let vms = vms().await?;
+    let shape = vms.shape(&Default::default());
+
+    let building = vms.reserve_build(shape)?;
+    assert_eq!(vms.inventory().used_mib, u64::from(shape.memory_mib));
+    drop(building);
+    assert_eq!(vms.inventory().used_mib, 0);
+
+    let full = Vms::new(
+        Arc::new(AgentConfig {
+            memory_mib: u64::from(shape.memory_mib) - 1,
+            ..config()
+        }),
+        Telemetry::connect(None, "node-a").await?,
+    );
+    assert!(full.reserve_build(shape).is_err());
     Ok(())
 }
 

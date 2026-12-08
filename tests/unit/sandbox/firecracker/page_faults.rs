@@ -13,6 +13,36 @@ fn a_guest_that_touches_all_its_memory_records_only_its_first_pages() {
 }
 
 #[test]
+fn a_guest_waits_on_the_nodes_pool_until_the_deadline() {
+    use std::time::Duration;
+    assert!(!starved(Duration::ZERO));
+    assert!(!starved(STARVED_AFTER - Duration::from_millis(1)));
+    assert!(starved(STARVED_AFTER));
+}
+
+#[test]
+fn a_vm_holds_the_pages_it_was_given() {
+    let memory = GuestMemory::default();
+    assert_eq!(memory.held_mib(), 0);
+
+    memory.give(PAGE);
+    memory.give(PAGE);
+
+    assert_eq!(memory.held_mib(), 4);
+}
+
+#[test]
+fn the_first_reason_to_stop_a_vm_stands() {
+    let memory = GuestMemory::default();
+    assert_eq!(memory.stop(), None);
+
+    memory.give_up(Stop::Starved);
+    memory.give_up(Stop::Unserved);
+
+    assert_eq!(memory.stop(), Some(Stop::Starved));
+}
+
+#[test]
 fn only_the_pages_a_sparse_file_holds_have_data() -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     let memory = tempfile::tempfile()?;

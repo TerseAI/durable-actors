@@ -14,6 +14,7 @@ fn agent(node: &str, used_mib: u64, vms: usize) -> (String, Inventory) {
             used_mib,
             vms: (0..vms).map(|vm| format!("vm-{vm}")).collect(),
             draining: false,
+            ..Default::default()
         },
     )
 }

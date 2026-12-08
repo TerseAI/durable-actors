@@ -1,5 +1,7 @@
 //! What the control plane and a node's agent say to each other.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -31,6 +33,12 @@ pub(crate) struct Inventory {
     /// Memory the node gives VMs, and how much running VMs hold, at their full size.
     pub memory_mib: u64,
     pub used_mib: u64,
+    /// The 2 MiB pages the agent has given the node's VMs, and each VM, which they keep until
+    /// they stop: what they really hold of `used_mib`. Reported, not placed by.
+    #[serde(default)]
+    pub held_mib: u64,
+    #[serde(default)]
+    pub vm_held_mib: HashMap<String, u64>,
     pub vms: Vec<String>,
     /// A draining agent starts no VMs, so its node can be removed once its VMs are gone.
     #[serde(default)]
