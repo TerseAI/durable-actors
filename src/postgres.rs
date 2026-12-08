@@ -2,6 +2,7 @@ use std::{str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use deadpool_postgres::{Manager, Pool, Runtime};
+use futures_util::future::join_all;
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
 use tokio_postgres::{Config, NoTls, Row, config::SslMode, types::ToSql};
@@ -30,6 +31,31 @@ impl PostgresDatabase {
             .get()
             .await
             .context("acquire PostgreSQL connection")
+    }
+
+    /// Opens every connection the pool may hold, in the background: a burst that finds the pool
+    /// empty waits for each connection to be set up.
+    pub(crate) fn warm(&self) {
+        let database = self.clone();
+        tokio::spawn(async move {
+            let failed = database.open_all().await;
+            if failed > 0 {
+                tracing::warn!(
+                    event = "postgres_pool_warm_failed",
+                    failed,
+                    "PostgreSQL pool not fully opened"
+                );
+            }
+        });
+    }
+
+    async fn open_all(&self) -> usize {
+        let size = self.pool.status().max_size;
+        join_all((0..size).map(|_| self.connection()))
+            .await
+            .iter()
+            .filter(|connection| connection.is_err())
+            .count()
     }
 
     #[cfg(test)]
