@@ -966,6 +966,9 @@ impl LogZone for MemoryZone {
     fn bucket(&self) -> &str {
         &self.name
     }
+    fn generation_valid(&self, generation: i64) -> bool {
+        generation > 0
+    }
     async fn open(&self, object: &str) -> Result<(Replica, Box<dyn LogWriter>)> {
         ensure!(!self.offline.load(Ordering::SeqCst), "zone offline");
         let delay = self.open_delay_ms.load(Ordering::SeqCst);

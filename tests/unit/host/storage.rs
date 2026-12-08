@@ -187,7 +187,7 @@ async fn host_storage(bucket: Arc<MemoryBucket>) -> Result<HostStorage> {
         .owner_reads
         .store(0, std::sync::atomic::Ordering::SeqCst);
     Ok(HostStorage {
-        objects: None,
+        artifacts: None,
         observer: Arc::new(ControlPlaneClient::connect("http://127.0.0.1:1", "unavailable").await?),
         leases,
         stop: CancellationToken::new(),

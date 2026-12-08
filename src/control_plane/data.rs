@@ -57,11 +57,15 @@ pub(super) fn local_export_router(exports: Option<&Exports>) -> Router {
     }
 }
 
-/// Where exports go: Cloud Storage through signed links, or a local directory in development.
+/// Where exports go: cloud storage through signed links, or a local directory in development.
 pub(super) enum Exports {
     Gcs {
         bucket: String,
         signer: google_cloud_auth::signer::Signer,
+    },
+    S3 {
+        bucket: String,
+        client: aws_sdk_s3::Client,
     },
     Local(Arc<LocalExports>),
 }
@@ -125,6 +129,27 @@ impl Exports {
                     .sign_with(signer)
                     .await?;
                 Ok((upload, download))
+            }
+            Self::S3 { bucket, client } => {
+                use aws_sdk_s3::presigning::PresigningConfig;
+                let object = format!("exports/{}/{name}", actor.project_id);
+                let upload = client
+                    .put_object()
+                    .bucket(bucket)
+                    .key(&object)
+                    .presigned(PresigningConfig::expires_in(EXPORT_LINK_LIFETIME)?)
+                    .await?;
+                let download = client
+                    .get_object()
+                    .bucket(bucket)
+                    .key(&object)
+                    .response_content_disposition(format!(
+                        "attachment; filename=\"{}\"",
+                        file_name(actor)
+                    ))
+                    .presigned(PresigningConfig::expires_in(EXPORT_LINK_LIFETIME)?)
+                    .await?;
+                Ok((upload.uri().into(), download.uri().into()))
             }
         }
     }

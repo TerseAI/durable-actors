@@ -560,6 +560,7 @@ async fn reporting_cluster(
             sqlite_slot_gib: None,
             runtime_class: GKE_RUNTIME_CLASS.into(),
             pod_annotations: BTreeMap::new(),
+            storage_provider: None,
         },
         kills,
     );

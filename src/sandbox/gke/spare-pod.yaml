@@ -1,6 +1,7 @@
 # A spare actor sandbox. spare_pod in kubernetes.rs sets what varies per request: the name, the
 # pool label, both images, the zones, CPU and memory, and the spare's token and endpoints. It also
-# replaces the runtime class when the control plane is configured with another.
+# replaces the runtime class when the control plane is configured with another; the runtime class
+# schedules the pod onto nodes that run it.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -15,8 +16,6 @@ spec:
   serviceAccountName: sandbox
   restartPolicy: Never
   terminationGracePeriodSeconds: 45
-  nodeSelector:
-    sandbox.gke.io/runtime: gvisor
   affinity:
     nodeAffinity:
       requiredDuringSchedulingIgnoredDuringExecution:

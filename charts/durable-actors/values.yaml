@@ -2,6 +2,7 @@ publicUrl: ""
 placement:
   zone: ""
 storage:
+  provider: gcs
   bucket: ""
   mode: standard
   ownership: bucket
@@ -9,6 +10,9 @@ storage:
   rapid:
     buckets: []
     placement: all
+  aws:
+    region: ""
+    actorRoleArn: ""
 credentialsSecret: actors-credentials
 serviceAccount:
   googleServiceAccount: ""
@@ -110,5 +114,10 @@ images:
     digest: ""
 sandboxNamespace: ""
 nodeSelector: {}
+sandboxNodes:
+  label: sandbox.gke.io/runtime
+  value: gvisor
+  runtimeClass: gvisor
 networkPolicy:
   dnsCidrs: []
+  ipFamilies: [IPv4, IPv6]

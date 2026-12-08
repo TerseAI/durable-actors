@@ -1,5 +1,6 @@
 use super::*;
 use futures_util::stream;
+use google_cloud_storage::client::Storage;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -42,6 +43,7 @@ async fn bundle_downloads_are_bounded_until_their_bodies_finish() -> Result<()> 
         AbortOnDropHandle::new(tokio::spawn(async { axum::serve(listener, routes).await }));
     let bundle = ActorBundle {
         bucket: "code-bucket".into(),
+        region: None,
         files: std::iter::once(artifact("actors.mjs", b"code"))
             .chain((1..12).map(|index| artifact(&format!("python/{index}.py"), b"code")))
             .collect(),
@@ -49,7 +51,16 @@ async fn bundle_downloads_are_bounded_until_their_bodies_finish() -> Result<()> 
     let root = tempfile::tempdir()?;
     let directory = root.path().to_owned();
     let install = AbortOnDropHandle::new(tokio::spawn(async move {
-        bundle.install(&directory, &storage, None).await
+        bundle
+            .install(
+                &directory,
+                &GcsArtifacts {
+                    storage,
+                    bucket: "code-bucket".into(),
+                },
+                None,
+            )
+            .await
     }));
     tokio::time::timeout(Duration::from_secs(5), async {
         while requests.load(Ordering::SeqCst) < MAX_CONCURRENT_DOWNLOADS {
@@ -170,6 +181,7 @@ fn checksum(bytes: &[u8]) -> String {
 fn python_code_manifests_include_the_entrypoint_and_installed_dependencies() -> Result<()> {
     let manifest = ActorBundle {
         bucket: "code-bucket".into(),
+        region: None,
         files: vec![
             artifact("actors.pyz", b"code"),
             artifact("python/dependency/module.so", b"native"),
@@ -229,12 +241,22 @@ async fn node_cache_hits_skip_gcs_and_misses_fill_the_cache() -> Result<()> {
         .authorize(crate::control_plane::HostAuthorization::fixed("token")?);
     let bundle = ActorBundle {
         bucket: "code-bucket".into(),
+        region: None,
         files: vec![cached, missing.clone()],
     };
     let root = tempfile::tempdir()?;
 
     assert_eq!(
-        bundle.install(root.path(), &storage, Some(&client)).await?,
+        bundle
+            .install(
+                root.path(),
+                &GcsArtifacts {
+                    storage,
+                    bucket: "code-bucket".into()
+                },
+                Some(&client)
+            )
+            .await?,
         1
     );
 

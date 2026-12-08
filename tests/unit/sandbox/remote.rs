@@ -95,6 +95,7 @@ async fn prewarmed_assignment_uses_ready_host_without_creating_a_pod() -> Result
 fn request() -> Result<EnsureHostRequest> {
     let manifest = crate::bundle::ActorBundle {
         bucket: "code-bucket".into(),
+        region: None,
         files: vec![crate::bundle::BundleFile {
             path: "actors.mjs".into(),
             object: "code/actors.mjs".into(),

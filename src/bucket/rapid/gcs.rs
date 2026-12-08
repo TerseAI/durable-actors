@@ -48,43 +48,22 @@ impl RapidSnapshots {
         stop: CancellationToken,
         actor: Option<&crate::actor::ActorKey>,
     ) -> Result<Self> {
-        config.validate()?;
-        let SnapshotStoreConfig::Rapid {
-            buckets,
-            archive_bucket,
-            archive_batch,
-            placement,
-        } = config
-        else {
-            anyhow::bail!("append-log persistence configuration required");
-        };
-        let archive = Arc::new(GcsBucket::with_clients(archive_bucket, clients.clone())?);
-        let snapshots = Arc::new(super::standard::GcsSnapshots::new(
-            archive_bucket,
-            clients.clone(),
-        )?);
-        let zones = buckets
-            .iter()
-            .map(|placement| {
+        let (_, archive) = config
+            .rapid_settings()
+            .context("append-log persistence configuration required")?;
+        Self::with_zones(
+            config,
+            Arc::new(GcsBucket::with_clients(archive, clients.clone())?),
+            manifests,
+            |placement| {
                 Arc::new(GcsZone {
                     bucket: format!("projects/_/buckets/{}", placement.bucket),
                     clients: clients.clone(),
-                }) as Arc<dyn LogZone>
-            })
-            .collect();
-        let store = Self::new(
-            archive,
-            snapshots,
-            manifests,
-            zones,
-            *placement,
-            *archive_batch,
+                })
+            },
             stop,
-        )?;
-        if let Some(actor) = actor {
-            store.prepare(actor)?;
-        }
-        Ok(store)
+            actor,
+        )
     }
 }
 
@@ -213,6 +192,10 @@ struct GcsWriter(AppendableObjectWriter);
 impl LogZone for GcsZone {
     fn bucket(&self) -> &str {
         &self.bucket
+    }
+
+    fn generation_valid(&self, generation: i64) -> bool {
+        generation > 0
     }
 
     async fn open(&self, object: &str) -> Result<(Replica, Box<dyn LogWriter>)> {

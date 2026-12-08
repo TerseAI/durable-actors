@@ -15,7 +15,7 @@ pub(super) struct WarmHost {
     pub listener: TcpListener,
     pub executor: WarmExecutor,
     pub javascript: tokio::process::Child,
-    pub storage: WarmStorage,
+    pub storage: Option<WarmStorage>,
     pub control_plane: Option<WarmControlPlane>,
     pub node_cache: Option<crate::node_cache::NodeCacheConnection>,
     pub replication: Arc<dyn Replicator>,
@@ -57,9 +57,12 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
             tokio::try_join!(
                 async { tokio::time::timeout(Duration::from_secs(30), ipc.accept_warm()).await? },
                 async {
+                    if std::env::var("DURABLE_ACTORS_STORAGE_PROVIDER").is_ok_and(|p| p != "gcs") {
+                        return anyhow::Ok(None);
+                    }
                     let storage = WarmStorage::new().await?;
                     storage.preconnect().await;
-                    anyhow::Ok(storage)
+                    anyhow::Ok(Some(storage))
                 },
             )
         },
@@ -76,7 +79,7 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
         result = &mut server => anyhow::bail!("spare assignment server stopped: {result:?}"),
         status = javascript.wait() => anyhow::bail!("generic actor executor exited: {}", status?),
         () = &mut shutdown => return Ok(()),
-        () = storage.keep_warm() => unreachable!("storage warmup stopped"),
+        () = keep_warm(storage.as_ref()) => unreachable!("storage warmup stopped"),
         () = async {
             match &node_cache {
                 Some(cache) => cache.keep_warm().await,
@@ -147,3 +150,10 @@ fn assigned_config(
 #[cfg(test)]
 #[path = "../../tests/unit/host/spare.rs"]
 mod tests;
+
+async fn keep_warm(storage: Option<&WarmStorage>) {
+    match storage {
+        Some(storage) => storage.keep_warm().await,
+        None => std::future::pending().await,
+    }
+}

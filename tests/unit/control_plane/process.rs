@@ -888,3 +888,46 @@ fn modal_configuration_does_not_require_kubernetes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn s3_storage_needs_postgres_ownership_and_an_actor_role() -> Result<()> {
+    let mut values = process_environment();
+    let parse = |values: &HashMap<&str, &str>| {
+        ControlPlaneProcessConfig::from_lookup(|name| values.get(name).map(|value| (*value).into()))
+    };
+    assert_eq!(parse(&values)?.storage.provider, StorageProviderConfig::Gcs);
+    values.extend([
+        ("DURABLE_ACTORS_STORAGE_PROVIDER", "s3"),
+        ("DURABLE_ACTORS_AWS_REGION", "us-west-2"),
+        (
+            "DURABLE_ACTORS_AWS_ACTOR_ROLE_ARN",
+            "arn:aws:iam::123456789012:role/actors",
+        ),
+        (
+            "DURABLE_ACTORS_GKE_ZONES",
+            r#"{"north-america-west":"us-west-2a"}"#,
+        ),
+        ("DURABLE_ACTORS_OWNERSHIP_STORE", "postgres"),
+    ]);
+    assert!(parse(&values).is_err(), "GCS Rapid buckets");
+    values.insert(
+        "DURABLE_ACTORS_RAPID_BUCKETS",
+        r#"[{"bucket":"logs--usw2-az1--x-s3","zone":"usw2-az1"}]"#,
+    );
+    values.insert("DURABLE_ACTORS_OWNERSHIP_STORE", "bucket");
+    assert!(parse(&values).is_err(), "bucket ownership");
+    values.insert("DURABLE_ACTORS_OWNERSHIP_STORE", "postgres");
+    let config = parse(&values)?;
+    assert_eq!(
+        config.storage.provider,
+        StorageProviderConfig::S3 {
+            region: "us-west-2".into(),
+            role_arn: "arn:aws:iam::123456789012:role/actors".into(),
+        }
+    );
+    assert_eq!(config.region.as_deref(), Some("north-america-west"));
+    assert_eq!(gke(&config).storage_provider.as_deref(), Some("s3"));
+    values.insert("DURABLE_ACTORS_STORAGE_PROVIDER", "azure");
+    assert!(parse(&values).is_err());
+    Ok(())
+}

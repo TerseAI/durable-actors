@@ -1,19 +1,13 @@
 use super::*;
-use crate::bucket::{GcsBucket, gcs::GcsClients};
 
-pub(super) struct GcsSnapshots(GcsBucket);
-
-impl GcsSnapshots {
-    pub fn new(bucket: &str, clients: GcsClients) -> Result<Self> {
-        Ok(Self(GcsBucket::with_clients(bucket, clients)?))
-    }
-}
+/// Checkpoints in the archive bucket, under the log's object names.
+pub(super) struct StandardSnapshots(pub Arc<dyn Bucket>);
 
 #[async_trait]
-impl SnapshotStore for GcsSnapshots {
+impl SnapshotStore for StandardSnapshots {
     async fn put(&self, object: &str, bytes: Payload) -> Result<()> {
         ensure!(
-            replace(&self.0, &object_name(object)?, None, bytes).await?,
+            replace(self.0.as_ref(), &object_name(object)?, None, bytes).await?,
             "conflicting immutable checkpoint"
         );
         Ok(())
