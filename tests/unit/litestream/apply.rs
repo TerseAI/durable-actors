@@ -207,3 +207,37 @@ fn refuses_to_restore_over_an_existing_file_without_a_base() {
     std::fs::write(&path, b"stale").unwrap();
     assert!(apply(&path, None, &history.files, history.txid()).is_err());
 }
+
+#[test]
+fn plans_the_furthest_reaching_files_from_shuffled_overlapping_ranges() {
+    let file = |level, first, last| LtxFile {
+        level,
+        first,
+        last,
+        data: Payload::from(b"LTX1".to_vec()),
+    };
+    let mut files: Vec<LtxFile> = (1..=61).map(|txid| file(0, txid, txid)).collect();
+    files.extend([
+        file(0, 1, 50),
+        file(9, 1, 50),
+        file(0, 51, 55),
+        file(0, 57, 60),
+    ]);
+    files.reverse();
+    files.swap(3, 40);
+    let ranges: Vec<_> = plan(Some(10), &files, 58)
+        .unwrap()
+        .into_iter()
+        .map(|ltx| (ltx.level, ltx.first, ltx.last))
+        .collect();
+    assert_eq!(
+        ranges,
+        [
+            (9, 1, 50),
+            (0, 51, 55),
+            (0, 56, 56),
+            (0, 57, 57),
+            (0, 58, 58)
+        ]
+    );
+}
