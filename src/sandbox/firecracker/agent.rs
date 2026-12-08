@@ -105,8 +105,8 @@ async fn drained(vms: Arc<Vms>, shutdown: impl Future<Output = ()>) {
 }
 
 /// Readies the node for VMs: KVM, a network namespace per VM slot, the VMs' parent cgroup, and
-/// copies of the images on the local SSD. VMs of an earlier agent outlive it in their cgroups, so
-/// they are killed and their jails go.
+/// copies of the images on the local SSD beside the empty scratch image. VMs of an earlier agent
+/// outlive it in their cgroups, so they are killed, and their jails go with their scratch disks.
 async fn prepare_node(config: &AgentConfig) -> Result<()> {
     ensure!(
         tokio::fs::try_exists("/dev/kvm").await?,
@@ -139,11 +139,20 @@ async fn prepare_node(config: &AgentConfig) -> Result<()> {
             .status()
             .await?;
         ensure!(copied.success(), "copy {} failed", from.display());
-        tokio::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o444))
-            .await
-            .with_context(|| format!("make {} read-only", to.display()))?;
+        read_only(&to).await?;
+    }
+    if config.scratch_mib > 0 {
+        let scratch = local.join(disks::SCRATCH_IMAGE);
+        disks::format_scratch(&scratch, config.scratch_mib).await?;
+        read_only(&scratch).await?;
     }
     Ok(())
+}
+
+async fn read_only(image: &std::path::Path) -> Result<()> {
+    tokio::fs::set_permissions(image, std::os::unix::fs::PermissionsExt::from_mode(0o444))
+        .await
+        .with_context(|| format!("make {} read-only", image.display()))
 }
 
 /// The service-account token of the agent's pod, which the kubelet keeps fresh. The ticket that

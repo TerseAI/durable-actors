@@ -42,14 +42,30 @@ pub(super) async fn build(files: &HashMap<String, Vec<u8>>, image: &Path) -> Res
     Ok(())
 }
 
+/// The image keeps each file's mode. The host owns the files and its executor, another user, reads
+/// them, so every file is 0644 and every directory 0755, the staging directory's own 0700 included.
 async fn write_files(root: &Path, files: &HashMap<String, Vec<u8>>) -> Result<()> {
     for (path, bytes) in files {
         crate::bundle::validate_path(path)?;
         let file = root.join(path);
         tokio::fs::create_dir_all(file.parent().context("code file has no directory")?).await?;
-        tokio::fs::write(file, bytes).await?;
+        tokio::fs::write(&file, bytes).await?;
+        set_mode(&file, 0o644).await?;
+        for directory in file
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(root))
+        {
+            set_mode(directory, 0o755).await?;
+        }
     }
     Ok(())
+}
+
+async fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    tokio::fs::set_permissions(path, PermissionsExt::from_mode(mode))
+        .await
+        .with_context(|| format!("set the mode of {}", path.display()))
 }
 
 /// Stored uncompressed, so importing the code costs a VM's start no decompression.

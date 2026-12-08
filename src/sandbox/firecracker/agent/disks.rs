@@ -1,4 +1,5 @@
-//! Copies of the empty slot image made ahead of time, so a new actor's VM doesn't wait on one.
+//! Copies of an empty disk image made ahead of time, so a VM doesn't wait on one: the slot a new
+//! actor's database starts on, and the scratch disk every VM starts with.
 
 use std::{
     path::{Path, PathBuf},
@@ -10,9 +11,16 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
+/// The empty scratch image in the agent's local images.
+pub(super) const SCRATCH_IMAGE: &str = "scratch.ext4";
+/// A VM's scratch disk in its jail, deleted with the jail.
+pub(super) const SCRATCH: &str = "scratch.img";
+
 pub(super) struct EmptyDisks {
     template: PathBuf,
     directory: PathBuf,
+    /// Names the copies, which share the stock's directory with other kinds.
+    kind: &'static str,
     target: usize,
     next: AtomicU64,
     stock: Mutex<Vec<PathBuf>>,
@@ -20,10 +28,16 @@ pub(super) struct EmptyDisks {
 }
 
 impl EmptyDisks {
-    pub fn new(template: PathBuf, directory: PathBuf, target: usize) -> Arc<Self> {
+    pub fn new(
+        template: PathBuf,
+        directory: PathBuf,
+        kind: &'static str,
+        target: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
             template,
             directory,
+            kind,
             target,
             next: AtomicU64::new(0),
             stock: Mutex::default(),
@@ -48,7 +62,8 @@ impl EmptyDisks {
             match self.copy().await {
                 Ok(disk) => self.stock.lock().unwrap().push(disk),
                 Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), "empty slot disk not stocked");
+                    tracing::warn!(error = %format!("{error:#}"), kind = self.kind,
+                        "empty disk not stocked");
                     break;
                 }
             }
@@ -59,7 +74,8 @@ impl EmptyDisks {
     async fn copy(&self) -> Result<PathBuf> {
         tokio::fs::create_dir_all(&self.directory).await?;
         let disk = self.directory.join(format!(
-            "slot-{}.img",
+            "{}-{}.img",
+            self.kind,
             self.next.fetch_add(1, Ordering::Relaxed)
         ));
         copy_image(&self.template, &disk).await?;
@@ -67,7 +83,7 @@ impl EmptyDisks {
     }
 }
 
-/// Copies the empty slot image at `template` to `disk`, holes and all.
+/// Copies the empty image at `template` to `disk`, holes and all.
 pub(super) async fn copy_image(template: &Path, disk: &Path) -> Result<()> {
     let status = tokio::process::Command::new("cp")
         .arg("--sparse=always")
@@ -75,7 +91,29 @@ pub(super) async fn copy_image(template: &Path, disk: &Path) -> Result<()> {
         .arg(disk)
         .status()
         .await
-        .context("copy the empty slot disk")?;
-    ensure!(status.success(), "copy of the empty slot disk failed");
+        .context("copy an empty disk")?;
+    ensure!(status.success(), "copy of an empty disk failed");
     Ok(())
 }
+
+/// Makes the empty scratch image, `mib` long and sparse. Nothing on it outlives its VM, so it has
+/// no journal, and the guest leaves its inode tables unzeroed rather than write them on each VM.
+pub(super) async fn format_scratch(image: &Path, mib: u64) -> Result<()> {
+    let _ = tokio::fs::remove_file(image).await;
+    tokio::fs::File::create(image)
+        .await?
+        .set_len(mib << 20)
+        .await?;
+    let status = tokio::process::Command::new("mke2fs")
+        .args("-q -t ext4 -F -m 0 -L scratch -O ^has_journal -E lazy_itable_init=1".split(' '))
+        .arg(image)
+        .status()
+        .await
+        .context("run mke2fs")?;
+    ensure!(status.success(), "the scratch image was not formatted");
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../../tests/unit/sandbox/firecracker/disks.rs"]
+mod tests;

@@ -386,7 +386,7 @@ fn evict(
 }
 
 /// The share of the disk under `volume` that is free, or all of it when it cannot be read.
-fn free_share(volume: &Path) -> f64 {
+pub(super) fn free_share(volume: &Path) -> f64 {
     match nix::sys::statvfs::statvfs(volume) {
         Ok(disk) if disk.blocks() > 0 => disk.blocks_available() as f64 / disk.blocks() as f64,
         _ => 1.0,

@@ -1,10 +1,10 @@
 //! What the node has left for VMs, logged for charts and alerts.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{os::unix::fs::MetadataExt, path::Path, sync::Arc, time::Duration};
 
 use anyhow::Result;
 
-use super::{config::AgentConfig, jail::CGROUP_PARENT, parked};
+use super::{config::AgentConfig, disks::SCRATCH, jail::CGROUP_PARENT, parked};
 use crate::sandbox::firecracker::api::Inventory;
 
 pub(super) const INTERVAL: Duration = Duration::from_secs(30);
@@ -50,6 +50,8 @@ fn log(config: &AgentConfig, inventory: &Inventory) -> Result<()> {
         disk_total_bytes,
         disk_used_bytes,
         parked_bytes = parked::held_bytes(&config.parked())?,
+        scratch_bytes = scratch_bytes(&config.jails()),
+        disk_short = inventory.disk_short,
     );
     Ok(())
 }
@@ -60,6 +62,25 @@ fn disk(directory: &Path) -> Result<(u64, u64)> {
     let total = u64::from(disk.blocks()) * block;
     let free = u64::from(disk.blocks_available()) * block;
     Ok((total, total.saturating_sub(free)))
+}
+
+/// What the VMs' scratch disks hold of the node's disk: each is sparse past what its guest wrote.
+fn scratch_bytes(jails: &Path) -> u64 {
+    let Ok(jails) = std::fs::read_dir(jails.join("firecracker")) else {
+        return 0;
+    };
+    jails
+        .flatten()
+        .filter_map(|jail| {
+            jail.path()
+                .join("root")
+                .join(SCRATCH)
+                .symlink_metadata()
+                .ok()
+        })
+        .filter(|disk| disk.is_file())
+        .map(|disk| disk.blocks() * 512)
+        .sum()
 }
 
 /// A line of `/proc/meminfo`, such as `MemAvailable:   123456 kB`.

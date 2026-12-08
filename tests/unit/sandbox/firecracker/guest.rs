@@ -77,3 +77,11 @@ fn what_the_host_is_handed_is_its_alone_and_follows_no_link() {
     assert!(handed.is_file());
     assert_eq!(handed.mode() & 0o777, 0o600);
 }
+
+#[test]
+fn the_scratch_disk_runs_what_the_executor_writes_but_holds_no_device_or_setuid_program() {
+    let (flags, options) = scratch_mount();
+    assert!(flags.contains(MsFlags::MS_NODEV | MsFlags::MS_NOSUID));
+    assert!(!flags.contains(MsFlags::MS_NOEXEC));
+    assert_eq!(options, "noinit_itable");
+}

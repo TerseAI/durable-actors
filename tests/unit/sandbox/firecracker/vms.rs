@@ -115,6 +115,7 @@ fn config() -> AgentConfig {
         drain_deadline: Duration::from_secs(900),
         parked_retention: Duration::from_secs(1),
         parked_disk_share: 0.8,
+        scratch_mib: 10240,
         default_resources: Default::default(),
         code: CodeQuota::from_settings(|_, default| default.into()).unwrap(),
         io: IoLimits::from_settings(|_, default| default.into()).unwrap(),
@@ -395,5 +396,93 @@ async fn a_jail_holds_a_snapshots_memory_only_when_its_firecracker_maps_it() -> 
         assert!(jail.path("vmstate").exists());
         assert_eq!(jail.path("memory").exists(), mapped);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_short_of_disk_takes_no_vm_and_reports_no_free_memory() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut code = config().code;
+    code.min_free_disk_share = 0.999_999;
+    let config = AgentConfig {
+        directory: directory.path().into(),
+        code,
+        ..config()
+    };
+    let vms = Vms::new(Arc::new(config), Telemetry::connect(None, "node-a").await?);
+
+    let refused = vms.reserve(&request("do-actor-one"), vms.shape(&Default::default()));
+    assert_eq!(
+        refused.err().map(|error| error.to_string()).as_deref(),
+        Some("the node's disk is nearly full")
+    );
+    assert!(vms.inventory().disk_short);
+    assert_eq!(vms.inventory().free_mib(), 0);
+    Ok(())
+}
+
+/// Reserves a VM whose jail holds a written scratch disk and an actor's disk, and gives it a
+/// process that has exited with init's exit line `exit`, if any. Returns the scratch disk.
+async fn stopped_with_scratch(vms: &Vms, name: &str, exit: Option<&str>) -> Result<PathBuf> {
+    let (slot, _) = vms
+        .reserve(&request(name), vms.shape(&Default::default()))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let jail = Jail::placeholder(&vms.config.jails(), &jail_id(slot), slot);
+    std::fs::create_dir_all(&jail.root)?;
+    std::fs::write(jail.path(disks::SCRATCH), b"written by the actor")?;
+    std::fs::write(jail.path("slot.img"), b"")?;
+    let mut process = tokio::process::Command::new("echo")
+        .arg(
+            exit.map(|exit| format!("FC_EXIT {exit}"))
+                .unwrap_or_default(),
+        )
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let note = relay_console(&mut process, name);
+    process.wait().await?;
+    let noted = tokio::time::timeout(Duration::from_secs(5), async {
+        while exit.is_some() && note.reason().is_none() {
+            tokio::time::sleep(KILL_POLL).await;
+        }
+    });
+    noted.await?;
+    vms.attach(name, process, note, Vec::new())?;
+    Ok(jail.path(disks::SCRATCH))
+}
+
+#[tokio::test]
+async fn a_vms_scratch_disk_is_deleted_however_it_stops_and_never_parked() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let config = AgentConfig {
+        directory: directory.path().into(),
+        slots: 8,
+        ..config()
+    };
+    let vms = Vms::new(Arc::new(config), Telemetry::connect(None, "node-a").await?);
+    let cases = [
+        ("do-actor-idle", Some("idle unmounted")),
+        ("do-actor-failed", Some("failed:1 unmounted")),
+        ("do-actor-oom", Some("out_of_memory")),
+        ("do-actor-killed", None),
+    ];
+    let mut disks = Vec::new();
+    for (name, exit) in cases {
+        disks.push(stopped_with_scratch(&vms, name, exit).await?);
+    }
+    let retired = stopped_with_scratch(&vms, "do-actor-retired", None).await?;
+    vms.retiring("do-actor-retired");
+    vms.reap().await;
+    let abandoned = stopped_with_scratch(&vms, "do-actor-abandoned", None).await?;
+    vms.abandon("do-actor-abandoned").await;
+
+    for disk in disks.iter().chain([&retired, &abandoned]) {
+        assert!(!disk.exists(), "{} kept", disk.display());
+    }
+    let parked = vms.parked.take(&request("do-actor-idle").actor);
+    let parked = parked.context("the idle actor's disk was not parked")?;
+    let kept: Vec<_> = std::fs::read_dir(parked.parent().context("parked disk")?)?
+        .map(|file| Ok(file?.file_name()))
+        .collect::<Result<_>>()?;
+    assert_eq!(kept, ["slot.img"]);
     Ok(())
 }

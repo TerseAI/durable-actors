@@ -49,6 +49,8 @@ pub(super) struct AgentConfig {
     pub parked_retention: Duration,
     /// Parked databases are evicted, oldest first, above this share of the disk.
     pub parked_disk_share: f64,
+    /// The size of every VM's scratch disk; 0 gives VMs none.
+    pub scratch_mib: u64,
     pub default_resources: ResourceLimits,
     pub code: CodeQuota,
     pub io: IoLimits,
@@ -192,6 +194,7 @@ impl AgentConfig {
                 or("FC_AGENT_PARKED_RETENTION_SECONDS", "259200").parse()?,
             ),
             parked_disk_share: or("FC_AGENT_PARKED_DISK_SHARE", "0.8").parse()?,
+            scratch_mib: whole("FC_AGENT_SCRATCH_MIB", &or("FC_AGENT_SCRATCH_MIB", "10240"))?,
             default_resources: match std::env::var("FC_AGENT_DEFAULT_RESOURCES") {
                 Ok(json) => serde_json::from_str(&json)
                     .context("FC_AGENT_DEFAULT_RESOURCES must be resource limits JSON")?,
@@ -242,8 +245,8 @@ impl AgentConfig {
         self.directory.join("parked")
     }
 
-    /// Copies of the kernel, root filesystem and empty slot on the local SSD, where jails can
-    /// hard-link them.
+    /// Copies of the kernel, root filesystem, empty slot and empty scratch disk on the local SSD,
+    /// where jails can hard-link or copy them.
     pub fn local_images(&self) -> PathBuf {
         self.directory.join("images")
     }
@@ -263,7 +266,7 @@ pub(super) struct CodeQuota {
     pub kept_per_project: usize,
     /// The builds one project has running or waiting for their turn.
     pub builds_per_project: usize,
-    /// No build starts while less than this share of the disk is free.
+    /// No code build and no VM starts while less than this share of the disk is free.
     pub min_free_disk_share: f64,
 }
 

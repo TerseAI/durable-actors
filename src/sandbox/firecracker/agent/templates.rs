@@ -15,6 +15,7 @@ use tokio::sync::OnceCell;
 use super::{
     code_disk,
     config::{AgentConfig, IoLimits, Limit},
+    disks,
     jail::{Jail, Limits},
     memory::copy_sparse,
 };
@@ -167,9 +168,18 @@ pub(super) async fn link_images(config: &AgentConfig, jail: &Jail, code_disk: &P
     jail.link(&local.join("vmlinux"), "vmlinux").await?;
     jail.link(&local.join("rootfs.ext4"), "rootfs.ext4").await?;
     jail.link(code_disk, code_disk::NAME).await?;
-    let slot = jail.beside("slot.pending");
-    super::disks::copy_image(&local.join("slot.ext4"), &slot).await?;
-    jail.adopt(&slot, "slot.img").await
+    copy_in(jail, &local.join("slot.ext4"), "slot.img").await?;
+    if config.scratch_mib > 0 {
+        copy_in(jail, &local.join(disks::SCRATCH_IMAGE), disks::SCRATCH).await?;
+    }
+    Ok(())
+}
+
+/// Copies an empty image beside the chroot and hands the copy to the VM as `name`.
+async fn copy_in(jail: &Jail, image: &Path, name: &str) -> Result<()> {
+    let pending = jail.beside(&format!("{name}.pending"));
+    disks::copy_image(image, &pending).await?;
+    jail.adopt(&pending, name).await
 }
 
 async fn configure(
@@ -179,52 +189,56 @@ async fn configure(
     boot_args: &str,
 ) -> Result<()> {
     let huge_pages = config.guest_pages.machine_setting();
-    for (method, path, body) in [
+    let mut requests = vec![
         (
-            "PUT",
             "/machine-config",
             json!({"vcpu_count": shape.vcpus, "mem_size_mib": shape.memory_mib, "huge_pages": huge_pages}),
         ),
         (
-            "PUT",
             "/boot-source",
             json!({"kernel_image_path": "vmlinux", "boot_args": boot_args}),
         ),
-        (
-            "PUT",
-            "/drives/rootfs",
-            json!({"drive_id": "rootfs", "path_on_host": "rootfs.ext4", "is_root_device": true, "is_read_only": true}),
-        ),
-        ("PUT", "/drives/slot", slot_drive(&config.io)),
-        (
-            "PUT",
-            "/drives/code",
-            json!({"drive_id": "code", "path_on_host": code_disk::NAME, "is_root_device": false, "is_read_only": true}),
-        ),
-        (
-            "PUT",
-            "/network-interfaces/eth0",
-            network_interface(&config.io),
-        ),
-        (
-            "PUT",
-            "/vsock",
-            json!({"guest_cid": 3, "uds_path": "vsock"}),
-        ),
-        ("PUT", "/entropy", json!({})),
-        ("PUT", "/actions", json!({"action_type": "InstanceStart"})),
-    ] {
-        jail.api(method, path, body).await?;
+    ];
+    requests.extend(drives(&config.io, config.scratch_mib > 0));
+    requests.extend([
+        ("/network-interfaces/eth0", network_interface(&config.io)),
+        ("/vsock", json!({"guest_cid": 3, "uds_path": "vsock"})),
+        ("/entropy", json!({})),
+        ("/actions", json!({"action_type": "InstanceStart"})),
+    ]);
+    for (path, body) in requests {
+        jail.api("PUT", path, body).await?;
     }
     Ok(())
 }
 
-/// The one disk a VM writes, and so the one limited. The root filesystem and the code are
-/// read-only images of a fixed size that the node's VMs read through its page cache.
-fn slot_drive(io: &IoLimits) -> Value {
+/// The guest names the drives in this order, `/dev/vda` and up.
+fn drives(io: &IoLimits, scratch: bool) -> Vec<(&'static str, Value)> {
+    let mut drives = vec![
+        (
+            "/drives/rootfs",
+            json!({"drive_id": "rootfs", "path_on_host": "rootfs.ext4", "is_root_device": true, "is_read_only": true}),
+        ),
+        ("/drives/slot", writable_drive("slot", "slot.img", io)),
+        (
+            "/drives/code",
+            json!({"drive_id": "code", "path_on_host": code_disk::NAME, "is_root_device": false, "is_read_only": true}),
+        ),
+    ];
+    if scratch {
+        let scratch = writable_drive("scratch", disks::SCRATCH, io);
+        drives.push(("/drives/scratch", scratch));
+    }
+    drives
+}
+
+/// The disks a VM writes, and so the ones limited, each with buckets of its own. The root
+/// filesystem and the code are read-only images of a fixed size that the node's VMs read through
+/// its page cache.
+fn writable_drive(id: &str, path: &str, io: &IoLimits) -> Value {
     json!({
-        "drive_id": "slot",
-        "path_on_host": "slot.img",
+        "drive_id": id,
+        "path_on_host": path,
         "is_root_device": false,
         "is_read_only": false,
         "rate_limiter": rate_limiter(io.slot_bytes, Some(io.slot_ops)),

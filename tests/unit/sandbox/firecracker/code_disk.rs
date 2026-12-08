@@ -16,6 +16,22 @@ async fn files_are_staged_at_their_paths_in_the_bundle() -> Result<()> {
 }
 
 #[tokio::test]
+async fn staged_code_is_readable_by_an_executor_of_another_user() -> Result<()> {
+    let staged = tempfile::tempdir()?;
+    let root = staged.path();
+    let files = HashMap::from([("chunks/a.mjs".to_owned(), b"chunk".to_vec())]);
+
+    write_files(root, &files).await?;
+
+    let mode =
+        |path: &Path| -> Result<u32> { Ok(std::fs::metadata(path)?.permissions().mode() & 0o777) };
+    assert_eq!(mode(&root.join("chunks/a.mjs"))?, 0o644);
+    assert_eq!(mode(&root.join("chunks"))?, 0o755);
+    assert_eq!(mode(root)?, 0o755);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_file_cannot_be_staged_outside_the_image() -> Result<()> {
     let root = tempfile::tempdir()?;
     let files = HashMap::from([("../escaped.mjs".to_owned(), b"code".to_vec())]);

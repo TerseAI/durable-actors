@@ -1,6 +1,7 @@
 //! The node's VMs, one actor each, restored from the template of the actor's size with the actor's
-//! parked disk, or an empty one, attached. A VM whose host goes idle stops, and its disk is parked
-//! on the node's SSD for the actor's next wake here.
+//! parked disk, or an empty one, attached beside an empty scratch disk. A VM whose host goes idle
+//! stops, and its disk is parked on the node's SSD for the actor's next wake here; its scratch disk
+//! is deleted with its jail, however it stopped.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -19,7 +20,7 @@ use super::{
     code_disk,
     code_snapshots::{self, Code, CodeSnapshots},
     config::AgentConfig,
-    disks::EmptyDisks,
+    disks::{self, EmptyDisks},
     jail::{Jail, Limits},
     logs::{ExitNote, LogSource, relay_console, relay_host_logs},
     page_faults::{GuestMemory, Loading, Stop},
@@ -61,6 +62,8 @@ pub(super) struct Vms {
     code: CodeSnapshots,
     parked: ParkedDatabases,
     disks: Arc<EmptyDisks>,
+    /// `None` where VMs get no scratch disk.
+    scratch: Option<Arc<EmptyDisks>>,
     restores: Semaphore,
     telemetry: Telemetry,
     state: Mutex<State>,
@@ -126,11 +129,12 @@ pub(super) enum Exit {
 impl Vms {
     pub fn new(config: Arc<AgentConfig>, telemetry: Telemetry) -> Arc<Self> {
         // As many empty disks as warm Firecracker processes, so a burst the pool covers copies none.
-        let disks = EmptyDisks::new(
-            config.local_images().join("slot.ext4"),
-            config.stock(),
-            config.warm_vmms,
-        );
+        let stock = |image: &str, kind| {
+            let image = config.local_images().join(image);
+            EmptyDisks::new(image, config.stock(), kind, config.warm_vmms)
+        };
+        let scratch = (config.scratch_mib > 0).then(|| stock(disks::SCRATCH_IMAGE, "scratch"));
+        let disks = stock("slot.ext4", "slot");
         Arc::new(Self {
             templates: Arc::new(Templates::new()),
             code: CodeSnapshots::new(
@@ -144,6 +148,7 @@ impl Vms {
                 config.parked_disk_share,
             ),
             disks,
+            scratch,
             restores: Semaphore::new(config.restore_concurrency.max(1)),
             telemetry,
             state: Mutex::new(State {
@@ -172,6 +177,9 @@ impl Vms {
             }
         }
         tokio::spawn(self.disks.clone().restock());
+        if let Some(scratch) = &self.scratch {
+            tokio::spawn(scratch.clone().restock());
+        }
         let shape = self.shape(&self.config.default_resources);
         let _memory = self.reserve_build(shape)?;
         self.templates.get(&self.config, shape).await?;
@@ -191,6 +199,7 @@ impl Vms {
             vm_held_mib,
             vms: state.vms.keys().cloned().collect(),
             draining: state.draining,
+            disk_short: self.disk_short(),
         }
     }
 
@@ -441,6 +450,9 @@ impl Vms {
         if let Some(full) = self.full(&state, shape) {
             return Err(CreateError::Unavailable(full));
         }
+        if self.disk_short() {
+            return Err(CreateError::Unavailable("the node's disk is nearly full"));
+        }
         let warm = state.warm.pop_front();
         let slot = match &warm {
             Some(warm) => warm.slot,
@@ -483,6 +495,14 @@ impl Vms {
         } else {
             None
         }
+    }
+
+    /// Whether less of the node's disk is free than code builds and new VMs leave: VMs' scratch
+    /// disks and databases fill only what they write, so those running may take what is left. The
+    /// templates the agent builds as it starts are not held back.
+    fn disk_short(&self) -> bool {
+        let free = code_snapshots::free_share(&self.config.directory);
+        free < self.config.code.min_free_disk_share
     }
 
     /// Counts a VM that builds a template or a snapshot against the node's memory until the
@@ -566,6 +586,7 @@ impl Vms {
             secrets: &request.secrets,
             memory_max_bytes: executor_memory_max_bytes(&request.resources),
             mount_code: code_on_disk && !from_code,
+            mount_scratch: self.scratch.is_some(),
             timeout: self.config.ready_timeout,
         };
         let steps = resume(&jail, start, &request.name).await?;
@@ -617,7 +638,7 @@ impl Vms {
     /// Puts the files the VM restores from in its jail: the snapshot of its deployment's code when
     /// the node built one, otherwise its size's template, less the memory the agent serves
     /// itself; the disk of its deployment's code when the node built one, otherwise an empty one;
-    /// and the actor's parked disk or an empty one.
+    /// the actor's parked disk or an empty one; and an empty scratch disk.
     async fn furnish(
         &self,
         jail: &Jail,
@@ -643,6 +664,9 @@ impl Vms {
             None => self.disks.take().await?,
         };
         jail.adopt(&disk, "slot.img").await?;
+        if let Some(scratch) = &self.scratch {
+            jail.adopt(&scratch.take().await?, disks::SCRATCH).await?;
+        }
         Ok(Furnished {
             memory: template.memory,
             hot: template.hot,
@@ -788,7 +812,7 @@ impl Vms {
     }
 
     /// Undoes a start that failed. Whatever the node held for the actor went into the jail and is
-    /// deleted with it: the next wake restores from GCS.
+    /// deleted with it, scratch disk and all: the next wake restores from GCS.
     async fn abandon(&self, name: &str) {
         let vm = self.state.lock().unwrap().vms.remove(name);
         if let Some(vm) = vm {
@@ -1034,6 +1058,7 @@ struct GuestStart<'a> {
     secrets: &'a crate::sandbox::secrets::CustomerSecrets,
     memory_max_bytes: u64,
     mount_code: bool,
+    mount_scratch: bool,
     timeout: Duration,
 }
 
@@ -1049,8 +1074,8 @@ struct GuestSteps {
 
 /// Starts a VM restored from a template: init sets the clock, re-seeds the kernel's random pool,
 /// caps the executor's memory at the actor's limit, hands the spare its token and the project's
-/// secrets and mounts the actor's disk, and the code's where the template has none, while the
-/// spare opens its connections, then replies once the host is ready.
+/// secrets and mounts the actor's disk and the scratch disk, and the code's where the template has
+/// none, while the spare opens its connections, then replies once the host is ready.
 async fn resume(jail: &Jail, start: GuestStart<'_>, name: &str) -> Result<GuestSteps> {
     let reply = jail
         .guest(json!({
@@ -1059,6 +1084,7 @@ async fn resume(jail: &Jail, start: GuestStart<'_>, name: &str) -> Result<GuestS
             "entropy": entropy()?,
             "memory_max_bytes": start.memory_max_bytes,
             "mount_code": start.mount_code,
+            "mount_scratch": start.mount_scratch,
             "token": start.token,
             "secrets": start.secrets,
             "await_s": start.timeout.as_secs_f64(),

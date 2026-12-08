@@ -132,3 +132,17 @@ fn only_a_vm_missing_from_its_agents_inventory_stopped() -> Result<()> {
     assert_eq!(stopped(&spares, &running)?, ["a:7200/do-actor-dead"]);
     Ok(())
 }
+
+#[test]
+fn an_agent_short_of_disk_gets_no_vm() {
+    let short = Inventory {
+        disk_short: true,
+        ..agent("node-a", 1000, 0)
+    };
+    assert_eq!(short.free_mib(), 0);
+    let agents = HashMap::from([
+        ("a:7200".to_owned(), short),
+        ("b:7200".to_owned(), agent("node-b", 1000, 900)),
+    ]);
+    assert_eq!(order(&agents, Some("node-a"), 100), ["b:7200"]);
+}

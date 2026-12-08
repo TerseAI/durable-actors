@@ -1,7 +1,7 @@
 //! PID 1 of a Firecracker guest. It starts the Rust host as a spare, streams the host's logs to the
 //! node over vsock and answers the node's agent on vsock 9000. The host runs as one user and
-//! starts its executor as another, so the actor's code can write to `/tmp` and nowhere on the
-//! actor's disk. Init moves the host's executor, once
+//! starts its executor as another, so the actor's code can write to `/tmp` and the VM's scratch
+//! disk at `/scratch`, and nowhere on the actor's disk. Init moves the host's executor, once
 //! warm, into a memory cgroup that it caps at the actor's limit. The VM is snapshotted with the
 //! spare parked at its resume gate; each VM restored from the snapshot is resumed with its own
 //! clock, entropy and token. When the host goes idle it exits, and init unmounts the actor's disk
@@ -62,6 +62,8 @@ const ACTOR_CGROUP: &str = "/sys/fs/cgroup/vm/actor";
 /// The VM's drives after its root filesystem, in the order its template attaches them.
 const SLOT_DISK: &str = "/dev/vdb";
 const CODE_DISK: &str = "/dev/vdc";
+const SCRATCH_DISK: &str = "/dev/vdd";
+const SCRATCH: &str = "/scratch";
 const HOST_CID: u32 = 2;
 const INIT_PORT: u32 = 9000;
 const LOG_PORT: u32 = 9001;
@@ -446,7 +448,8 @@ fn handle(line: &str, host: Pid) -> Result<Value> {
 }
 
 /// Gives a restored VM its own clock, kernel randomness, source ports and memory limit, lets the
-/// host go with its token and the project's secrets, then mounts the actor's disk while the host connects. Replies once the
+/// host go with its token and the project's secrets, then mounts the actor's disk and the scratch
+/// disk while the host connects. Replies once the
 /// host is ready, with the guest's clock so the agent can correct what this request's own delay put
 /// behind.
 fn resume(request: &Value) -> Result<Value> {
@@ -464,7 +467,7 @@ fn resume(request: &Value) -> Result<Value> {
         mount_code()?;
     }
     let code_ms = elapsed_ms(started);
-    mount_slot()?;
+    mount_disks(request["mount_scratch"] == true)?;
     hand(SLOT_MOUNTED, "", UID)?;
     let mounted_ms = elapsed_ms(started);
     let timeout = request["await_s"].as_f64().context("await_s missing")?;
@@ -637,6 +640,21 @@ pub(crate) fn decode_hex(hex: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
+/// Mounts the actor's disk and, at once, the scratch disk where the VM has one. The host runs the
+/// actor's code only once both are mounted. No snapshot is taken with either mounted, so each VM's
+/// kernel reads them first from the disks it was given.
+fn mount_disks(scratch: bool) -> Result<()> {
+    thread::scope(|scope| {
+        let scratch = scratch.then(|| scope.spawn(mount_scratch));
+        let slot = mount_slot();
+        match scratch.map(|mounting| mounting.join()) {
+            Some(Err(_)) => bail!("mounting {SCRATCH} panicked"),
+            Some(Ok(mounted)) => slot.and(mounted),
+            None => slot,
+        }
+    })
+}
+
 /// Mounts the disk the node attached for the actor's database, for the host alone: whatever the
 /// modes of the files on it, no other user reaches them.
 fn mount_slot() -> Result<()> {
@@ -653,6 +671,30 @@ fn mount_slot() -> Result<()> {
     give("/slot/active", UID)?;
     give("/slot", UID)?;
     fs::set_permissions("/slot", fs::Permissions::from_mode(0o700)).context("close /slot")
+}
+
+/// Mounts the VM's empty scratch disk for the executor alone, which may run what it writes there.
+/// The node deletes the disk when the VM stops.
+fn mount_scratch() -> Result<()> {
+    flush(SCRATCH_DISK)?;
+    let (flags, options) = scratch_mount();
+    mount(
+        Some(SCRATCH_DISK),
+        SCRATCH,
+        Some("ext4"),
+        flags,
+        Some(options),
+    )
+    .context("mount /scratch")?;
+    let _ = fs::remove_dir(format!("{SCRATCH}/lost+found"));
+    give(SCRATCH, EXECUTOR_UID)?;
+    fs::set_permissions(SCRATCH, fs::Permissions::from_mode(0o700)).context("close /scratch")
+}
+
+/// `noinit_itable` keeps the kernel from zeroing the disk's inode tables behind each VM.
+pub(crate) fn scratch_mount() -> (MsFlags, &'static str) {
+    let flags = MsFlags::MS_NODEV | MsFlags::MS_NOSUID | MsFlags::MS_NOATIME;
+    (flags, "noinit_itable")
 }
 
 /// Drops whatever the kernel cached of the disk the template had in `device`'s place.

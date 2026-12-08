@@ -257,6 +257,17 @@ Subscribers must ignore the types and fields they do not know.
 
 The pool manager reports kills, and only for Kubernetes sandboxes. When it restarts it publishes the kills it still sees again under their original `eventId`, so subscribers must skip the IDs they have handled. The control plane that serves the MCP request publishes its feedback. Publishing is best effort: a failed publication, a process that exits, or a kill whose actor takes over two seconds to read can lose an event.
 
+## Firecracker scratch disks
+
+Actor code in a Firecracker microVM can write files to `/scratch`, a 10 GiB disk that is erased whenever the actor's VM stops, idle or not, so it is empty on every wake. Actors in GKE Sandbox pods and Modal sandboxes have no `/scratch`.
+
+| Variable                            | Default | Description                                                                                                                                                                     |
+| ----------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `FC_AGENT_SCRATCH_MIB`              | `10240` | Size of each VM's scratch disk in MiB. `0` gives VMs none, and `/scratch` is then an empty read-only directory.                                                                 |
+| `FC_AGENT_CODE_MIN_FREE_DISK_SHARE` | `0.1`   | Share of the agent's disk that stays free. Below it the agent builds no code snapshot, starts no VM and reports no free memory, so the control plane places VMs on other nodes. |
+
+The scratch disk belongs to the executor's user alone, and programs written to it can run. A full disk fails writes with `ENOSPC`. On the node each VM's scratch disk is a sparse file in its jail that holds only what the VM writes, up to the scratch size while the VM runs. The agent deletes the file when the VM stops, and an agent that starts deletes every jail an earlier one left. Scratch disks have rate limits of their own, of the sizes `FC_AGENT_SLOT_DISK_MIB_PER_S`, `FC_AGENT_SLOT_DISK_BURST_MIB`, `FC_AGENT_SLOT_DISK_OPS_PER_S` and `FC_AGENT_SLOT_DISK_BURST_OPS` set for the actor's database disk.
+
 ## Secrets
 
 A project's secrets are the environment variables its actor code reads. The control plane resolves them from a secret store while the actor's host starts. GKE Sandbox pods and Modal sandboxes receive them with the host's assignment, apart from the rest of the host's environment. A host holds them in memory until its executor has loaded the actor's code; they are never logged, and on GKE Sandbox and Modal they are never written to disk and a spare holds none before it is assigned.

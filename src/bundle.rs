@@ -2,6 +2,7 @@
 #[path = "../tests/unit/bundle.rs"]
 mod tests;
 use std::{
+    os::unix::fs::PermissionsExt,
     path::{Component, Path},
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -263,6 +264,8 @@ async fn install_file(
         "artifact digest mismatch"
     );
     drop(file);
+    // A temporary file is 0600, and a VM's executor runs as another user than the host.
+    std::fs::set_permissions(temporary.path(), PermissionsExt::from_mode(0o644))?;
     temporary.persist(destination)?;
     Ok(())
 }

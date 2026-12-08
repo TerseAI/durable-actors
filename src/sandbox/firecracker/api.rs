@@ -50,11 +50,14 @@ pub(crate) struct Inventory {
     /// A draining agent starts no VMs, so its node can be removed once its VMs are gone.
     #[serde(default)]
     pub draining: bool,
+    /// The node's disk has too little free for another VM's writes.
+    #[serde(default)]
+    pub disk_short: bool,
 }
 
 impl Inventory {
     pub fn free_mib(&self) -> u64 {
-        match self.draining || self.short() {
+        match self.draining || self.short() || self.disk_short {
             true => 0,
             false => self.memory_mib.saturating_sub(self.used_mib),
         }

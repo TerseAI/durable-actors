@@ -119,6 +119,29 @@ async fn streamed_code_is_published_only_after_its_digest_matches() -> Result<()
 }
 
 #[tokio::test]
+async fn installed_code_is_readable_by_an_executor_of_another_user() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    let file = artifact("chunks/a.mjs", b"chunk");
+    install_file(
+        root.path(),
+        &file,
+        stream::iter([Ok(Bytes::from_static(b"chunk"))]),
+    )
+    .await?;
+
+    let mode = |path: &str| -> Result<u32> {
+        Ok(std::fs::metadata(root.path().join(path))?
+            .permissions()
+            .mode()
+            & 0o777)
+    };
+    assert_eq!(mode("chunks/a.mjs")?, 0o644);
+    assert_eq!(mode("chunks")?, 0o755);
+    Ok(())
+}
+
+#[tokio::test]
 async fn files_already_in_place_are_not_downloaded() -> Result<()> {
     use google_cloud_auth::credentials::anonymous;
 

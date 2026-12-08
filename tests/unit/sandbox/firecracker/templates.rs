@@ -11,7 +11,7 @@ fn limits(settings: &[(&str, &str)]) -> Result<IoLimits> {
 
 #[test]
 fn the_actors_disk_is_limited_in_bytes_and_requests() -> Result<()> {
-    let drive = slot_drive(&limits(&[])?);
+    let drive = writable_drive("slot", "slot.img", &limits(&[])?);
     assert_eq!(
         drive["rate_limiter"],
         json!({
@@ -69,7 +69,7 @@ fn a_rate_of_zero_lifts_only_its_limit() -> Result<()> {
         ("FC_AGENT_NET_RX_MIB_PER_S", "0"),
     ])?;
     assert_eq!(
-        slot_drive(&limits)["rate_limiter"],
+        writable_drive("slot", "slot.img", &limits)["rate_limiter"],
         json!({"ops": {"size": 32000, "one_time_burst": 1000000, "refill_time": 1000}})
     );
     let interface = network_interface(&limits);
@@ -84,4 +84,34 @@ fn a_setting_that_is_not_a_whole_number_is_refused() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("FC_AGENT_NET_RX_MIB_PER_S"));
+}
+
+#[test]
+fn the_scratch_disk_comes_last_with_buckets_of_its_own_unless_turned_off() -> Result<()> {
+    let io = limits(&[])?;
+    let paths = |scratch| -> Vec<_> {
+        drives(&io, scratch)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    };
+    assert_eq!(
+        paths(true),
+        [
+            "/drives/rootfs",
+            "/drives/slot",
+            "/drives/code",
+            "/drives/scratch"
+        ]
+    );
+    assert_eq!(
+        paths(false),
+        ["/drives/rootfs", "/drives/slot", "/drives/code"]
+    );
+    let drives = drives(&io, true);
+    let scratch = &drives[3].1;
+    assert_eq!(scratch["path_on_host"], "scratch.img");
+    assert_eq!(scratch["is_read_only"], false);
+    assert_eq!(scratch["rate_limiter"], drives[1].1["rate_limiter"]);
+    Ok(())
 }
