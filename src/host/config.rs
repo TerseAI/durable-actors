@@ -1,4 +1,4 @@
-use std::{collections::HashMap, env, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{env, net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
@@ -190,7 +190,6 @@ pub(super) struct ExecutorConfig {
     pub runtime: ActorRuntime,
     pub entrypoint: Option<String>,
     pub bundle: Option<ActorBundle>,
-    pub environment: HashMap<String, String>,
 }
 
 impl ExecutorConfig {
@@ -209,10 +208,6 @@ impl ExecutorConfig {
             bundle: get("DURABLE_ACTORS_CODE_ARTIFACT")
                 .map(|value| ActorBundle::decode(&value))
                 .transpose()?,
-            environment: get("DURABLE_ACTORS_CUSTOMER_ENV")
-                .map(|value| serde_json::from_str(&value))
-                .transpose()?
-                .unwrap_or_default(),
         })
     }
 }

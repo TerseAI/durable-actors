@@ -4,7 +4,10 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 
 use super::*;
-use super::{connections::HostConnections, secrets::SecretResolver};
+use super::{
+    connections::HostConnections,
+    secrets::{CustomerSecrets, SecretResolver},
+};
 
 pub(crate) struct RemoteSandboxProvider {
     name: &'static str,
@@ -12,6 +15,10 @@ pub(crate) struct RemoteSandboxProvider {
     secrets: Arc<dyn SecretResolver>,
     assignment: Arc<dyn HostAssignment>,
 }
+
+/// A project's secrets, and the milliseconds resolving them took.
+type Secrets = (CustomerSecrets, u64);
+type SecretFetch = tokio::task::JoinHandle<Result<Secrets>>;
 
 impl RemoteSandboxProvider {
     pub(super) fn new(
@@ -28,20 +35,68 @@ impl RemoteSandboxProvider {
         })
     }
 
+    /// The host's sandbox, and the secrets its assignment carries unless they could not be
+    /// resolved. The sandbox is taken or created while they resolve.
+    async fn spare_and_secrets(
+        &self,
+        request: &EnsureHostRequest,
+    ) -> Result<(SpareHandle, Result<Secrets>)> {
+        let secrets = self.secret_fetch(request)?;
+        let (spare, secrets) = tokio::join!(self.host_spare(request), secrets);
+        Ok((spare?, secrets.unwrap_or_else(|error| Err(error.into()))))
+    }
+
+    /// The pool's spare for `request`'s host, or a new sandbox.
+    async fn host_spare(&self, request: &EnsureHostRequest) -> Result<SpareHandle> {
+        if let Some(spare) = &request.spare {
+            return Ok(spare.clone());
+        }
+        self.create_spare(&CreateSpareRequest {
+            control_plane_url: Some(request.control_plane_url.clone()),
+            otlp_endpoint: request.otlp_endpoint.clone(),
+            kind: SpareKind::Actor,
+            name: format!("do-actor-{}", request.session_id),
+            image_ref: request.image_ref.clone(),
+            canonical_region: request.canonical_region.clone(),
+            resources: request.resources.clone(),
+        })
+        .await
+    }
+
+    fn secret_fetch(&self, request: &EnsureHostRequest) -> Result<SecretFetch> {
+        let actor = request.actor.as_ref().context("actor identity required")?;
+        Ok(self.fetch_secrets(&actor.project_id, &request.secret_refs))
+    }
+
+    fn fetch_secrets(&self, project_id: &str, revision: &[String]) -> SecretFetch {
+        let secrets = self.secrets.clone();
+        let (project_id, revision) = (project_id.to_owned(), revision.to_vec());
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let secrets = secrets.resolve(&project_id, &revision).await?;
+            Ok((secrets, started.elapsed().as_millis() as u64))
+        })
+    }
+
     async fn assign(
         &self,
         request: &EnsureHostRequest,
         spare: &SpareHandle,
+        secrets: CustomerSecrets,
     ) -> Result<ActorHostHandle> {
         ensure!(
             spare.canonical_region == request.canonical_region,
             "spare region mismatch"
         );
-        let secrets = self.secrets.resolve(&request.secret_refs).await?;
-        let environment = assignment_environment(request, spare, secrets)?;
+        let environment = assignment_environment(request, spare)?;
         let handle = self
             .assignment
-            .assign(spare, environment, request.initial_operation.clone())
+            .assign(
+                spare,
+                environment,
+                secrets,
+                request.initial_operation.clone(),
+            )
             .await?;
         let validated = (|| -> Result<()> {
             let lease = handle
@@ -98,25 +153,16 @@ impl SandboxProvider for RemoteSandboxProvider {
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle> {
         let started_at_ms = now_ms()?;
         let reused = request.spare.is_some();
-        let spare = match &request.spare {
-            Some(spare) => spare.clone(),
-            None => {
-                self.create_spare(&CreateSpareRequest {
-                    control_plane_url: Some(request.control_plane_url.clone()),
-                    otlp_endpoint: request.otlp_endpoint.clone(),
-                    kind: SpareKind::Actor,
-                    name: format!("do-actor-{}", request.session_id),
-                    image_ref: request.image_ref.clone(),
-                    canonical_region: request.canonical_region.clone(),
-                    resources: request.resources.clone(),
-                })
-                .await?
-            }
-        };
+        let (spare, secrets) = self.spare_and_secrets(request).await?;
         self.cluster.claimed(&spare);
-        let result = self.assign(request, &spare).await;
+        let result = async {
+            let (secrets, secrets_ms) = secrets?;
+            let handle = self.assign(request, &spare, secrets).await?;
+            anyhow::Ok((handle, secrets_ms))
+        }
+        .await;
         match result {
-            Ok(mut handle) => {
+            Ok((mut handle, secrets_ms)) => {
                 let completed_at_ms = now_ms()?;
                 handle.provisioning = Some(ActorHostProvisioning {
                     provider: self.name.into(),
@@ -124,6 +170,7 @@ impl SandboxProvider for RemoteSandboxProvider {
                     reused,
                     started_at_ms,
                     completed_at_ms,
+                    secrets_ms: Some(secrets_ms),
                     input_parsed_at_ms: None,
                     sdk_loaded_at_ms: None,
                     resources_resolved_at_ms: None,
@@ -154,7 +201,6 @@ impl SandboxProvider for RemoteSandboxProvider {
 fn assignment_environment(
     request: &EnsureHostRequest,
     spare: &SpareHandle,
-    secrets: HashMap<String, String>,
 ) -> Result<HashMap<String, String>> {
     let artifact = request
         .code_snapshot
@@ -213,10 +259,6 @@ fn assignment_environment(
             format!("/customer/{}", manifest.entrypoint()?),
         ),
         ("DURABLE_ACTORS_CODE_ARTIFACT".into(), artifact.into()),
-        (
-            "DURABLE_ACTORS_CUSTOMER_ENV".into(),
-            serde_json::to_string(&secrets)?,
-        ),
         ("DURABLE_ACTORS_ACTOR".into(), serde_json::to_string(actor)?),
         (
             "DURABLE_ACTORS_RUNTIME_CONFIG".into(),
@@ -281,6 +323,7 @@ trait HostAssignment: Send + Sync {
         &self,
         spare: &SpareHandle,
         environment: HashMap<String, String>,
+        secrets: CustomerSecrets,
         operation: Option<assignment::InitialOperation>,
     ) -> Result<ActorHostHandle>;
 }
@@ -304,31 +347,30 @@ impl HostAssignment for HttpAssignment {
         &self,
         spare: &SpareHandle,
         environment: HashMap<String, String>,
+        secrets: CustomerSecrets,
         operation: Option<assignment::InitialOperation>,
     ) -> Result<ActorHostHandle> {
         let has_operation = operation.is_some();
-        let request = self
+        let mut request = self
             .0
             .client
             .post(format!(
                 "{}/assign",
                 spare.control_route.trim_end_matches('/')
             ))
-            .bearer_auth(&spare.control_token);
-        let mut request = match &operation {
-            Some(operation) => request.json(&assignment::AssignmentRequest {
+            .bearer_auth(&spare.control_token)
+            .json(&assignment::AssignmentRequest {
                 environment,
-                operation: operation.clone(),
-            }),
-            None => request.json(&environment),
-        };
+                secrets,
+                operation,
+            });
         // An operation's call runs inside the assignment and may take as long as a call to a
         // ready host, which has no time limit either: keep-alive pings notice a sandbox that is gone.
         if !has_operation {
             request = request.timeout(ASSIGNMENT_TIMEOUT);
         }
         let response = request.send().await.map_err(|error| {
-            if operation.is_some() && !error.is_connect() {
+            if has_operation && !error.is_connect() {
                 anyhow::Error::new(error).context(assignment::AssignmentOutcomeUnknown)
             } else {
                 error.into()
@@ -344,14 +386,14 @@ impl HostAssignment for HttpAssignment {
                 .await
                 .context("decode host assignment")?;
             ensure!(
-                operation.is_none() || handle.initial_reply.is_some(),
+                !has_operation || handle.initial_reply.is_some(),
                 "assignment omitted operation result"
             );
             Ok(handle)
         }
         .await;
         result.map_err(|error: anyhow::Error| {
-            if operation.is_some() {
+            if has_operation {
                 error.context(assignment::AssignmentOutcomeUnknown)
             } else {
                 error

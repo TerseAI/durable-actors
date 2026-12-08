@@ -133,6 +133,7 @@ pub struct EnsureHostRequest {
     pub image_ref: String,
     pub working_directory: String,
     pub actor_entrypoint: Option<String>,
+    /// The revision of the project's secret set: it changes when the secrets do.
     pub secret_refs: Vec<String>,
     pub host_idle_timeout_ms: u64,
 }
@@ -199,6 +200,9 @@ pub struct ActorHostProvisioning {
     pub host_ready_observed_at_ms: Option<u64>,
     pub route_read_at_ms: Option<u64>,
     pub completed_at_ms: u64,
+    /// How long resolving the project's secrets took, beside the sandbox's start.
+    #[serde(default)]
+    pub secrets_ms: Option<u64>,
     #[serde(default)]
     pub command_spawned_at_ms: Option<u64>,
     #[serde(default)]

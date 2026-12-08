@@ -24,15 +24,21 @@ impl SandboxCluster for Cluster {
     }
 }
 
-struct Secrets;
+fn customer_secrets() -> CustomerSecrets {
+    serde_json::from_value(serde_json::json!({"CUSTOMER_SECRET": "assigned-secret"})).unwrap()
+}
+
+#[derive(Default)]
+struct Secrets {
+    resolved: AtomicUsize,
+}
 #[async_trait]
 impl SecretResolver for Secrets {
-    async fn resolve(&self, names: &[String]) -> Result<HashMap<String, String>> {
-        assert_eq!(names, ["customer"]);
-        Ok(HashMap::from([(
-            "CUSTOMER_SECRET".into(),
-            "assigned-secret".into(),
-        )]))
+    async fn resolve(&self, project_id: &str, revision: &[String]) -> Result<CustomerSecrets> {
+        assert_eq!(project_id, "project");
+        assert_eq!(revision, ["customer"]);
+        self.resolved.fetch_add(1, Ordering::SeqCst);
+        Ok(customer_secrets())
     }
 }
 struct Assign;
@@ -42,6 +48,7 @@ impl HostAssignment for Assign {
         &self,
         spare: &SpareHandle,
         environment: HashMap<String, String>,
+        secrets: CustomerSecrets,
         _: Option<assignment::InitialOperation>,
     ) -> Result<ActorHostHandle> {
         assert_eq!(
@@ -49,9 +56,13 @@ impl HostAssignment for Assign {
             "/customer/actors.mjs"
         );
         assert!(environment["DURABLE_ACTORS_CODE_ARTIFACT"].starts_with("gcs:"));
-        let secrets: HashMap<String, String> =
-            serde_json::from_str(&environment["DURABLE_ACTORS_CUSTOMER_ENV"])?;
-        assert_eq!(secrets["CUSTOMER_SECRET"], "assigned-secret");
+        assert_eq!(secrets, customer_secrets());
+        assert!(
+            environment
+                .values()
+                .all(|value| !value.contains("assigned-secret")),
+            "secrets travel apart from the environment"
+        );
         let host = HostId::new(environment["DURABLE_ACTORS_HOST_ID"].clone());
         Ok(ActorHostHandle {
             initial_reply: None,
@@ -80,13 +91,15 @@ async fn prewarmed_assignment_uses_ready_host_without_creating_a_pod() -> Result
     let provider = RemoteSandboxProvider {
         name: "gke",
         cluster: cluster.clone(),
-        secrets: Arc::new(Secrets),
+        secrets: Arc::new(Secrets::default()),
         assignment: Arc::new(Assign),
     };
     let request = request()?;
     let result = provider.ensure_host(&request).await?;
     assert_eq!(result.owner_epoch, 3);
-    assert!(result.provisioning.unwrap().reused);
+    let provisioning = result.provisioning.unwrap();
+    assert!(provisioning.reused);
+    assert!(provisioning.secrets_ms.is_some());
     assert_eq!(cluster.creates.load(Ordering::SeqCst), 0);
     assert_eq!(cluster.claims.load(Ordering::SeqCst), 1);
     Ok(())
@@ -145,13 +158,13 @@ fn request() -> Result<EnsureHostRequest> {
 fn a_host_in_a_sandbox_created_for_it_gets_a_token_naming_its_slot() -> Result<()> {
     let mut request = request()?;
     let spare = request.spare.take().unwrap();
-    let environment = assignment_environment(&request, &spare, HashMap::new())?;
+    let environment = assignment_environment(&request, &spare)?;
     assert_eq!(environment["DURABLE_ACTORS_HOST_TOKEN"], "host-jwt");
 
     request.slot_token = Some(crate::sandbox::SlotToken(Arc::new(|slot| {
         Ok(format!("host-jwt-in-{slot}"))
     })));
-    let environment = assignment_environment(&request, &spare, HashMap::new())?;
+    let environment = assignment_environment(&request, &spare)?;
 
     assert_eq!(environment["DURABLE_ACTORS_HOST_TOKEN"], "host-jwt-in-uid");
     Ok(())
@@ -166,8 +179,7 @@ fn python_assignment_uses_its_manifest_entrypoint() -> Result<()> {
     manifest.files[0].path = "actors.pyz".into();
     request.code_snapshot = Some(manifest.encode()?);
     request.actor_entrypoint = Some("actors.pyz".into());
-    let environment =
-        assignment_environment(&request, request.spare.as_ref().unwrap(), HashMap::new())?;
+    let environment = assignment_environment(&request, request.spare.as_ref().unwrap())?;
     assert_eq!(
         environment["DURABLE_ACTORS_ENTRYPOINT"],
         "/customer/actors.pyz"
@@ -188,9 +200,10 @@ impl HostAssignment for ExpiredAssignment {
         &self,
         spare: &SpareHandle,
         environment: HashMap<String, String>,
+        secrets: CustomerSecrets,
         _: Option<assignment::InitialOperation>,
     ) -> Result<ActorHostHandle> {
-        let mut handle = Assign.assign(spare, environment, None).await?;
+        let mut handle = Assign.assign(spare, environment, secrets, None).await?;
         handle.lease.as_mut().unwrap().expires_at_ms = 0;
         Ok(handle)
     }
@@ -200,7 +213,7 @@ impl HostAssignment for ExpiredAssignment {
 async fn assignment_rejects_a_host_whose_lease_expired_before_its_reply() -> Result<()> {
     let provider = RemoteSandboxProvider {
         name: "gke",
-        secrets: Arc::new(Secrets),
+        secrets: Arc::new(Secrets::default()),
         cluster: Arc::new(Cluster {
             creates: AtomicUsize::new(0),
             claims: AtomicUsize::new(0),
@@ -221,7 +234,7 @@ async fn modal_assignment_failure_retires_the_claimed_spare() -> Result<()> {
     });
     let provider = RemoteSandboxProvider {
         name: "modal",
-        secrets: Arc::new(Secrets),
+        secrets: Arc::new(Secrets::default()),
         cluster: cluster.clone(),
         assignment: Arc::new(ExpiredAssignment),
     };
@@ -240,7 +253,7 @@ async fn modal_assignment_delivers_resolved_project_secrets() -> Result<()> {
             claims: AtomicUsize::new(0),
             retires: AtomicUsize::new(0),
         }),
-        Arc::new(Secrets),
+        Arc::new(Secrets::default()),
         HostConnections::new()?,
     )?;
     provider.assignment = Arc::new(Assign);
@@ -256,7 +269,7 @@ async fn modal_assignment_delivers_resolved_project_secrets() -> Result<()> {
 struct UnavailableSecrets;
 #[async_trait]
 impl SecretResolver for UnavailableSecrets {
-    async fn resolve(&self, _: &[String]) -> Result<HashMap<String, String>> {
+    async fn resolve(&self, _: &str, _: &[String]) -> Result<CustomerSecrets> {
         anyhow::bail!("secret unavailable")
     }
 }
@@ -304,12 +317,12 @@ async fn unreadable_assignment_operation_reply_has_an_unknown_outcome() -> Resul
         routing_ms: 0.0,
     };
     let error = assignment
-        .assign(spare, HashMap::new(), Some(operation))
+        .assign(spare, HashMap::new(), Default::default(), Some(operation))
         .await
         .unwrap_err();
     assert!(error.is::<assignment::AssignmentOutcomeUnknown>());
     let error = assignment
-        .assign(spare, HashMap::new(), None)
+        .assign(spare, HashMap::new(), Default::default(), None)
         .await
         .unwrap_err();
     assert!(!error.is::<assignment::AssignmentOutcomeUnknown>());
@@ -345,7 +358,7 @@ async fn declined_assignment_operation_has_a_known_outcome() -> Result<()> {
         routing_ms: 0.0,
     };
     let error = HttpAssignment(HostConnections::new()?)
-        .assign(spare, HashMap::new(), Some(operation))
+        .assign(spare, HashMap::new(), Default::default(), Some(operation))
         .await
         .unwrap_err();
     assert!(!error.is::<assignment::AssignmentOutcomeUnknown>());

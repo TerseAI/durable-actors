@@ -355,6 +355,35 @@
         "dryRun": {"type": "boolean"}
       }
     },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "store": {
+          "type": "string",
+          "enum": [
+            "none",
+            "google-secret-manager",
+            "postgres"
+          ]
+        },
+        "keySecretKey": {
+          "type": "string"
+        },
+        "googleSecretManager": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "project": {
+              "type": "string"
+            },
+            "secretId": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
     "redis": {
       "type": "object",
       "additionalProperties": false,

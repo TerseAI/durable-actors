@@ -1,6 +1,7 @@
 use crate::{
     actor::{ActorInvocation, ActorSocketInvocation},
     control_plane::session::InvocationGrant,
+    sandbox::secrets::CustomerSecrets,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -9,7 +10,11 @@ use std::collections::HashMap;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct AssignmentRequest {
     pub environment: HashMap<String, String>,
-    pub operation: InitialOperation,
+    /// The project's secrets, apart from the environment so that nothing prints or keeps them.
+    #[serde(default, skip_serializing_if = "CustomerSecrets::is_empty")]
+    pub secrets: CustomerSecrets,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<InitialOperation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

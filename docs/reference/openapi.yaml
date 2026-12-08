@@ -155,6 +155,40 @@ paths:
                 "401": { $ref: "#/components/responses/Unauthenticated" }
                 "404": { $ref: "#/components/responses/NotFound" }
                 "500": { $ref: "#/components/responses/Internal" }
+    /v1/projects/{project_id}/secrets:
+        parameters:
+            - { $ref: "#/components/parameters/ProjectId" }
+        put:
+            operationId: putSecrets
+            tags: [Deployments]
+            summary: Set a project's secrets
+            security: [{ ApiKey: [] }]
+            description: Replaces the environment variables the project's actor code reads. Available when DURABLE_ACTORS_SECRET_STORE is postgres; the control plane stores them encrypted. Requires the administrative secret. Actors receive the set when their host is assigned, so register the deployment with a new secretRefs afterwards.
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema: { $ref: "#/components/schemas/ProjectSecrets" }
+                        examples:
+                            oneSecret:
+                                value: { API_TOKEN: example-value }
+            responses:
+                "204": { description: Secrets stored. }
+                "400": { $ref: "#/components/responses/InvalidRequest" }
+                "401": { $ref: "#/components/responses/Unauthenticated" }
+                "413": { $ref: "#/components/responses/PayloadTooLarge" }
+                "500": { $ref: "#/components/responses/Internal" }
+        delete:
+            operationId: deleteSecrets
+            tags: [Deployments]
+            summary: Delete a project's secrets
+            security: [{ ApiKey: [] }]
+            description: Available when DURABLE_ACTORS_SECRET_STORE is postgres. Requires the administrative secret.
+            responses:
+                "204": { description: Secrets removed. }
+                "400": { $ref: "#/components/responses/InvalidRequest" }
+                "401": { $ref: "#/components/responses/Unauthenticated" }
+                "500": { $ref: "#/components/responses/Internal" }
     /v1/projects/{project_id}/sessions:
         parameters:
             - { $ref: "#/components/parameters/ProjectId" }
@@ -1295,7 +1329,7 @@ components:
                     maxItems: 16
                     default: []
                     items: { type: string, pattern: "^[A-Za-z0-9._-]{1,255}$" }
-                    description: Secret names for deployed actors.
+                    description: Revision of the project's secret set. Change it whenever the secrets change; actors that start afterwards receive the new set from the configured secret store.
                 contract:
                     oneOf:
                         - { $ref: "#/components/schemas/PublicActorContract" }
@@ -1303,6 +1337,11 @@ components:
                     default: null
                     description: Optional; generated for hosted deployments.
                 codeUpdate: { $ref: "#/components/schemas/CodeUpdate" }
+        ProjectSecrets:
+            type: object
+            description: Environment variable names to values. Names starting with DURABLE_ACTORS_, DURABLE_OBJECT_, MODAL_, LD_ or DYLD_, and NODE_OPTIONS, NODE_PATH and PATH, are reserved. Names and values total at most 65536 bytes.
+            propertyNames: { pattern: "^[A-Za-z_][A-Za-z0-9_]{0,254}$" }
+            additionalProperties: { type: string, maxLength: 32768 }
         CodeUpdate:
             description: How running actors move to the new code. Applies to this request only; a request without it uses the default. Deferred actors keep serving on their current code until they stop after their idle timeout, then wake on the new code. Actors still running when maxDelaySeconds ends stop as they would with immediate. Immediate, or a delay of 0, stops running actors now. Deleting a deployment always stops actors immediately. While actors are deferred, the previous and new code run side by side, so keep actor methods and stored state compatible across versions.
             default: { mode: deferred, maxDelaySeconds: 300 }
