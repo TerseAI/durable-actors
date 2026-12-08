@@ -18,8 +18,11 @@ use crate::{control_plane::HostAuthorization, storage::SnapshotRef};
 // short connect timeout keeps installs from stalling.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// A restore answers only when the database is ready, after up to several seconds of silence.
-const RESTORE_TIMEOUT: Duration = Duration::from_secs(120);
+/// A restore answers only when the database is ready, in silence until then: minutes for the
+/// largest database, at the rates a sandbox's network and disk are held to.
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long one request waits for the node to copy a checked-out database; the host asks again.
+const COPY_TIMEOUT: Duration = Duration::from_secs(120);
 /// Heads up to this size go with the restore request, so the node need not read them again. As
 /// base64 they stay under the 2 MiB the node accepts in a request.
 const SENT_HEAD_BYTES: usize = 1 << 20;
@@ -34,9 +37,8 @@ const SLOT_MOUNT: &str = "/slot";
 #[derive(Clone)]
 pub(crate) struct NodeCacheConnection {
     http: reqwest::Client,
-    restores: reqwest::Client,
-    /// A park answers once any base it uploads is stored, however long the host allows that.
-    parks: reqwest::Client,
+    /// For restores and parks, which answer after a silence that each request bounds itself.
+    unhurried: reqwest::Client,
     url: reqwest::Url,
     /// Where code is read and stored: `url`, unless the node keeps code apart, as a Firecracker
     /// node does for its VMs, whose own caches hold only their actor's database.
@@ -78,11 +80,7 @@ impl NodeCacheConnection {
                 .read_timeout(READ_TIMEOUT)
                 .pool_idle_timeout(None)
                 .build()?,
-            restores: reqwest::Client::builder()
-                .connect_timeout(CONNECT_TIMEOUT)
-                .read_timeout(RESTORE_TIMEOUT)
-                .build()?,
-            parks: reqwest::Client::builder()
+            unhurried: reqwest::Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
                 .build()?,
             code: url.clone(),
@@ -124,7 +122,7 @@ impl NodeCacheConnection {
         futures_util::future::join_all(
             (0..WARM_CONNECTIONS)
                 .map(|_| self.http.get(url.clone()).send())
-                .chain([self.restores.get(url.clone()).send()]),
+                .chain([self.unhurried.get(url.clone()).send()]),
         )
         .await;
     }
@@ -193,9 +191,10 @@ impl NodeCacheClient {
     /// Returns once the node has finished copying the database this host checked out.
     pub(crate) async fn wait_for_copy(&self) -> Result<()> {
         self.connection
-            .restores
+            .unhurried
             .post(self.connection.url.join("slot/copied")?)
             .header(AUTHORIZATION, self.authorization.header()?)
+            .timeout(COPY_TIMEOUT)
             .send()
             .await?
             .error_for_status()?;
@@ -224,7 +223,7 @@ impl NodeCacheClient {
         };
         let response = self
             .connection
-            .parks
+            .unhurried
             .post(self.connection.url.join("slot/park")?)
             .header(AUTHORIZATION, self.authorization.header()?)
             .timeout(READ_TIMEOUT + base_budget)
@@ -259,9 +258,10 @@ impl NodeCacheClient {
             .transpose()?;
         let response = self
             .connection
-            .restores
+            .unhurried
             .post(self.connection.url.join("slot/restore")?)
             .header(AUTHORIZATION, self.authorization.header()?)
+            .timeout(RESTORE_TIMEOUT)
             .json(&SlotRestore {
                 storage,
                 head: head.reference.clone(),

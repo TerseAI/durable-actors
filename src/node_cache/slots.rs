@@ -100,6 +100,10 @@ impl SqliteSlots {
             uploads,
             lock: tokio::sync::Mutex::new(()),
         };
+        if let Some(SlotLayout::Guest(slot)) = &slots.layout {
+            let slot = slot.clone();
+            blocking(move || empty(&slot)).await?;
+        }
         let parked = slots.root.join(PARKED);
         for (name, bytes) in blocking(move || keep_clean(&parked)).await? {
             slots.store.track(&format!("{PARKED}/{name}"), bytes).await;
@@ -319,6 +323,24 @@ fn describe(directory: &Path, txid: u64) -> Result<SlotFile> {
         txid,
         copying: false,
     })
+}
+
+/// Deletes what an earlier VM's host left in the slot without parking it, such as the database of
+/// a host that failed to start: nothing records what it holds, so nothing may open it.
+fn empty(slot: &Path) -> Result<()> {
+    let entries = match std::fs::read_dir(slot) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        match std::fs::symlink_metadata(&path)?.is_dir() {
+            true => std::fs::remove_dir_all(&path)?,
+            false => std::fs::remove_file(&path)?,
+        }
+    }
+    Ok(())
 }
 
 /// Parked databases a previous process left, by name and size; it drops any without a record.

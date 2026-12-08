@@ -441,6 +441,10 @@ trait HostAssignment: Send + Sync {
     ) -> Result<ActorHostHandle>;
 }
 
+/// How long a host assigned no call gets to start its actor: a large database restores for
+/// minutes first.
+const ASSIGNMENT_TIMEOUT: Duration = Duration::from_secs(600);
+
 struct HttpAssignment(HostConnections);
 #[async_trait]
 impl HostAssignment for HttpAssignment {
@@ -476,7 +480,7 @@ impl HostAssignment for HttpAssignment {
         // An operation's call runs inside the assignment and may take as long as a call to a
         // ready host, which has no time limit either: keep-alive pings notice a sandbox that is gone.
         if !has_operation {
-            request = request.timeout(Duration::from_secs(120));
+            request = request.timeout(ASSIGNMENT_TIMEOUT);
         }
         let response = request.send().await.map_err(|error| {
             if has_operation && !error.is_connect() {

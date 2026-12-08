@@ -61,7 +61,7 @@ class ActorSession {
             const socket = this.socket ?? (await connectSocket(this.settings.socketPath))
             // Known before the socket delivers a command, so a database failure inside one can end the session.
             this.connection = new ActorSessionConnection(socket, actor, this.collection)
-            await this.connection.attach(actorNames, this.settings.startupTimeoutMs)
+            await this.connection.attach(actorNames)
             void this.connection.closed().then(() => actor.close())
         } catch (error) {
             actor.close()
@@ -139,9 +139,13 @@ class ActorSessionConnection {
         this.bindSocket()
     }
 
-    async attach(actorNames: readonly string[], timeoutMs: number): Promise<void> {
+    /**
+     * Waits for the host however long it takes: the host answers once the actor's database is restored, which
+     * takes minutes for a large one, and a host that is gone closes the socket.
+     */
+    async attach(actorNames: readonly string[]): Promise<void> {
         this.send({ type: "attach", protocol: 34, actor_names: actorNames })
-        await this.waitUntilAttached(timeoutMs)
+        await this.attachedPromise
     }
 
     closed(): Promise<void> {
@@ -153,26 +157,6 @@ class ActorSessionConnection {
         this.attachedResolve = undefined
         this.attachedReject = undefined
         this.socket.destroy()
-    }
-
-    private waitUntilAttached(timeoutMs: number): Promise<void> {
-        return new Promise<void>((resolve, reject) => {
-            const timeout = setTimeout(() => {
-                const error = new ActorSessionError(`actor session attachment timed out after ${timeoutMs}ms`)
-                this.fail(error)
-                reject(error)
-            }, timeoutMs)
-            void this.attachedPromise.then(
-                () => {
-                    clearTimeout(timeout)
-                    resolve()
-                },
-                error => {
-                    clearTimeout(timeout)
-                    reject(error)
-                }
-            )
-        })
     }
 
     private bindSocket(): void {

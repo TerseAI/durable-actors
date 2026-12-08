@@ -256,3 +256,20 @@ async fn parking_with_a_due_base_uploads_the_parked_file() -> Result<()> {
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_vm_starts_with_its_slot_emptied_of_an_unparked_database() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (cache, slot) = (root.path().join("cache"), root.path().join("active"));
+    write_value(&slot.join(DATABASE), 89)?;
+    let store = Arc::new(DiskStore::open(cache.clone(), 1 << 30, 1 << 10).await?);
+    let uploads = BaseUploads::with_host(store.staging().join("bases"));
+    let layout = Some(SlotLayout::Guest(slot.clone()));
+
+    let slots = SqliteSlots::open(cache, layout, store, uploads).await?;
+
+    assert!(slot.is_dir() && !slot.join(DATABASE).exists());
+    let checked_out = slots.check_out(&actor("one"), "guest", None, false).await?;
+    assert!(checked_out.is_none());
+    Ok(())
+}
