@@ -165,7 +165,7 @@ Use the [self-hosting guide](../self-hosting.md) and [Helm chart](../../charts/d
 | `DURABLE_ACTORS_RAPID_BUCKETS` | Required only in Rapid mode: JSON array of one or two `{ "bucket": "name", "zone": "us-west4-a" }` placements in distinct zones. Every configured zone must durably flush before acknowledgment. With one zone, changes since an actor's last base are unavailable while that zone is down. |
 | `DURABLE_ACTORS_RAPID_PLACEMENT` | Rapid only: `all` (default) writes every configured zone. `nearest` needs two zones, usually in different regions: at assignment the host opens its log in both, keeps the first to open, and writes only there for the session. The chart uses `storage.rapid.placement`. |
 | `DURABLE_ACTORS_ARCHIVE_BATCH_BYTES` | Largest byte range a restore reads at once from log batches older hosts archived, default `16777216`. |
-| `DURABLE_ACTORS_NODE_CACHE_BASE_BUCKET` | Node cache only: the Standard bucket it uploads parked databases to as bases when their hosts find one due, and downloads each restoring actor's newest base from with its own identity. Unset, it uploads nothing and restores read the base with the host's token. The chart sets it to `storage.bucket` in Rapid mode with `nodeCache.googleServiceAccount`. A Firecracker VM's cache ignores it: the host's token uploads the base to `DURABLE_ACTORS_ARCHIVE_BUCKET` while the host parks, for databases up to 256 MiB, and larger ones keep restoring from their history. |
+| `DURABLE_ACTORS_NODE_CACHE_BASE_BUCKET` | Node cache only: the Standard bucket it uploads parked databases to as bases when their hosts find one due, and downloads each restoring actor's newest base from with its own identity. Unset, it uploads nothing and restores read the base with the host's token. The chart sets it to `storage.bucket` in Rapid mode with `nodeCache.googleServiceAccount`. A Firecracker VM's cache ignores it: the host's token uploads the base to `DURABLE_ACTORS_ARCHIVE_BUCKET` while the host parks. A host that parks because its actor went idle gives the upload about five minutes, which fits a 10 GB database at the slowest transfer rate storage operations allow; one asked to stop gives it eight seconds, which fits 256 MiB. A database too large for its time is not uploaded, and its base stays due. |
 | `DURABLE_ACTORS_SWEEP_MIN_AGE_HOURS` | Pool manager, Rapid mode: how old Rapid history, archived history and superseded bases must be before the sweeper deletes what a base covers, default `720`. The chart uses `historySweeper.minAgeHours`. |
 | `DURABLE_ACTORS_SWEEP_INTERVAL_SECONDS` | Pool manager, Rapid mode: time between passes, default `3600`. The chart uses `historySweeper.intervalSeconds`. |
 | `DURABLE_ACTORS_SWEEP_DRY_RUN` | Pool manager, Rapid mode: `true` logs what each pass would delete without deleting it. The default is `true`. The chart uses `historySweeper.dryRun`. |
@@ -257,6 +257,69 @@ Subscribers must ignore the types and fields they do not know.
 
 The pool manager reports kills, and only for Kubernetes sandboxes. When it restarts it publishes the kills it still sees again under their original `eventId`, so subscribers must skip the IDs they have handled. The control plane that serves the MCP request publishes its feedback. Publishing is best effort: a failed publication, a process that exits, or a kill whose actor takes over two seconds to read can lose an event.
 
+## Firecracker data plane
+
+Set `DURABLE_ACTORS_SANDBOX_PROVIDER=firecracker` to run each actor in its own Firecracker microVM. Every node of the Firecracker node pool runs one agent, the runtime binary with `DURABLE_ACTORS_PROCESS_ROLE=firecracker_agent`, which starts, parks and stops the node's VMs. The control plane and the pool manager find agents by listing pods and reach them as described under [Authentication](#authentication). `DURABLE_ACTORS_GKE_ZONE` or `DURABLE_ACTORS_GKE_ZONES` name the region the actors run in.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DURABLE_ACTORS_FIRECRACKER_NAMESPACE` | Required | Namespace of the agent pods. |
+| `DURABLE_ACTORS_FIRECRACKER_AGENT_SELECTOR` | Required | Label selector of the agent pods. |
+| `DURABLE_ACTORS_FIRECRACKER_AGENT_PORT` | `7200` | Port of the agents' API. |
+| `DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_DEPLOYMENT` | Unset | Deployment with one placeholder pod per node, which the cluster autoscaler follows. The pool manager sets its replicas to size the node pool. Unset, the pool manager leaves the node pool's size alone. |
+| `DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_NAMESPACE` | The agents' namespace | Namespace of the placeholder Deployment. |
+| `DURABLE_ACTORS_FIRECRACKER_MIN_NODES` | `2` | Fewest nodes the pool manager sizes the pool to; 1–1000. |
+| `DURABLE_ACTORS_FIRECRACKER_MAX_NODES` | `24` | Most nodes the pool manager sizes the pool to; 1–1000 and at least the minimum. |
+
+The agent reads its own settings. Besides those under [Authentication](#authentication), [Firecracker VM sizes](#firecracker-vm-sizes) and [Firecracker scratch disks](#firecracker-scratch-disks):
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `FC_AGENT_NODE` | Required | The Kubernetes node's name, which tickets name. |
+| `FC_AGENT_POD_IP` | Required | The agent pod's address, where callers reach the node's VMs. |
+| `FC_AGENT_CONTROL_PLANE_URL` | Required | Control-plane origin that VMs' hosts call and the agent loads the ticket keys from. |
+| `FC_AGENT_JWT_ISSUER` | `durable-actors-control-plane` | Issuer of the control plane's tickets. |
+| `FC_AGENT_AUTHORITY_JWT_AUDIENCE` | `durable-actors-authority` | The control plane's authority audience, from which tickets' audience follows. |
+| `FC_AGENT_BIND` | `0.0.0.0:7200` | Listen address of the agent's API. |
+| `FC_AGENT_DIR` | `/var/lib/fc-agent` | Directory on the node's local SSD for templates, code snapshots, jails and parked databases, on one filesystem. |
+| `FC_AGENT_SLOTS` | `256` | VMs the node runs at most, each in a network namespace of its own; at most 6383. Slot `n` is reached on the node's ports `20000 + 2n` and `20001 + 2n`. |
+| `FC_AGENT_WARM_VMMS` | `128` | Firecracker processes kept started and jailed on free slots, so a VM start only moves its files in and loads its snapshot. |
+| `FC_AGENT_RESTORE_CONCURRENCY` | `128` | VM starts the node runs at once; more wait their turn. |
+| `FC_AGENT_READY_TIMEOUT_MS` | `60000` | How long a restored VM's guest waits for its host to report ready. |
+| `FC_AGENT_DRAIN_SECONDS` | `900` | How long a draining agent's VMs get to go idle before their hosts are asked to stop. |
+| `FC_AGENT_GUEST_PAGES` | `shared` | What backs guest memory: `huge`, 2 MiB pages from the node's huge-page pool that the agent fills from the snapshot; `small`, 4 KiB pages of ordinary memory that the agent fills, so a VM holds only the pages it was given; `shared`, 4 KiB pages Firecracker maps from the snapshot file, shared by VMs until they write. Where it is unset, `FC_AGENT_HUGE_PAGES=1` selects `huge`. |
+| `FC_AGENT_PRELOAD_MEMORY` | `1` with `huge` pages, `0` otherwise | With `huge` or `small` pages, `1` has the agent load all of a restored VM's memory behind it, not only the pages the VM asks for. |
+| `FC_AGENT_NUMA_PIN` | `0` | `1` pins each slot's VMs to one NUMA node, alternating, so a VM's memory is local to its vCPUs. |
+| `FC_AGENT_PARKED_RETENTION_SECONDS` | `259200` | How long an idle actor's database disk stays on the node for its next wake there. |
+| `FC_AGENT_PARKED_DISK_SHARE` | `0.8` | Share of the disk above which parked databases are evicted, oldest first. |
+| `FC_AGENT_CODE_BUDGET_MIB` | `20480` | Disk the node's code disks and code snapshots may hold; above it the least recently used go. |
+| `FC_AGENT_CODE_KEPT_PER_PROJECT` | `16` | Code disks and snapshots kept for one project, one for each VM size and deployment. |
+| `FC_AGENT_CODE_BUILDS_PER_PROJECT` | `2` | Code snapshot builds one project may have running or waiting. |
+| `FC_AGENT_GUEST_DNS` | `169.254.169.254` | Resolver VMs use, the one metadata-range address they reach. |
+| `FC_AGENT_EGRESS_ALLOW` | Unset | Space-separated `ip:port` destinations VMs may reach although their addresses are private, such as the control plane's. |
+| `FC_AGENT_EGRESS_DENY` | Unset | Space-separated CIDRs VMs may not reach besides the private, link-local, metadata, multicast and reserved ranges, such as the cluster's Pod and Service ranges where those are public. |
+| `FC_INGRESS_SOURCES` | Unset | Comma-separated CIDRs that may reach VMs through the node's ports. Unset, any address that reaches the node may. The node itself always may. |
+| `FC_AGENT_OTLP_ENDPOINT` | Unset | Collector endpoint VMs' hosts export request spans and actor logs to. |
+| `FC_AGENT_CODE_CACHE_URL` | Unset | A cache shared by the node's VMs that their hosts fetch actor code through. Unset, each VM's own cache fetches it. |
+| `FC_AGENT_GUEST_BOOT_ARGS` | Unset | Appended to every VM's kernel command line. |
+| `FC_AGENT_PLATFORM_EVENTS_ENDPOINT` | Unset | Collector gRPC endpoint for the agent's platform events, such as VM kills. Unset, the agent reports neither events nor usage. |
+| `FC_AGENT_PLATFORM_METRICS_ENDPOINT` | Required with events | Collector HTTP endpoint for each VM's CPU and memory usage. |
+| `FC_AGENT_PLATFORM_TOKEN_FILE` | Required with events | Projected service-account token the agent shows the collector. |
+| `FC_AGENT_FIRECRACKER`, `FC_AGENT_JAILER`, `FC_AGENT_KERNEL`, `FC_AGENT_ROOTFS`, `FC_AGENT_SLOT`, `FC_AGENT_NETNS_SCRIPT` | `/work/firecracker`, `/work/jailer`, `/work/vmlinux`, `/work/rootfs.ext4`, `/work/slot.ext4`, `/work/netns.sh` | The files the agent image provides: Firecracker, its jailer, the guest kernel and root filesystem, the empty database disk and the network setup script. |
+
+Each VM's database disk and network have rate limits. A rate of `0` removes its limit. A VM spends its burst once, before the rate applies; the default bursts let a waking actor restore up to 4 GiB first.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `FC_AGENT_SLOT_DISK_MIB_PER_S` | `128` | MiB per second read from and written to the database disk. |
+| `FC_AGENT_SLOT_DISK_BURST_MIB` | `4096` | MiB the database disk moves before its rate applies. |
+| `FC_AGENT_SLOT_DISK_OPS_PER_S` | `32000` | Requests per second to the database disk. |
+| `FC_AGENT_SLOT_DISK_BURST_OPS` | `1000000` | Requests to the database disk before its rate applies. |
+| `FC_AGENT_NET_RX_MIB_PER_S` | `128` | MiB per second the VM receives. |
+| `FC_AGENT_NET_RX_BURST_MIB` | `4096` | MiB the VM receives before its rate applies. |
+| `FC_AGENT_NET_TX_MIB_PER_S` | `64` | MiB per second the VM sends. |
+| `FC_AGENT_NET_TX_BURST_MIB` | `256` | MiB the VM sends before its rate applies. |
+
 ## Firecracker VM sizes
 
 An actor's Firecracker microVM has the actor's memory limit plus 128 MiB for the guest, rounded up to 128 MiB, and is placed at that full size: a node takes VMs while their sizes fit in `FC_AGENT_MEMORY_MIB`. With a CPU limit (`cpuLimitMillis` in `@Compute`) the VM has that many vCPUs rounded up, and its process may use the limit's CPU time in each 100 ms period across all of its threads. Without one it has `FC_AGENT_UNCAPPED_VCPUS` vCPUs and no quota, and uses whatever CPU the node has free.
@@ -269,7 +332,7 @@ The pool manager adds nodes when VMs take three quarters of the nodes' memory or
 
 | Variable                     | Default                                                  | Description                                                                                                 |
 | ---------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `FC_AGENT_MEMORY_MIB`        | `16384`                                                  | Guest memory the node gives VMs, which their full sizes add up to at most. Set it to the huge-page pool.    |
+| `FC_AGENT_MEMORY_MIB`        | `16384`                                                  | Guest memory the node gives VMs, which their full sizes add up to at most. With `huge` guest pages, set it to the huge-page pool. |
 | `FC_AGENT_CPU_MILLIS`        | The node's CPUs × 1000                                   | CPU the requests of the node's VMs add up to at most.                                                       |
 | `FC_AGENT_UNCAPPED_VCPUS`    | The node's CPUs, ≤ 32                                    | vCPUs of a VM whose actor has no CPU limit.                                                                 |
 | `FC_AGENT_DEFAULT_RESOURCES` | `{"cpuMillis":250,"memoryMib":256,"memoryLimitMib":256}` | The default actor size as resource limits JSON. Set it to the control plane's `DURABLE_ACTORS_HOST_*` size. |
@@ -324,7 +387,7 @@ Both providers use the same PostgreSQL spare pool, deployment API, actor runtime
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DURABLE_ACTORS_SANDBOX_PROVIDER` | `gke` | `gke` or `modal`. |
+| `DURABLE_ACTORS_SANDBOX_PROVIDER` | `gke` | `gke`, `firecracker` or `modal`. See [Firecracker data plane](#firecracker-data-plane). |
 | `DURABLE_ACTORS_MODAL_APP` | Required for Modal | Dedicated Modal App for this control-plane installation. |
 | `DURABLE_ACTORS_MODAL_REGIONS` | Required for Modal | JSON mapping of canonical actor regions to Modal regions, e.g. `{"north-america-west":"us-west"}`. |
 | `DURABLE_ACTORS_MODAL_TIMEOUT_SECONDS` | `3600` | Maximum sandbox lifetime, 120–86400 seconds, including time spent as a spare. |
