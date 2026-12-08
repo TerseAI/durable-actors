@@ -735,12 +735,6 @@ impl ApiError {
                 "outcome_unknown",
                 error.to_string(),
             )
-        } else if let Some(failed) = error.downcast_ref::<super::service::ActorStartFailed>() {
-            Self::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "actor_start_failed",
-                failed.to_string(),
-            )
         } else if error.is::<super::access::AccessDisabled>() {
             Self::access(error)
         } else if let Some(rejected) =

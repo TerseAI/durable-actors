@@ -35,7 +35,6 @@ impl Fault {
         match code {
             "internal"
             | "unavailable"
-            | "actor_start_failed"
             | "outcome_unknown"
             | "host_unavailable"
             | "host_unauthenticated"
