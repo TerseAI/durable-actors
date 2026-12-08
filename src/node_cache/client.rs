@@ -199,17 +199,20 @@ impl NodeCacheClient {
 
     /// Hands the closed database in this host's slot to the node, recorded at `snapshot`, whose
     /// SQLite transaction is `txid`.
-    /// Parks the closed database; with `base`, the node also uploads it as the actor's base.
+    /// Parks the closed database; with `base`, the node also uploads it as the actor's base, with
+    /// `storage` when it has no bucket of its own.
     pub(crate) async fn park_slot(
         &self,
         snapshot: &SnapshotRef,
         txid: u64,
         base: bool,
+        storage: Option<SlotStorage>,
     ) -> Result<SlotFile> {
         let request = SlotPark {
             snapshot: snapshot.clone(),
             txid,
             base,
+            storage,
         };
         self.slot_call("park", &request).await
     }

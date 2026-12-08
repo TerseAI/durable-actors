@@ -120,7 +120,7 @@ pub(crate) async fn serve_guest_slot(
             .await?,
     );
     let layout = Some(slots::SlotLayout::Guest(root.join("active")));
-    let uploads = bases::BaseUploads::new(None, store.staging().join("bases"));
+    let uploads = bases::BaseUploads::with_host(store.staging().join("bases"));
     let slots =
         Arc::new(slots::SqliteSlots::open(directory, layout, store.clone(), uploads).await?);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 7103)).await?;

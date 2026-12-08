@@ -14,7 +14,7 @@ async fn a_parked_database_moves_to_the_next_spare_with_its_inode() -> Result<()
 
     let parked = node
         .slots
-        .park(&actor("one"), &first, snapshot(1), 7, false)
+        .park(&actor("one"), &first, snapshot(1), 7, false, None)
         .await?;
     assert!(!node.database(&first).exists());
     assert!(node.slots.is_parked(&actor("one"), "d1").await);
@@ -42,7 +42,7 @@ async fn a_database_parked_at_another_snapshot_is_dropped() -> Result<()> {
         .await?;
     write_value(&node.database(&first), 89)?;
     node.slots
-        .park(&actor("one"), &first, snapshot(1), 7, false)
+        .park(&actor("one"), &first, snapshot(1), 7, false, None)
         .await?;
 
     assert!(!node.slots.is_parked(&actor("two"), "d1").await);
@@ -69,7 +69,7 @@ async fn only_a_closed_database_of_plain_files_is_parked() -> Result<()> {
     std::fs::write(database.join("actor.sqlite-wal"), b"frames")?;
     assert!(
         node.slots
-            .park(&actor("one"), &slot, snapshot(1), 7, false)
+            .park(&actor("one"), &slot, snapshot(1), 7, false, None)
             .await
             .is_err()
     );
@@ -80,7 +80,7 @@ async fn only_a_closed_database_of_plain_files_is_parked() -> Result<()> {
     std::os::unix::fs::symlink("/etc/passwd", database.join("link"))?;
     assert!(
         node.slots
-            .park(&actor("one"), &slot, snapshot(1), 7, false)
+            .park(&actor("one"), &slot, snapshot(1), 7, false, None)
             .await
             .is_err()
     );
@@ -96,7 +96,7 @@ async fn a_host_parks_only_at_its_own_actors_snapshot() -> Result<()> {
 
     let parked = node
         .slots
-        .park(&actor("two"), &slot, snapshot(1), 7, true)
+        .park(&actor("two"), &slot, snapshot(1), 7, true, None)
         .await;
 
     assert!(parked.is_err());
@@ -114,7 +114,7 @@ async fn parking_moves_a_symlinked_database_directory_without_following_it() -> 
 
     let parked = node
         .slots
-        .park(&actor("one"), &slot, snapshot(1), 7, false)
+        .park(&actor("one"), &slot, snapshot(1), 7, false, None)
         .await;
 
     assert!(parked.is_err());
@@ -211,7 +211,7 @@ async fn parking_with_a_due_base_uploads_the_parked_file() -> Result<()> {
     let snapshot = snapshot(5);
     let parked = node
         .slots
-        .park(&actor("one"), &slot, snapshot.clone(), 9, true)
+        .park(&actor("one"), &slot, snapshot.clone(), 9, true, None)
         .await?;
     let bytes = std::fs::metadata(
         node.slots

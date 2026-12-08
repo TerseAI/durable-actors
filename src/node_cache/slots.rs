@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bases::{BaseUploads, Stage},
+    restores::SlotStorage,
     store::{DiskStore, PARKED},
 };
 use crate::{actor::ActorKey, control_plane::ActorPrincipal, storage::SnapshotRef};
@@ -45,6 +46,9 @@ pub(crate) struct SlotPark {
     /// Whether the node should also upload the parked database as the actor's base.
     #[serde(default)]
     pub base: bool,
+    /// The host's storage access, which a cache without a bucket of its own uploads the base with.
+    #[serde(default)]
+    pub storage: Option<SlotStorage>,
 }
 
 /// The actor a parked database belongs to and the committed snapshot and transaction it was
@@ -138,6 +142,7 @@ impl SqliteSlots {
         snapshot: SnapshotRef,
         txid: u64,
         base: bool,
+        storage: Option<SlotStorage>,
     ) -> Result<SlotFile> {
         ensure!(
             crate::storage_paths::actor_from_snapshot(&snapshot.object)? == *actor,
@@ -156,7 +161,9 @@ impl SqliteSlots {
         let file = blocking(move || park(&source, &parked, &record)).await?;
         self.store.track(&key, file.bytes).await;
         if base {
-            self.uploads.start(actor, database, snapshot, txid).await;
+            self.uploads
+                .start(actor, database, snapshot, txid, storage)
+                .await;
         }
         Ok(file)
     }

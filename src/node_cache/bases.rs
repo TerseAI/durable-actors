@@ -2,16 +2,23 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use futures_util::future::BoxFuture;
 use tokio_util::task::AbortOnDropHandle;
 
+use super::restores::SlotStorage;
 use crate::{actor::ActorKey, bucket::Bucket, storage::SnapshotRef};
 
 /// Uploads at once per node, so a wave of sleeping actors shares the node's network.
 const CONCURRENT_UPLOADS: usize = 4;
+/// A cache inside its host's VM stops with the host, so its upload runs inside the park, which
+/// the host gives 10 s.
+const HOST_UPLOAD_BUDGET: Duration = Duration::from_secs(8);
+/// What that budget uploads at the slowest transfer rate storage operations allow, 32 MiB/s.
+const HOST_UPLOAD_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Uploads parked databases as bases, after their hosts have exited and outside any sandbox.
 /// Each upload reads its own copy, made once it has an upload permit so waiting uploads hold no
@@ -19,6 +26,8 @@ const CONCURRENT_UPLOADS: usize = 4;
 /// actor that wakes more often than its base takes to upload would otherwise never get one.
 pub(super) struct BaseUploads {
     bucket: Option<Arc<dyn Bucket>>,
+    /// Uploads with the parking host's forwarded storage access, before the park returns.
+    with_host: bool,
     staging: PathBuf,
     running: tokio::sync::Mutex<HashMap<String, Upload>>,
     permits: Arc<tokio::sync::Semaphore>,
@@ -41,15 +50,36 @@ impl BaseUploads {
     pub fn new(bucket: Option<Arc<dyn Bucket>>, staging: PathBuf) -> Self {
         Self {
             bucket,
+            with_host: false,
             staging,
             running: tokio::sync::Mutex::new(HashMap::new()),
             permits: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_UPLOADS)),
         }
     }
 
+    /// Uploads for a cache with no bucket of its own that stops with its host: each base goes to
+    /// the archive the parking host forwards access to, and is there before the park returns.
+    pub fn with_host(staging: PathBuf) -> Self {
+        Self {
+            with_host: true,
+            ..Self::new(None, staging)
+        }
+    }
+
     /// Uploads the database parked at `path` as the actor's base at `snapshot`, unless an earlier
-    /// base of the actor's is still uploading from its copy.
-    pub async fn start(&self, actor: &ActorKey, path: PathBuf, snapshot: SnapshotRef, txid: u64) {
+    /// base of the actor's is still uploading from its copy. `storage` is the parking host's.
+    pub async fn start(
+        &self,
+        actor: &ActorKey,
+        path: PathBuf,
+        snapshot: SnapshotRef,
+        txid: u64,
+        storage: Option<SlotStorage>,
+    ) {
+        if self.with_host {
+            let archive = Box::pin(forwarded_archive(storage));
+            return upload_within(HOST_UPLOAD_BUDGET, archive, &path, &snapshot, txid).await;
+        }
         let Some(bucket) = self.bucket.clone() else {
             tracing::warn!(event = "sqlite_base_skipped", "no base bucket configured");
             return;
@@ -115,6 +145,55 @@ impl BaseUploads {
             Some(Stage::Copied) | None => None,
         }
     }
+}
+
+/// Uploads the parked database at `path` to the bucket `archive` opens, giving up after `budget`.
+/// A database too large to upload in that time is skipped, and its base stays due.
+async fn upload_within(
+    budget: Duration,
+    archive: BoxFuture<'_, Result<Arc<dyn Bucket>>>,
+    path: &Path,
+    snapshot: &SnapshotRef,
+    txid: u64,
+) {
+    let bytes = tokio::fs::metadata(path).await.map_or(0, |file| file.len());
+    if bytes > HOST_UPLOAD_MAX_BYTES {
+        tracing::warn!(
+            event = "sqlite_base_skipped",
+            bytes,
+            "database is too large to upload before its host stops"
+        );
+        return;
+    }
+    let uploading = async {
+        match archive.await {
+            Ok(bucket) => upload(bucket.as_ref(), path, snapshot, txid).await,
+            Err(error) => {
+                tracing::warn!(event = "sqlite_base_upload_failed", error = %format!("{error:#}"))
+            }
+        }
+    };
+    if tokio::time::timeout(budget, uploading).await.is_err() {
+        tracing::warn!(
+            event = "sqlite_base_upload_failed",
+            state_version = snapshot.state_version,
+            bytes,
+            "base upload timed out"
+        );
+    }
+}
+
+/// The archive bucket of the host's actor, written with the host's own scope.
+async fn forwarded_archive(storage: Option<SlotStorage>) -> Result<Arc<dyn Bucket>> {
+    let storage = storage.context("the host forwarded no storage access")?;
+    let (_, archive) = storage
+        .persistence
+        .rapid_settings()
+        .context("Rapid persistence required")?;
+    let credentials = crate::bucket::forwarded_token(storage.access_token.clone());
+    Ok(Arc::new(
+        crate::bucket::GcsBucket::for_restore(archive, credentials).await?,
+    ))
 }
 
 /// The parked database, opened only as a regular file: a host may have left a symlink there.
