@@ -132,8 +132,9 @@ impl Pinned {
         issuer: &ActorJwtIssuer,
         method: reqwest::Method,
         path: &str,
-        body: Vec<u8>,
+        body: impl Into<bytes::Bytes>,
     ) -> Result<reqwest::RequestBuilder> {
+        let body = body.into();
         let ticket = issuer.issue_agent_ticket(&AgentRequest {
             node: &self.node,
             certificate: &self.certificate,
@@ -173,4 +174,4 @@ pub(crate) struct IdentityProof {
 
 #[cfg(test)]
 #[path = "../../../tests/unit/sandbox/firecracker/identity.rs"]
-mod tests;
+pub(super) mod tests;

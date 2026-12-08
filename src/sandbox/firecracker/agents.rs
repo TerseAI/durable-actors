@@ -1,10 +1,18 @@
 //! Finds the nodes' agents: the running pods of the agent DaemonSet, one on each Firecracker node.
 
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use k8s_openapi::api::core::v1::Pod;
 use kube::{Api, api::ListParams};
 
 use super::identity::ClusterKeySet;
+
+/// Where the control plane learns which agents run.
+#[async_trait]
+pub(crate) trait AgentListing: Send + Sync {
+    /// Every agent that runs, those being deleted included: their VMs still serve.
+    async fn running(&self) -> Result<Vec<Agent>>;
+}
 
 pub(crate) struct AgentPods {
     pods: Api<Pod>,
@@ -20,19 +28,21 @@ impl AgentPods {
         })
     }
 
-    /// Every agent that runs, those being deleted included: their VMs still serve.
-    pub async fn running(&self) -> Result<Vec<Agent>> {
+    /// The keys the cluster signs its pods' service-account tokens with.
+    pub fn token_keys(&self) -> ClusterKeySet {
+        ClusterKeySet::of(self.pods.clone().into_client())
+    }
+}
+
+#[async_trait]
+impl AgentListing for AgentPods {
+    async fn running(&self) -> Result<Vec<Agent>> {
         let pods = self
             .pods
             .list(&ListParams::default().labels(&self.selector))
             .await
             .context("list Firecracker agents")?;
         Ok(pods.items.iter().filter_map(agent).collect())
-    }
-
-    /// The keys the cluster signs its pods' service-account tokens with.
-    pub fn token_keys(&self) -> ClusterKeySet {
-        ClusterKeySet::of(self.pods.clone().into_client())
     }
 }
 

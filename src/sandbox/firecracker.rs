@@ -28,7 +28,7 @@ mod identity;
 mod placeholders;
 mod shape;
 
-use agents::Agent;
+use agents::{Agent, AgentListing};
 use api::{CreateVm, Drain, Inventory};
 use identity::{AgentIdentities, ClusterTokens, TlsIntroductions};
 use shape::VmShape;
@@ -55,7 +55,7 @@ pub(crate) async fn provider(
 }
 
 pub(crate) struct Fleet {
-    pods: agents::AgentPods,
+    pods: Arc<dyn AgentListing>,
     config: FirecrackerConfig,
     /// Signs the ticket each request to an agent carries.
     issuer: ActorJwtIssuer,
@@ -94,7 +94,16 @@ impl Fleet {
             ClusterTokens::load(Arc::new(pods.token_keys())),
             config.namespace.clone(),
         );
-        Ok(Self {
+        Ok(Self::of(Arc::new(pods), identities, config, issuer))
+    }
+
+    fn of(
+        pods: Arc<dyn AgentListing>,
+        identities: AgentIdentities,
+        config: FirecrackerConfig,
+        issuer: ActorJwtIssuer,
+    ) -> Self {
+        Self {
             pods,
             config,
             issuer,
@@ -103,7 +112,7 @@ impl Fleet {
             surveying: tokio::sync::Mutex::new(()),
             hosts: Mutex::default(),
             listing: tokio::sync::Mutex::new(()),
-        })
+        }
     }
 
     /// Agents that can fit `memory_mib`: the one on `node` first, then the emptiest. A stale view
@@ -246,7 +255,8 @@ impl Fleet {
     /// Sends `agent` a request with the ticket it takes for exactly this method, path and body,
     /// over the connection that accepts only the certificate the agent proved its own. An agent
     /// the control plane has not met proves it first. That is in a survey, which meets every
-    /// listed agent before any is given a VM.
+    /// listed agent before any is given a VM. An agent that is not the one last listed at its
+    /// address is listed and met again, and the request sent once more.
     async fn call(
         &self,
         agent: &str,
@@ -254,25 +264,73 @@ impl Fleet {
         path: &str,
         body: Vec<u8>,
     ) -> Result<reqwest::Response> {
+        let body = bytes::Bytes::from(body);
         let listed = self.listed(agent).await?;
-        let pinned = self.identities.pinned(&listed).await?;
-        let sent = pinned
-            .request(&self.issuer, method, path, body)?
-            .send()
-            .await;
-        if sent.as_ref().is_err_and(reqwest::Error::is_connect) {
-            self.identities.forget(&listed);
+        let unmet = match self
+            .send_to(&listed, method.clone(), path, body.clone())
+            .await
+        {
+            Err(Unsent::Unmet(unmet)) => unmet,
+            sent => return Ok(sent?),
+        };
+        let Some(present) = self.present(agent, &listed, &unmet).await else {
+            return Err(unmet.error);
+        };
+        Ok(self.send_to(&present, method, path, body).await?)
+    }
+
+    async fn send_to(
+        &self,
+        listed: &Agent,
+        method: reqwest::Method,
+        path: &str,
+        body: bytes::Bytes,
+    ) -> Result<reqwest::Response, Unsent> {
+        let pinned = match self.identities.pinned(listed).await {
+            Ok(pinned) => pinned,
+            Err(error) => return Err(Unmet::unproven(error)),
+        };
+        let request = pinned
+            .request(&self.issuer, method, path, body)
+            .map_err(Unsent::Failed)?;
+        match request.send().await {
+            Err(error) if error.is_connect() => {
+                self.identities.forget(listed);
+                Err(Unmet::refused(error))
+            }
+            sent => sent.map_err(|error| Unsent::Failed(error.into())),
         }
-        Ok(sent?)
+    }
+
+    /// The agent to meet after `listed` was not: the pod a fresh listing has at the address. A
+    /// pod that did not prove its certificate is not met twice.
+    async fn present(&self, agent: &str, listed: &Agent, unmet: &Unmet) -> Option<Agent> {
+        let present = match self.relisted(agent).await {
+            Ok(present) => present,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), agent, "Firecracker agent not listed again");
+                return None;
+            }
+        };
+        let replaced = present.uid != listed.uid;
+        tracing::info!(event = "firecracker_agent_met_again", agent, pod = %present.name,
+            was = %listed.name, replaced, error = %format!("{:#}", unmet.error),
+            "Firecracker agent is not the one last met");
+        (replaced || unmet.forgotten).then_some(present)
     }
 
     /// The agent at this address, as Kubernetes lists it. The last listing answers, however old,
     /// so a wake doesn't wait for one; an agent it lacks may have started since, so the listing is
     /// taken again unless it is as fresh as a survey.
     async fn listed(&self, agent: &str) -> Result<Agent> {
-        if let Some(listed) = self.last_listed(agent) {
-            return Ok(listed);
+        match self.last_listed(agent) {
+            Some(listed) => Ok(listed),
+            None => self.relisted(agent).await,
         }
+    }
+
+    /// A burst that finds an agent replaced lists the agents once.
+    async fn relisted(&self, agent: &str) -> Result<Agent> {
         let agents = self.listed_within(SURVEY_INTERVAL).await?;
         let listed = agents
             .get(agent)
@@ -298,6 +356,49 @@ fn declined(agent: &str, status: reqwest::StatusCode, reason: String) -> Placeme
         _ => Placement::Failed(anyhow::anyhow!(
             "Firecracker agent {agent}: {status} {reason}"
         )),
+    }
+}
+
+/// Why an agent got no answer to a request.
+enum Unsent {
+    Unmet(Unmet),
+    Failed(anyhow::Error),
+}
+
+/// No connection to the agent was made, so nothing was sent and the request can go again.
+struct Unmet {
+    error: anyhow::Error,
+    /// The certificate it proved before was forgotten: the agent serves another, as one that
+    /// restarted does, or refused the connection.
+    forgotten: bool,
+}
+
+impl Unmet {
+    fn unproven(error: anyhow::Error) -> Unsent {
+        Unsent::Unmet(Self {
+            error,
+            forgotten: false,
+        })
+    }
+
+    /// An agent that does not answer in time is not met again: its node is likely gone.
+    fn refused(error: reqwest::Error) -> Unsent {
+        match error.is_timeout() {
+            true => Unsent::Failed(error.into()),
+            false => Unsent::Unmet(Self {
+                error: error.into(),
+                forgotten: true,
+            }),
+        }
+    }
+}
+
+impl From<Unsent> for anyhow::Error {
+    fn from(unsent: Unsent) -> Self {
+        match unsent {
+            Unsent::Unmet(unmet) => unmet.error,
+            Unsent::Failed(error) => error,
+        }
     }
 }
 

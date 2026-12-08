@@ -17,7 +17,7 @@ use super::{
 };
 use crate::control_plane::published_keys::{KeySource, PublishedKeys};
 
-const NAMESPACE: &str = "actors";
+pub(crate) const NAMESPACE: &str = "actors";
 const KEY_ID: &str = "cluster-key";
 
 #[tokio::test]
@@ -112,13 +112,13 @@ async fn a_token_arriving_before_the_clusters_keys_has_them_fetched() -> Result<
 }
 
 /// A cluster's signing key and the key set it publishes.
-struct Cluster {
+pub(crate) struct Cluster {
     signing: EncodingKey,
     keys: String,
 }
 
 impl Cluster {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let pkcs8 =
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())?;
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref())?;
@@ -133,13 +133,13 @@ impl Cluster {
         })
     }
 
-    fn tokens(&self) -> Result<ClusterTokens> {
+    pub(crate) fn tokens(&self) -> Result<ClusterTokens> {
         let verifier = ClusterTokenVerifier::new(&self.keys)?;
         Ok(ClusterTokens(PublishedKeys::fixed(verifier)))
     }
 
     /// The token the cluster gives the agent's audience for a pod of this name and UID.
-    fn pod_token(&self, name: &str, uid: &str) -> Result<String> {
+    pub(crate) fn pod_token(&self, name: &str, uid: &str) -> Result<String> {
         let claims = json!({
             "aud": [TOKEN_AUDIENCE],
             "exp": unix_seconds() + 600,
