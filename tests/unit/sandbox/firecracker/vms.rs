@@ -102,8 +102,6 @@ fn config() -> AgentConfig {
         pod_ip: "10.0.0.7".into(),
         directory: "/var/lib/fc-agent".into(),
         memory_mib: 16384,
-        memory_overcommit: 1.0,
-        memory_reserve_mib: 0,
         slots: 4,
         restore_concurrency: 1,
         warm_vmms: 0,
@@ -293,63 +291,21 @@ async fn the_inventory_reports_what_each_vm_holds() -> Result<()> {
     Ok(())
 }
 
-async fn sized(
-    memory_mib: u64,
-    memory_overcommit: f64,
-    memory_reserve_mib: u64,
-) -> Result<Arc<Vms>> {
+#[tokio::test]
+async fn a_node_takes_vms_up_to_its_memory_at_their_full_size() -> Result<()> {
     let config = AgentConfig {
-        memory_mib,
-        memory_overcommit,
-        memory_reserve_mib,
+        memory_mib: 768,
         ..config()
     };
-    Ok(Vms::new(
-        Arc::new(config),
-        Telemetry::connect(None, "node-a").await?,
-    ))
-}
-
-#[tokio::test]
-async fn an_overcommitted_node_takes_vms_beyond_its_pool() -> Result<()> {
-    let exact = sized(768, 1.0, 0).await?;
-    running(&exact, "do-actor-one")?;
-    running(&exact, "do-actor-two")?;
-    assert!(running(&exact, "do-actor-three").is_err());
-    assert_eq!(exact.inventory().memory_mib, 768);
-
-    let doubled = sized(768, 2.0, 0).await?;
-    for name in ["do-actor-one", "do-actor-two", "do-actor-three"] {
-        running(&doubled, name)?;
-    }
-    let inventory = doubled.inventory();
-    assert_eq!((inventory.memory_mib, inventory.pool_mib), (1536, 768));
-    assert_eq!(inventory.free_mib(), 384);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_node_whose_vms_hold_into_the_reserve_takes_no_vm_until_one_stops() -> Result<()> {
-    let vms = sized(768, 4.0, 256).await?;
-    let slot = running(&vms, "do-actor-one")?;
-    memory_of(&vms, "do-actor-one")?.give(512 << 20);
+    let vms = Vms::new(Arc::new(config), Telemetry::connect(None, "node-a").await?);
+    running(&vms, "do-actor-one")?;
     running(&vms, "do-actor-two")?;
-    assert!(!vms.inventory().short());
-
-    memory_of(&vms, "do-actor-two")?.give(2 << 20);
     let refused = running(&vms, "do-actor-three").err();
     assert_eq!(
         refused.map(|error| error.to_string()).as_deref(),
-        Some("the node's VM memory is nearly all held")
+        Some("the node's VM memory is full")
     );
-    assert!(vms.inventory().short());
     assert_eq!(vms.inventory().free_mib(), 0);
-    assert!(vms.reserve_build(vms.shape(&Default::default())).is_err());
-
-    assert_eq!(vms.retire("do-actor-one").await, Retired::Stopped);
-    assert!(exited(&vms, slot).await);
-    vms.reap().await;
-    running(&vms, "do-actor-three")?;
     Ok(())
 }
 

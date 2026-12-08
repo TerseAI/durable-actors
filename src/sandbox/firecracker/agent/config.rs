@@ -21,14 +21,8 @@ pub(super) struct AgentConfig {
     /// Local SSD: templates, jails and parked databases, which must share one filesystem for
     /// hard links and renames.
     pub directory: PathBuf,
-    /// The node's pool of guest memory.
+    /// Memory VMs may hold in all, counted at each VM's full size.
     pub memory_mib: u64,
-    /// How many times the pool VMs may hold in all, counted at each VM's full size: VMs hold
-    /// less than their size, so more than 1 fits more of them.
-    pub memory_overcommit: f64,
-    /// Guest memory kept free in the pool: while VMs really hold more than the rest, the agent
-    /// takes none. 0 keeps none.
-    pub memory_reserve_mib: u64,
     /// VM slots, each with its own network namespace.
     pub slots: u32,
     pub restore_concurrency: usize,
@@ -161,7 +155,6 @@ impl AgentConfig {
             set("FC_AGENT_GUEST_PAGES").as_deref(),
             set("FC_AGENT_HUGE_PAGES").as_deref(),
         )?;
-        let memory_mib = or("FC_AGENT_MEMORY_MIB", "16384").parse()?;
         Ok(Self {
             bind: or("FC_AGENT_BIND", "0.0.0.0:7200"),
             tickets: TicketConfig {
@@ -175,9 +168,7 @@ impl AgentConfig {
             node: var("FC_AGENT_NODE")?,
             pod_ip: var("FC_AGENT_POD_IP")?,
             directory: or("FC_AGENT_DIR", "/var/lib/fc-agent").into(),
-            memory_mib,
-            memory_overcommit: overcommit(&or("FC_AGENT_MEMORY_OVERCOMMIT", "1"))?,
-            memory_reserve_mib: reserve(&or("FC_AGENT_MEMORY_RESERVE_MIB", "0"), memory_mib)?,
+            memory_mib: or("FC_AGENT_MEMORY_MIB", "16384").parse()?,
             slots: slots(&or("FC_AGENT_SLOTS", "256"))?,
             restore_concurrency: or("FC_AGENT_RESTORE_CONCURRENCY", "128").parse()?,
             warm_vmms: or("FC_AGENT_WARM_VMMS", "128").parse()?,
@@ -226,11 +217,6 @@ impl AgentConfig {
                 Err(_) => None,
             },
         })
-    }
-
-    /// Memory VMs may hold in all, counted at each VM's full size.
-    pub fn reserved_mib(&self) -> u64 {
-        (self.memory_mib as f64 * self.memory_overcommit) as u64
     }
 
     pub fn templates(&self) -> PathBuf {
@@ -358,24 +344,6 @@ fn whole(name: &str, value: &str) -> Result<u64> {
         .parse()
         .with_context(|| format!("{name} must be a whole number"))?;
     Ok(value.into())
-}
-
-fn overcommit(ratio: &str) -> Result<f64> {
-    let ratio: f64 = ratio.parse()?;
-    anyhow::ensure!(
-        ratio.is_finite() && ratio >= 1.0,
-        "FC_AGENT_MEMORY_OVERCOMMIT must be 1 or more"
-    );
-    Ok(ratio)
-}
-
-fn reserve(reserve_mib: &str, memory_mib: u64) -> Result<u64> {
-    let reserve_mib = reserve_mib.parse()?;
-    anyhow::ensure!(
-        reserve_mib < memory_mib,
-        "FC_AGENT_MEMORY_RESERVE_MIB must be less than FC_AGENT_MEMORY_MIB"
-    );
-    Ok(reserve_mib)
 }
 
 /// Slot `n` is reached on ports `20000 + 2n` and `20001 + 2n`, which stay below the ports the

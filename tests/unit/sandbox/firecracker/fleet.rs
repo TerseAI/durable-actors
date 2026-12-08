@@ -22,22 +22,6 @@ fn an_inventory_without_held_memory_parses() -> serde_json::Result<()> {
 }
 
 #[test]
-fn an_agent_whose_vms_hold_into_its_reserve_gets_no_vm() {
-    let overcommitted = |held_mib| Inventory {
-        held_mib,
-        pool_mib: 1000,
-        reserve_mib: 200,
-        ..agent("node-a", 2000, 768)
-    };
-    let agents = HashMap::from([
-        ("a:7200".to_owned(), overcommitted(801)),
-        ("b:7200".to_owned(), overcommitted(800)),
-    ]);
-    assert_eq!(order(&agents, None, 384), ["b:7200"]);
-    assert!(!agent("node-c", 1000, 1000).short());
-}
-
-#[test]
 fn a_draining_or_leaving_agent_gets_no_vm_but_stays_in_the_fleet() {
     let draining = Inventory {
         draining: true,

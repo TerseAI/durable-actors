@@ -42,37 +42,6 @@ fn doubles_the_nodes_at_three_quarters_used() {
     assert_eq!(fleet.step(LIMITS, Duration::ZERO), Step::Hold);
 }
 
-fn overcommitted(node: &str, used_mib: u64, held_mib: u64) -> (String, Inventory) {
-    let (address, inventory) = agent(node, used_mib, 3);
-    let inventory = Inventory {
-        memory_mib: 2000,
-        held_mib,
-        pool_mib: 1000,
-        reserve_mib: 200,
-        ..inventory
-    };
-    (address, inventory)
-}
-
-#[test]
-fn an_overcommitted_fleet_grows_on_what_its_vms_really_hold() {
-    let reserved = [overcommitted("a", 1500, 300), overcommitted("b", 1500, 300)];
-    assert_eq!(
-        observed(reserved, 2).step(LIMITS, Duration::ZERO),
-        Step::Grow(4)
-    );
-    let held = [overcommitted("a", 800, 600), overcommitted("b", 800, 600)];
-    assert_eq!(
-        observed(held, 2).step(LIMITS, Duration::ZERO),
-        Step::Grow(4)
-    );
-    let neither = [overcommitted("a", 800, 500), overcommitted("b", 800, 500)];
-    assert_eq!(
-        observed(neither, 2).step(LIMITS, Duration::ZERO),
-        Step::Hold
-    );
-}
-
 #[test]
 fn does_not_grow_again_while_nodes_boot() {
     let fleet = observed([agent("a", 900, 3), agent("b", 900, 3)], 4);

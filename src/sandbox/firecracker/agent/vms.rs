@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use futures_util::future::join_all;
 use serde_json::json;
 use tokio::{process::Child, sync::Semaphore};
@@ -35,7 +35,7 @@ use crate::{
     sandbox::{
         SpareHandle,
         firecracker::{
-            api::{CreateVm, Inventory, short},
+            api::{CreateVm, Inventory},
             shape::{VmShape, executor_memory_max_bytes},
         },
     },
@@ -191,11 +191,9 @@ impl Vms {
         let vm_held_mib = held_mib(&state.vms);
         Inventory {
             node: self.config.node.clone(),
-            memory_mib: self.config.reserved_mib(),
+            memory_mib: self.config.memory_mib,
             used_mib: state.used_mib,
             held_mib: vm_held_mib.values().sum(),
-            pool_mib: self.config.memory_mib,
-            reserve_mib: self.config.memory_reserve_mib,
             vm_held_mib,
             vms: state.vms.keys().cloned().collect(),
             draining: state.draining,
@@ -447,8 +445,8 @@ impl Vms {
                 .vms
                 .insert(format!("{}~retired-{}", request.name, old.slot), old);
         }
-        if let Some(full) = self.full(&state, shape) {
-            return Err(CreateError::Unavailable(full));
+        if self.full(&state, shape) {
+            return Err(CreateError::Unavailable("the node's VM memory is full"));
         }
         if self.disk_short() {
             return Err(CreateError::Unavailable("the node's disk is nearly full"));
@@ -484,17 +482,9 @@ impl Vms {
         Ok((slot, warm))
     }
 
-    /// Why the node has no memory for a VM of `shape`, if it has none: VMs' full sizes add up to
-    /// all it gives, or VMs really hold so much of its pool that less than the reserve is free.
-    fn full(&self, state: &State, shape: VmShape) -> Option<&'static str> {
-        let held: u64 = state.vms.values().map(|vm| vm.memory.held_mib()).sum();
-        if state.used_mib + u64::from(shape.memory_mib) > self.config.reserved_mib() {
-            Some("the node's VM memory is full")
-        } else if short(self.config.memory_mib, self.config.memory_reserve_mib, held) {
-            Some("the node's VM memory is nearly all held")
-        } else {
-            None
-        }
+    /// Whether VMs' full sizes leave no room for one of `shape`.
+    fn full(&self, state: &State, shape: VmShape) -> bool {
+        state.used_mib + u64::from(shape.memory_mib) > self.config.memory_mib
     }
 
     /// Whether less of the node's disk is free than code builds and new VMs leave: VMs' scratch
@@ -511,9 +501,7 @@ impl Vms {
     fn reserve_build(&self, shape: VmShape) -> Result<BuildMemory<'_>> {
         let mib = u64::from(shape.memory_mib);
         let mut state = self.state.lock().unwrap();
-        if let Some(full) = self.full(&state, shape) {
-            bail!(full);
-        }
+        ensure!(!self.full(&state, shape), "the node's VM memory is full");
         state.used_mib += mib;
         Ok(BuildMemory {
             state: &self.state,
