@@ -1145,7 +1145,7 @@ components:
                 application/json:
                     schema: { $ref: "#/components/schemas/Error" }
         Unavailable:
-            description: Temporarily unavailable. The code is unavailable, or actor_start_failed when the hosts started for the actor did not become ready and the call did not run. Retry shortly.
+            description: Temporarily unavailable (unavailable).
             content:
                 application/json:
                     schema: { $ref: "#/components/schemas/Error" }

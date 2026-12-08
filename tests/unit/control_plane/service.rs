@@ -780,9 +780,8 @@ async fn an_actor_on_replaced_code_keeps_its_host_until_that_host_retires() -> R
     Ok(())
 }
 
-/// Fails every host it starts and ends its lease, as the pool does once the host's sandbox stops.
+/// Fails every host it starts.
 struct FailingProvisioner {
-    ownerships: Arc<Ownerships>,
     failure: fn() -> anyhow::Error,
     hosts: std::sync::atomic::AtomicUsize,
 }
@@ -805,16 +804,12 @@ impl HostProvisioner for FailingProvisioner {
         &self,
         _spec: &HostLaunchSpec,
         _region: &str,
-        actor: &ActorKey,
-        claim: &crate::ownership::ActorClaim,
+        _actor: &ActorKey,
+        _claim: &crate::ownership::ActorClaim,
         _node: Option<&str>,
         _: Option<&crate::sandbox::assignment::InitialOperation>,
     ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
         self.hosts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let lease = &claim.record.lease;
-        self.ownerships
-            .release(actor, &lease.id, &lease.session_id, None)
-            .await?;
         Err((self.failure)())
     }
 
@@ -870,7 +865,6 @@ async fn a_request_starts_few_hosts_for_an_actor_whose_hosts_fail() -> Result<()
             actor_id: "one".into(),
         };
         let provisioner = Arc::new(FailingProvisioner {
-            ownerships: placements.ownerships.clone(),
             failure,
             hosts: Default::default(),
         });
@@ -889,7 +883,7 @@ async fn a_request_starts_few_hosts_for_an_actor_whose_hosts_fail() -> Result<()
             .context("an actor whose hosts fail must not be routed")?;
         assert!(failed.is::<ActorStartFailed>());
         let reply = crate::control_plane::public_api::ApiError::routing(failed).into_outcome();
-        assert_eq!(reply["code"], "actor_start_failed");
+        assert_eq!(reply["code"], "unavailable");
         assert_eq!(
             provisioner.hosts.load(std::sync::atomic::Ordering::SeqCst),
             hosts

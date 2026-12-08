@@ -786,7 +786,6 @@ impl ControlPlaneService {
                     }
                     tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
                 }
-                // The failed host's claim stays pending until its lease ends; the next host starts then.
                 Err(error) if error.is::<HostFailed>() => failed.add(actor, error, deadline)?,
                 result => return result,
             }
@@ -977,6 +976,11 @@ impl ControlPlaneService {
                 return Err(error);
             }
             Err(error) if error.is::<AssignmentOutcomeUnknown>() => return Err(error),
+            Err(error) if crate::sandbox::assignment::worth_another_sandbox(&error) => {
+                // The sandbox ran nothing and is retired, so the next host need not wait out its lease.
+                self.release_claim(&claim).await;
+                return Err(error.context(HostFailed));
+            }
             Err(error) => return Err(error.context(HostFailed)),
         };
         ensure!(
