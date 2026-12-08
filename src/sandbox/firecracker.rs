@@ -214,23 +214,29 @@ impl Fleet {
             .await
             .map_err(|error| Placement::Unavailable(error.into()))?;
         let status = response.status();
-        if matches!(
-            status,
-            reqwest::StatusCode::SERVICE_UNAVAILABLE | reqwest::StatusCode::INTERNAL_SERVER_ERROR
-        ) {
-            let reason = response.text().await.unwrap_or_default();
-            return Err(Placement::Unavailable(anyhow::anyhow!(reason)));
-        }
         if !status.is_success() {
             let reason = response.text().await.unwrap_or_default();
-            return Err(Placement::Failed(anyhow::anyhow!(
-                "Firecracker agent {agent}: {status} {reason}"
-            )));
+            return Err(declined(agent, status, reason));
         }
         response
             .json()
             .await
             .map_err(|error| Placement::Failed(error.into()))
+    }
+}
+
+/// Why an agent that answered `status` started no VM: 503 says it is full or draining.
+fn declined(agent: &str, status: reqwest::StatusCode, reason: String) -> Placement {
+    match status {
+        reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+            Placement::Unavailable(anyhow::Error::new(super::NoCapacity).context(reason))
+        }
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR => {
+            Placement::Unavailable(anyhow::anyhow!(reason))
+        }
+        _ => Placement::Failed(anyhow::anyhow!(
+            "Firecracker agent {agent}: {status} {reason}"
+        )),
     }
 }
 
@@ -255,7 +261,8 @@ impl SandboxCluster for Arc<Fleet> {
             code: placement.code.clone(),
             secrets: placement.secrets.clone(),
         };
-        let mut last = anyhow::anyhow!("no Firecracker agent has room for the VM");
+        let mut last = anyhow::Error::new(super::NoCapacity)
+            .context("no Firecracker agent has room for the VM");
         for agent in self
             .candidates(placement.node.as_deref(), memory_mib)
             .await?

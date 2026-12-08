@@ -48,6 +48,18 @@ fn full_agents_are_skipped_and_the_emptiest_leads() {
 }
 
 #[test]
+fn only_an_agent_without_room_reports_no_capacity() {
+    use reqwest::StatusCode;
+    let no_capacity = |status| match declined("a:7200", status, "full".into()) {
+        Placement::Unavailable(error) => Some(error.is::<crate::sandbox::NoCapacity>()),
+        Placement::Failed(_) => None,
+    };
+    assert_eq!(no_capacity(StatusCode::SERVICE_UNAVAILABLE), Some(true));
+    assert_eq!(no_capacity(StatusCode::INTERNAL_SERVER_ERROR), Some(false));
+    assert_eq!(no_capacity(StatusCode::CONFLICT), None);
+}
+
+#[test]
 fn a_vm_request_carries_a_projects_secrets_and_does_not_show_their_values() -> Result<()> {
     let mut request = CreateVm {
         name: "do-actor-one".into(),

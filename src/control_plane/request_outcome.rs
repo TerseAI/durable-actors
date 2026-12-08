@@ -37,6 +37,7 @@ impl Fault {
             | "unavailable"
             | "secrets_unavailable"
             | "actor_start_failed"
+            | "capacity_unavailable"
             | "outcome_unknown"
             | "host_unavailable"
             | "host_unauthenticated"

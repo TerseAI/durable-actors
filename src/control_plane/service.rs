@@ -24,7 +24,7 @@ use crate::{
     placement::{ObjectPlacement, ObjectPlacementStore},
     platform_events::{NoPlatformEvents, PlatformEvents, deployments::DeploymentEvent},
     sandbox::{
-        EnsureHostRequest, HostSandboxRuntimeConfig, HostTermination, SandboxProvider,
+        EnsureHostRequest, HostSandboxRuntimeConfig, HostTermination, NoCapacity, SandboxProvider,
         SandboxRetired, TerminateHostsRequest,
     },
 };
@@ -767,6 +767,9 @@ impl ControlPlaneService {
                 }
                 // The failed host's claim stays pending until its lease ends; the next host starts then.
                 Err(error) if error.is::<HostFailed>() => failed.add(actor, error, deadline)?,
+                Err(error) if error.is::<NoCapacity>() => {
+                    wait_for_capacity(actor, error, deadline).await?
+                }
                 result => return result,
             }
         }
@@ -1237,6 +1240,32 @@ impl std::fmt::Display for ActorStartFailed {
 }
 
 impl std::error::Error for ActorStartFailed {}
+
+/// How long a request that found no room waits before asking again. Providers look for room
+/// again about this often, so asking sooner finds none.
+const CAPACITY_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Waits out one interval, or fails the request, reporting once, when no time is left for
+/// another try. A try that finds no room starts no host.
+async fn wait_for_capacity(
+    actor: &ActorKey,
+    error: anyhow::Error,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    if tokio::time::Instant::now() + CAPACITY_RETRY_INTERVAL >= deadline {
+        warn!(
+            event = "sandbox_capacity_unavailable",
+            project_id = %actor.project_id,
+            actor_name = %actor.actor_name,
+            actor_id = %actor.actor_id,
+            error = %format!("{error:#}"),
+            "no sandbox had room for the actor in time"
+        );
+        return Err(error);
+    }
+    tokio::time::sleep(CAPACITY_RETRY_INTERVAL).await;
+    Ok(())
+}
 
 /// Provisioning failed before any host received the claim, so the claim can be given back.
 #[derive(Debug)]
@@ -1760,8 +1789,9 @@ impl SandboxHostProvisioner {
                 if let Some(pool) = &self.pool {
                     let _ = pool.failed(request.host_id.as_str()).await;
                 }
-                // Reported where the read failed; no host received the claim.
-                if error.is::<SecretsUnavailable>() {
+                // Reported where the read failed, or by the request once it stops waiting for
+                // room; no host received the claim.
+                if error.is::<SecretsUnavailable>() || error.is::<NoCapacity>() {
                     return Err(error.context(Unassigned));
                 }
                 warn!(

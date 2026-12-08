@@ -1031,6 +1031,120 @@ async fn a_request_starts_few_hosts_for_an_actor_whose_hosts_fail() -> Result<()
     Ok(())
 }
 
+/// Finds no room for a host until it has been asked `full` times.
+struct FullProvisioner {
+    full: usize,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl HostProvisioner for FullProvisioner {
+    async fn prepare_deployment(
+        &self,
+        source: &HostLaunchSpec,
+        _previous: Option<&HostLaunchSpec>,
+        _region: &str,
+    ) -> Result<(
+        HostLaunchSpec,
+        Option<crate::control_plane::contracts::PublicActorContract>,
+    )> {
+        Ok((source.clone(), None))
+    }
+
+    async fn ensure_actor_host(
+        &self,
+        _spec: &HostLaunchSpec,
+        _region: &str,
+        _actor: &ActorKey,
+        claim: &crate::ownership::ActorClaim,
+        _node: Option<&str>,
+        _: Option<&crate::sandbox::assignment::InitialOperation>,
+    ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
+        let asked = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if asked < self.full {
+            return Err(anyhow::Error::new(NoCapacity).context(Unassigned));
+        }
+        Ok((
+            crate::ownership::testing::ready_lease(claim, "https://host.example.com"),
+            claim.record.epoch,
+            None,
+        ))
+    }
+
+    async fn terminate_hosts(
+        &self,
+        _spec: &HostLaunchSpec,
+        _regions: &[String],
+    ) -> Result<HostTermination> {
+        unreachable!()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_waits_for_room_until_its_deadline() -> Result<()> {
+    let soon = MAX_HOSTS_PER_REQUEST as usize + 2;
+    for full in [soon, usize::MAX] {
+        let issuer = test_issuer()?;
+        let auth = ActorJwtVerifier::for_scope(
+            issuer.verifier_keys_json()?,
+            "issuer",
+            "invocation",
+            ActorTokenPurpose::Invocation,
+            Duration::from_secs(60),
+        )?;
+        let registry = Arc::new(LocalAdminRegistry::default());
+        registry
+            .register_test_deployment(&HostLaunchSpec {
+                image_policy: Default::default(),
+                organization_id: "org-test".into(),
+                sandboxes: Default::default(),
+                project_id: "default".into(),
+                source: None,
+                code_snapshot: None,
+                image_ref: "image".into(),
+                working_directory: "/app".into(),
+                actor_entrypoint: None,
+                secret_refs: vec![],
+            })
+            .await?;
+        let actor = ActorKey {
+            project_id: "default".into(),
+            actor_name: "Counter".into(),
+            actor_id: "one".into(),
+        };
+        let provisioner = Arc::new(FullProvisioner {
+            full,
+            asked: Default::default(),
+        });
+        let service = ControlPlaneService::new(
+            TestOwnership::default().ownerships,
+            auth,
+            registry,
+            issuer,
+            provisioner.clone(),
+        );
+
+        let started = tokio::time::Instant::now();
+        let routed = service
+            .route_actor_when_ready(&actor, "north-america-east", None, None, None)
+            .await;
+        let asked = provisioner.asked.load(std::sync::atomic::Ordering::SeqCst);
+        if full == soon {
+            routed?;
+            assert_eq!(asked, soon + 1);
+            assert_eq!(started.elapsed(), CAPACITY_RETRY_INTERVAL * soon as u32);
+            continue;
+        }
+        let failed = routed.err().context("a full platform must not route")?;
+        assert!(failed.is::<NoCapacity>());
+        let reply = crate::control_plane::public_api::ApiError::routing(failed).into_outcome();
+        assert_eq!(reply["code"], "capacity_unavailable");
+        assert!(asked > soon);
+        assert!(started.elapsed() < crate::control_plane::CONTROL_PLANE_REQUEST_TIMEOUT);
+    }
+    Ok(())
+}
+
 struct FakeRoutingProvisioner {
     failed_regions: Vec<&'static str>,
     calls: Mutex<Vec<String>>,

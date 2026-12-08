@@ -273,6 +273,18 @@ impl std::fmt::Display for SandboxRetired {
 
 impl std::error::Error for SandboxRetired {}
 
+/// No node had room for the actor's sandbox, so none was started.
+#[derive(Debug)]
+pub(crate) struct NoCapacity;
+
+impl std::fmt::Display for NoCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the platform is at capacity; retry shortly")
+    }
+}
+
+impl std::error::Error for NoCapacity {}
+
 #[async_trait]
 pub trait SandboxProvider: Send + Sync {
     async fn prewarm_spares(&self, _spares: &[SpareHandle]) {}
