@@ -233,7 +233,7 @@ impl SparePool {
              WHERE name = $1 AND host_id = $3 AND host_config_key = $4 AND status = 'claimed' AND expires_at > clock_timestamp()",
             &[&spare.name, &serde_json::to_string(spare)?, &host, &config_key],
         ).await?;
-        ensure!(updated == 1, "actor sandbox claim expired or was retired");
+        ensure!(updated == 1, super::SandboxRetired);
         Ok(())
     }
 

@@ -234,6 +234,18 @@ impl std::fmt::Display for HostNotReady {
 
 impl std::error::Error for HostNotReady {}
 
+/// The pool stopped tracking a sandbox as claimed before its host reported ready.
+#[derive(Debug)]
+pub(crate) struct SandboxRetired;
+
+impl std::fmt::Display for SandboxRetired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("actor sandbox claim expired or was retired")
+    }
+}
+
+impl std::error::Error for SandboxRetired {}
+
 #[async_trait]
 pub trait SandboxProvider: Send + Sync {
     async fn prewarm_spares(&self, _spares: &[SpareHandle]) {}
