@@ -256,7 +256,7 @@ async fn archived_sqlite_parent_and_rapid_tail_restore_together() -> Result<()> 
     let restored = SqliteCapture::restore(
         CaptureDirectory::temporary()?,
         replication,
-        &files,
+        files,
         txid,
         None,
         false,
@@ -507,13 +507,13 @@ async fn store_base(
             crate::litestream::apply::apply(
                 &path,
                 Some(previous.name.txid),
-                &restored.files,
+                restored.files.clone(),
                 restored.txid,
             )?;
         }
         None => {
             replication
-                .restore(&restored.files, &path, restored.txid)
+                .restore(restored.files.clone(), &path, restored.txid)
                 .await?
         }
     }
@@ -678,7 +678,7 @@ async fn downloads_the_base_while_reading_the_history_after_it() -> Result<()> {
         replication.as_ref(),
         directory.path(),
         Some(base),
-        &restored.sqlite.files,
+        restored.sqlite.files.clone(),
         restored.sqlite.txid,
     )
     .await?;

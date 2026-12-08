@@ -333,14 +333,14 @@ async fn use_prepared(
 
 async fn finish(
     database: &Path,
-    restored: crate::bucket::RestoredSqlite,
+    mut restored: crate::bucket::RestoredSqlite,
     wait_ms: f64,
 ) -> Result<Restored> {
     restore_database(
         &crate::litestream::EmbeddedRestore,
         database,
         restored.base.as_ref(),
-        &restored.sqlite.files,
+        std::mem::take(&mut restored.sqlite.files),
         restored.sqlite.txid,
     )
     .await?;

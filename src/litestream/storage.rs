@@ -137,7 +137,7 @@ impl SqliteCapture {
     pub(crate) async fn restore(
         directory: CaptureDirectory,
         replication: Arc<dyn Replicator>,
-        files: &[LtxFile],
+        files: Vec<LtxFile>,
         txid: u64,
         full_snapshots: Option<Duration>,
         resume: bool,
@@ -459,7 +459,7 @@ pub(crate) async fn restored_fields(
     files: &[LtxFile],
     txid: u64,
 ) -> Result<serde_json::Value> {
-    restore_database(restore, directory.path(), base, files, txid).await?;
+    restore_database(restore, directory.path(), base, files.to_vec(), txid).await?;
     tokio::task::spawn_blocking(move || {
         let db = rusqlite::Connection::open(directory.path().join("actor.sqlite"))?;
         read_fields(&db)
@@ -471,7 +471,7 @@ pub(crate) async fn restore_database(
     restore: &dyn DatabaseRestore,
     directory: &Path,
     base: Option<&SqliteBase>,
-    files: &[LtxFile],
+    files: Vec<LtxFile>,
     txid: u64,
 ) -> Result<()> {
     let path = directory.join("actor.sqlite");
@@ -490,7 +490,7 @@ pub(crate) fn restoring(directory: &Path) -> PathBuf {
 /// and moves it to `path`.
 async fn restore_onto_base(
     base: &SqliteBase,
-    files: &[LtxFile],
+    files: Vec<LtxFile>,
     partial: PathBuf,
     path: &Path,
     txid: u64,
@@ -504,9 +504,9 @@ async fn restore_onto_base(
         base.download_to(&partial).await?;
     }
     let download_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let (files, path, base_txid) = (files.to_vec(), path.to_owned(), base.name.txid);
+    let (path, base_txid) = (path.to_owned(), base.name.txid);
     let applied = tokio::task::spawn_blocking(move || {
-        let applied = super::apply::apply(&partial, Some(base_txid), &files, txid)?;
+        let applied = super::apply::apply(&partial, Some(base_txid), files, txid)?;
         std::fs::rename(&partial, &path)?;
         anyhow::Ok(applied)
     })

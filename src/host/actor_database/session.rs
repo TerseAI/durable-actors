@@ -508,7 +508,7 @@ impl DatabaseSession {
         let capture = SqliteCapture::restore(
             emptied(slot.as_deref()).await?,
             self.replication.clone(),
-            &restored.sqlite.files,
+            restored.sqlite.files,
             restored.sqlite.txid,
             full_snapshots,
             resume,
