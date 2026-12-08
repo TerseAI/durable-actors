@@ -1,6 +1,7 @@
-//! Sizes the Firecracker node pool to the VM memory in use. At three quarters used it doubles the
-//! nodes; when one fewer would stay mostly empty for a while, it drains the emptiest node and gives
-//! it up once its VMs are gone.
+//! Sizes the Firecracker node pool to the VM memory in use: the larger, on each node, of what its
+//! VMs hold at their full size and what they really hold of its pool. At three quarters used it
+//! doubles the nodes; when one fewer would stay mostly empty for a while, it drains the emptiest
+//! node and gives it up once its VMs are gone.
 
 use std::{
     collections::HashMap,
@@ -178,7 +179,8 @@ fn report(observed: &Observed, step: &Step) {
         wanted_nodes = step.nodes().unwrap_or(observed.replicas),
         memory_mib,
         used_mib,
-        utilization = used_mib as f64 / memory_mib.max(1) as f64,
+        held_mib = observed.held_mib(),
+        utilization = observed.load_mib() as f64 / memory_mib.max(1) as f64,
         action = step.action(),
     );
 }
@@ -225,13 +227,13 @@ impl Observed {
             && self.booting() == 0
             && self.replicas > limits.min_nodes
             && self.serving().count() > 1
-            && self.used_mib() * 100 < one_fewer_mib * LOW_BELOW_PERCENT
+            && self.load_mib() * 100 < one_fewer_mib * LOW_BELOW_PERCENT
     }
 
     /// Counts booting nodes as capacity, so one burst doubles the nodes once.
     fn grown(&self, limits: Limits) -> Option<u32> {
         let expected_mib = self.serving_mib() + self.node_mib() * u64::from(self.booting());
-        let full = expected_mib > 0 && self.used_mib() * 100 >= expected_mib * GROW_AT_PERCENT;
+        let full = expected_mib > 0 && self.load_mib() * 100 >= expected_mib * GROW_AT_PERCENT;
         let wanted = match full {
             true => self.replicas + self.serving().count() as u32,
             false => self.replicas,
@@ -282,6 +284,14 @@ impl Observed {
 
     fn used_mib(&self) -> u64 {
         self.agents.values().map(|agent| agent.used_mib).sum()
+    }
+
+    fn held_mib(&self) -> u64 {
+        self.agents.values().map(|agent| agent.held_mib).sum()
+    }
+
+    fn load_mib(&self) -> u64 {
+        self.agents.values().map(Inventory::load_mib).sum()
     }
 }
 

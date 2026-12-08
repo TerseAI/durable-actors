@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use futures_util::future::join_all;
 use serde_json::json;
 use tokio::{process::Child, sync::Semaphore};
@@ -34,7 +34,7 @@ use crate::{
     sandbox::{
         SpareHandle,
         firecracker::{
-            api::{CreateVm, Inventory},
+            api::{CreateVm, Inventory, short},
             shape::{VmShape, executor_memory_max_bytes},
         },
     },
@@ -179,9 +179,11 @@ impl Vms {
         let vm_held_mib = held_mib(&state.vms);
         Inventory {
             node: self.config.node.clone(),
-            memory_mib: self.config.memory_mib,
+            memory_mib: self.config.reserved_mib(),
             used_mib: state.used_mib,
             held_mib: vm_held_mib.values().sum(),
+            pool_mib: self.config.memory_mib,
+            reserve_mib: self.config.memory_reserve_mib,
             vm_held_mib,
             vms: state.vms.keys().cloned().collect(),
             draining: state.draining,
@@ -432,8 +434,8 @@ impl Vms {
                 .vms
                 .insert(format!("{}~retired-{}", request.name, old.slot), old);
         }
-        if state.used_mib + u64::from(shape.memory_mib) > self.config.memory_mib {
-            return Err(CreateError::Unavailable("the node's VM memory is full"));
+        if let Some(full) = self.full(&state, shape) {
+            return Err(CreateError::Unavailable(full));
         }
         let warm = state.warm.pop_front();
         let slot = match &warm {
@@ -466,16 +468,28 @@ impl Vms {
         Ok((slot, warm))
     }
 
+    /// Why the node has no memory for a VM of `shape`, if it has none: VMs' full sizes add up to
+    /// all it gives, or VMs really hold so much of its pool that less than the reserve is free.
+    fn full(&self, state: &State, shape: VmShape) -> Option<&'static str> {
+        let held: u64 = state.vms.values().map(|vm| vm.memory.held_mib()).sum();
+        if state.used_mib + u64::from(shape.memory_mib) > self.config.reserved_mib() {
+            Some("the node's VM memory is full")
+        } else if short(self.config.memory_mib, self.config.memory_reserve_mib, held) {
+            Some("the node's VM memory is nearly all held")
+        } else {
+            None
+        }
+    }
+
     /// Counts a VM that builds a template or a snapshot against the node's memory until the
     /// build ends: it draws on the pool the actors' VMs do. A new size's first VM needs none for
     /// its template, which is built and gone before the VM takes the memory it reserved.
     fn reserve_build(&self, shape: VmShape) -> Result<BuildMemory<'_>> {
         let mib = u64::from(shape.memory_mib);
         let mut state = self.state.lock().unwrap();
-        ensure!(
-            state.used_mib + mib <= self.config.memory_mib,
-            "the node's VM memory is full"
-        );
+        if let Some(full) = self.full(&state, shape) {
+            bail!(full);
+        }
         state.used_mib += mib;
         Ok(BuildMemory {
             state: &self.state,

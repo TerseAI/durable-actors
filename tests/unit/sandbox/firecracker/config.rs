@@ -33,6 +33,30 @@ fn the_guest_pages_setting_overrides_the_older_one() -> Result<()> {
 }
 
 #[test]
+fn memory_is_overcommitted_by_one_or_more() -> Result<()> {
+    assert_eq!(overcommit("1")?, 1.0);
+    assert_eq!(overcommit("2.5")?, 2.5);
+    assert!(overcommit("0.5").is_err());
+    assert!(overcommit("inf").is_err());
+    Ok(())
+}
+
+#[test]
+fn the_reserve_is_less_than_the_pool() -> Result<()> {
+    assert_eq!(reserve("0", 1024)?, 0);
+    assert_eq!(reserve("1023", 1024)?, 1023);
+    assert!(reserve("1024", 1024).is_err());
+    Ok(())
+}
+
+#[test]
+fn slots_stay_within_the_ports_that_reach_them() -> Result<()> {
+    assert_eq!(slots("6383")?, 6383);
+    assert!(slots("6384").is_err());
+    Ok(())
+}
+
+#[test]
 fn only_huge_pages_load_a_whole_snapshot_unless_asked() {
     assert_eq!(GuestPages::Huge.preloads(), "1");
     assert_eq!(GuestPages::Small.preloads(), "0");
