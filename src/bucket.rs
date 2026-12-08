@@ -6,7 +6,7 @@ pub(crate) use rapid::manifests::{
     ArchiveManifests, ControlPlaneManifests, EpochListing, ManifestStore, MovingManifests,
     PostgresManifests,
 };
-pub(crate) use rapid::{Manifest as LogManifest, RAPID_OPERATION_TIMEOUT, RapidSnapshots};
+pub(crate) use rapid::{Manifest as LogManifest, RapidSnapshots};
 pub(crate) mod recovery;
 mod snapshots;
 #[cfg(test)]
