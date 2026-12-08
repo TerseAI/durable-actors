@@ -24,6 +24,8 @@ const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const FIRST_UID: u32 = 100_000;
 /// The port the guest's init answers on.
 const INIT_PORT: u32 = 9000;
+/// Bounds a whole exchange with the guest's init, so a guest that stops answering can be abandoned.
+const GUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 /// The port the guest's init streams the host's log lines to.
 pub(super) const LOG_PORT: u32 = 9001;
 
@@ -183,6 +185,12 @@ impl Jail {
 
     /// One request to the guest's init.
     pub async fn guest(&self, message: Value) -> Result<Value> {
+        tokio::time::timeout(GUEST_REPLY_TIMEOUT, self.ask_guest(message))
+            .await
+            .context("guest did not reply")?
+    }
+
+    async fn ask_guest(&self, message: Value) -> Result<Value> {
         let mut reader = BufReader::new(UnixStream::connect(self.path("vsock")).await?);
         reader
             .get_mut()

@@ -93,8 +93,18 @@ pub(crate) async fn local_router(
 pub(crate) struct GuestSlotKeys(Arc<keys::HostTokens>);
 
 impl GuestSlotKeys {
-    pub(crate) fn set(&self, public_keys: &str) -> Result<()> {
-        let config = verifier_config(&mut |name| std::env::var(name).ok())?;
+    /// Takes the issuer settings from the host's assignment, which the VM's boot environment lacks.
+    pub(crate) fn set(
+        &self,
+        assignment: &std::collections::HashMap<String, String>,
+        public_keys: &str,
+    ) -> Result<()> {
+        let config = verifier_config(&mut |name| {
+            assignment
+                .get(name)
+                .cloned()
+                .or_else(|| std::env::var(name).ok())
+        })?;
         self.0
             .set(crate::control_plane::ActorJwtVerifier::for_scope(
                 public_keys,

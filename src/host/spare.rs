@@ -97,7 +97,7 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     let timings = HostStartupTimings::start();
     let configured = assigned_config(&assigned.environment, runtime).and_then(|config| {
         if let Some(keys) = &guest_keys {
-            keys.set(&config.invocation_auth.public_keys)?;
+            keys.set(&assigned.environment, &config.invocation_auth.public_keys)?;
         }
         Ok(config)
     });

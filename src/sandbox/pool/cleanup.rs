@@ -18,26 +18,36 @@ impl SparePool {
         )
         .await
         .context("sandbox inspection timed out")??;
-        let forgotten = self.store.0.connection().await?.query(
-            "DELETE FROM durable_actors_spares WHERE status IN ('ready', 'active') AND kind = $1 AND handle::json->>'resourceId' = ANY($2) \
-             RETURNING name, host_id, project_id, actor_name, actor_id",
+        let client = self.store.0.connection().await?;
+        let stopped = client.query(
+            "SELECT name, host_id, project_id, actor_name, actor_id FROM durable_actors_spares \
+             WHERE status IN ('ready', 'active') AND kind = $1 AND handle::json->>'resourceId' = ANY($2)",
             &[&self.config.kind.as_str(), &stopped],
         ).await?;
-        self.release_leases(&forgotten).await;
+        let released = self.release_leases(&stopped).await;
+        client.execute(
+            "DELETE FROM durable_actors_spares WHERE status IN ('ready', 'active') AND kind = $1 AND name = ANY($2)",
+            &[&self.config.kind.as_str(), &released],
+        ).await?;
         Ok(())
     }
 
     /// A stopped host cannot give up its lease, which keeps its actor from starting elsewhere
-    /// until the lease expires.
-    async fn release_leases(&self, forgotten: &[tokio_postgres::Row]) {
-        let Some(leases) = &self.abandoned_leases else {
-            return;
-        };
-        for (actor, host, session) in forgotten.iter().filter_map(assigned_host) {
-            if let Err(error) = leases.release(&actor, &host, &session).await {
+    /// until the lease expires. Returns the sandboxes to forget: a failed release keeps its
+    /// sandbox's record, so the next sweep tries again.
+    async fn release_leases(&self, stopped: &[tokio_postgres::Row]) -> Vec<String> {
+        let mut released = Vec::new();
+        for row in stopped {
+            if let (Some(leases), Some((actor, host, session))) =
+                (&self.abandoned_leases, assigned_host(row))
+                && let Err(error) = leases.release(&actor, &host, &session).await
+            {
                 warn!(error = %format!("{error:#}"), host = host.as_str(), "stopped host's lease not released");
+                continue;
             }
+            released.push(row.get("name"));
         }
+        released
     }
 }
 

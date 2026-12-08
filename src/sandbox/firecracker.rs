@@ -257,6 +257,7 @@ impl SandboxCluster for Arc<Fleet> {
                 Err(Placement::Unavailable(error)) => {
                     tracing::warn!(error = %format!("{error:#}"), agent, "Firecracker agent did not start the VM");
                     self.placed(&agent, memory_mib, true);
+                    self.retire_attempt(agent, vm.name.clone());
                     last = error;
                 }
                 Err(Placement::Failed(error)) => return Err(error),
@@ -326,6 +327,16 @@ fn stopped(
 }
 
 impl Fleet {
+    /// A create whose reply was lost may still have started the VM, which no handle would track.
+    fn retire_attempt(self: &Arc<Self>, agent: String, name: String) {
+        let fleet = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = fleet.delete_vm(&agent, &name).await {
+                tracing::warn!(error = %format!("{error:#}"), agent, "Firecracker VM of a failed start left to its agent");
+            }
+        });
+    }
+
     async fn delete_vm(&self, agent: &str, name: &str) -> Result<()> {
         let response = self
             .http
