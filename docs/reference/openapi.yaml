@@ -607,7 +607,7 @@ paths:
             operationId: queryActorData
             tags: [Observability]
             summary: Run read-only SQL on an actor's database
-            description: Runs one read-only statement on the actor's live database, on its host, waking the actor if it sleeps. Returns up to 1,000 rows.
+            description: Runs one read-only statement on the actor's live database, on its host, waking the actor if it sleeps. Returns up to 1,000 rows. The actor must already exist; an unknown actor returns 404 and is not created.
             parameters:
                 - name: actorName
                   in: query
@@ -631,6 +631,7 @@ paths:
                             schema: { $ref: "#/components/schemas/ActorDataRows" }
                 "400": { $ref: "#/components/responses/InvalidRequest" }
                 "401": { $ref: "#/components/responses/Unauthenticated" }
+                "404": { $ref: "#/components/responses/NotFound" }
                 "500": { $ref: "#/components/responses/Internal" }
     /v1/projects/{project_id}/observe/data/export:
         parameters:
@@ -639,7 +640,7 @@ paths:
             operationId: exportActorData
             tags: [Observability]
             summary: Export an actor's database
-            description: The actor's host uploads a copy of its live SQLite database, waking the actor if it sleeps. Links last 15 minutes.
+            description: The actor's host uploads a copy of its live SQLite database, waking the actor if it sleeps. Links last 15 minutes. The actor must already exist; an unknown actor returns 404 and is not created.
             requestBody:
                 required: true
                 content:
@@ -667,6 +668,7 @@ paths:
                                     expiresInSeconds: { type: integer, minimum: 1 }
                 "400": { $ref: "#/components/responses/InvalidRequest" }
                 "401": { $ref: "#/components/responses/Unauthenticated" }
+                "404": { $ref: "#/components/responses/NotFound" }
                 "500": { $ref: "#/components/responses/Internal" }
     /v1/projects/{project_id}/observe/requests:
         parameters:

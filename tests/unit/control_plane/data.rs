@@ -2,6 +2,65 @@ use axum::{body::Body, http::Request};
 use tower::ServiceExt;
 
 use super::*;
+use crate::{
+    control_plane::{
+        ActorJwtVerifier, ActorTokenPurpose,
+        admin::LocalAdminRegistry,
+        service::tests::{UnavailableProvisioner, test_issuer},
+    },
+    ownership::testing::TestOwnership,
+    placement::ObjectPlacementStore,
+};
+
+fn counter() -> ActorKey {
+    ActorKey {
+        project_id: "default".into(),
+        actor_name: "Counter".into(),
+        actor_id: "never-created".into(),
+    }
+}
+
+fn service(placements: &TestOwnership) -> anyhow::Result<ControlPlaneService> {
+    let issuer = test_issuer()?;
+    Ok(ControlPlaneService::new(
+        placements.ownerships.clone(),
+        ActorJwtVerifier::for_scope(
+            issuer.verifier_keys_json()?,
+            "issuer",
+            "authority",
+            ActorTokenPurpose::ControlPlane,
+            Duration::from_secs(60),
+        )?,
+        Arc::new(LocalAdminRegistry::default()),
+        issuer,
+        Arc::new(UnavailableProvisioner),
+    ))
+}
+
+#[tokio::test]
+async fn an_unknown_actor_is_not_found_and_not_created() -> anyhow::Result<()> {
+    let placements = TestOwnership::default();
+    let router = local_router(service(&placements)?, None);
+    let query = Request::get(
+        "/v1/projects/default/observe/data/query?actorName=Counter&actorId=never-created&sql=select%201",
+    )
+    .body(Body::empty())?;
+    let export = Request::post("/v1/projects/default/observe/data/export")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"actorName":"Counter","actorId":"never-created"}"#,
+        ))?;
+    for request in [query, export] {
+        let response = router.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    let owner = placements
+        .ownerships
+        .get_owner(&counter().storage_key())
+        .await?;
+    assert!(owner.is_none());
+    Ok(())
+}
 
 #[tokio::test]
 async fn hosts_upload_locally_and_only_to_issued_names() -> anyhow::Result<()> {

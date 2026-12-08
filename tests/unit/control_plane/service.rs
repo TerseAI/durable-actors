@@ -22,7 +22,7 @@ fn test_lease(host: &HostId) -> HostLease {
     }
 }
 
-struct UnavailableProvisioner;
+pub(crate) struct UnavailableProvisioner;
 
 #[async_trait]
 impl HostProvisioner for UnavailableProvisioner {

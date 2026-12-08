@@ -469,6 +469,18 @@ impl ControlPlaneService {
             })
     }
 
+    /// Whether the actor has ever been activated, read without waking or creating it.
+    pub(super) async fn actor_exists(&self, actor: &ActorKey) -> Result<bool> {
+        if let Some(RouteEntry::Active(_)) = self.routes.get(actor).await {
+            return Ok(true);
+        }
+        Ok(self
+            .ownerships
+            .get_owner(&actor.storage_key())
+            .await?
+            .is_some())
+    }
+
     fn issue_actor_target(
         &self,
         actor: &ActorKey,
