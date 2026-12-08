@@ -50,6 +50,107 @@ pub(crate) fn declined_before_execution(status: reqwest::StatusCode) -> bool {
     )
 }
 
+/// The error for a `response` that declined the assignment, carrying the host's reason if it gave one.
+pub(crate) async fn declined(mut response: reqwest::Response) -> anyhow::Error {
+    let status = response.status();
+    let decline = read_decline(&mut response).await.unwrap_or_default();
+    anyhow::Error::new(decline).context(format!(
+        "spare declined the assignment before running it: {status}"
+    ))
+}
+
+async fn read_decline(response: &mut reqwest::Response) -> Option<AssignmentDecline> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        body.extend_from_slice(&chunk);
+        if body.len() > 2 * MAX_DECLINE_MESSAGE_BYTES {
+            return None;
+        }
+    }
+    let decline: AssignmentDecline = serde_json::from_slice(&body).ok()?;
+    Some(AssignmentDecline::new(decline.reason, &decline.message))
+}
+
+const MAX_DECLINE_MESSAGE_BYTES: usize = 4096;
+
+/// Why a host answered an assignment without starting its actor. The actor's caller is shown it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AssignmentDecline {
+    pub reason: DeclineReason,
+    pub message: String,
+}
+
+impl AssignmentDecline {
+    /// Only what the customer's own code said is passed on; any other reason has a fixed message,
+    /// so that nothing of the platform's reaches the caller.
+    pub(crate) fn new(reason: DeclineReason, detail: &str) -> Self {
+        let message = match reason {
+            DeclineReason::CodeLoadFailed => bounded(detail),
+            _ => reason.summary(),
+        };
+        Self {
+            reason,
+            message: message.into(),
+        }
+    }
+}
+
+impl Default for AssignmentDecline {
+    fn default() -> Self {
+        Self::new(DeclineReason::HostStartFailed, "")
+    }
+}
+
+impl std::fmt::Display for AssignmentDecline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.reason.as_str(), self.message)
+    }
+}
+
+impl std::error::Error for AssignmentDecline {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DeclineReason {
+    CodeLoadFailed,
+    InvalidAssignment,
+    AlreadyAssigned,
+    Unauthorized,
+    #[serde(other)]
+    HostStartFailed,
+}
+
+impl DeclineReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::CodeLoadFailed => "code_load_failed",
+            Self::InvalidAssignment => "invalid_assignment",
+            Self::AlreadyAssigned => "already_assigned",
+            Self::Unauthorized => "unauthorized",
+            Self::HostStartFailed => "host_start_failed",
+        }
+    }
+
+    fn summary(self) -> &'static str {
+        match self {
+            Self::CodeLoadFailed => "the actor's code did not load",
+            Self::InvalidAssignment => "the host found the assignment invalid",
+            Self::AlreadyAssigned => "the host already had an assignment",
+            Self::Unauthorized => "the host did not accept the assignment's credentials",
+            Self::HostStartFailed => "the host could not start the actor",
+        }
+    }
+}
+
+fn bounded(text: &str) -> &str {
+    let mut end = text.len().min(MAX_DECLINE_MESSAGE_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// Whether an assignment that failed may succeed in another sandbox: this one was retired or
 /// never answered. A sandbox that answered and declined, or any other failure, would repeat.
 pub(crate) fn worth_another_sandbox(error: &anyhow::Error) -> bool {

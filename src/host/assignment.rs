@@ -10,7 +10,9 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, oneshot};
 
 use super::process::HostReadiness;
-use crate::sandbox::assignment::{AssignmentRequest, InitialOperation, InitialRequest};
+use crate::sandbox::assignment::{
+    AssignmentDecline, AssignmentRequest, DeclineReason, InitialOperation, InitialRequest,
+};
 
 pub(super) struct Assignment {
     pub environment: HashMap<String, String>,
@@ -18,13 +20,24 @@ pub(super) struct Assignment {
     pub ready: oneshot::Sender<Readiness>,
 }
 
-pub(super) struct NotStarted;
-
-pub(super) type Readiness = Result<HostReadiness, NotStarted>;
+pub(super) type Readiness = Result<HostReadiness, AssignmentDecline>;
 
 pub(super) fn decline(readiness: Option<oneshot::Sender<Readiness>>) {
+    send_decline(readiness, AssignmentDecline::default());
+}
+
+/// Declines with what the customer's code said if `error` is its failure to load.
+pub(super) fn decline_for(readiness: Option<oneshot::Sender<Readiness>>, error: &anyhow::Error) {
+    let decline = match error.downcast_ref::<crate::actor::CodeLoadFailed>() {
+        Some(failed) => AssignmentDecline::new(DeclineReason::CodeLoadFailed, &failed.0),
+        None => AssignmentDecline::default(),
+    };
+    send_decline(readiness, decline);
+}
+
+fn send_decline(readiness: Option<oneshot::Sender<Readiness>>, decline: AssignmentDecline) {
     if let Some(readiness) = readiness {
-        let _ = readiness.send(Err(NotStarted));
+        let _ = readiness.send(Err(decline));
     }
 }
 
@@ -55,26 +68,27 @@ async fn assign(
     State(state): State<Arc<AssignmentState>>,
     headers: HeaderMap,
     Json(input): Json<AssignmentInput>,
-) -> Result<Json<HostReadiness>, StatusCode> {
-    let supplied = headers
-        .get("authorization")
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+) -> Result<Json<HostReadiness>, Declined> {
+    use DeclineReason::{AlreadyAssigned, HostStartFailed, InvalidAssignment, Unauthorized};
+    let unauthorized = || declined(StatusCode::UNAUTHORIZED, Unauthorized);
+    let supplied = headers.get("authorization").ok_or_else(unauthorized)?;
     if !bool::from(state.authorization.as_bytes().ct_eq(supplied.as_bytes())) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(unauthorized());
     }
     let (environment, operation) = match input {
         AssignmentInput::Operation(request) => (request.environment, Some(request.operation)),
         AssignmentInput::Environment(environment) => (environment, None),
     };
     if let Some(operation) = &operation {
-        validate_operation(&environment, operation).map_err(|_| StatusCode::BAD_REQUEST)?;
+        validate_operation(&environment, operation)
+            .map_err(|_| declined(StatusCode::BAD_REQUEST, InvalidAssignment))?;
     }
     let pending = state
         .pending
         .lock()
         .await
         .take()
-        .ok_or(StatusCode::CONFLICT)?;
+        .ok_or_else(|| declined(StatusCode::CONFLICT, AlreadyAssigned))?;
     let (ready, receive) = oneshot::channel();
     pending
         .send(Assignment {
@@ -82,12 +96,18 @@ async fn assign(
             operation,
             ready,
         })
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        .map_err(|_| declined(StatusCode::SERVICE_UNAVAILABLE, HostStartFailed))?;
     match receive.await {
         Ok(Ok(ready)) => Ok(Json(ready)),
-        Ok(Err(NotStarted)) => Err(StatusCode::CONFLICT),
-        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        Ok(Err(decline)) => Err((StatusCode::CONFLICT, Json(decline))),
+        Err(_) => Err(declined(StatusCode::SERVICE_UNAVAILABLE, HostStartFailed)),
     }
+}
+
+type Declined = (StatusCode, Json<AssignmentDecline>);
+
+fn declined(status: StatusCode, reason: DeclineReason) -> Declined {
+    (status, Json(AssignmentDecline::new(reason, "")))
 }
 
 fn validate_operation(

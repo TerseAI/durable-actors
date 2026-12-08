@@ -118,3 +118,43 @@ async fn failed_initialization_never_reports_ready() -> anyhow::Result<()> {
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn a_decline_passes_on_only_what_the_customers_code_said() -> anyhow::Result<()> {
+    let failures = [
+        (
+            anyhow::Error::new(crate::actor::CodeLoadFailed("Error: boom".into())),
+            "code_load_failed",
+            "Error: boom",
+        ),
+        (
+            anyhow::anyhow!("open /var/lib/actor: denied"),
+            "host_start_failed",
+            "the host could not start the actor",
+        ),
+    ];
+    for (failure, reason, message) in failures {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/assign", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router("secret".into(), send))
+                .await
+                .unwrap();
+        });
+        let request = reqwest::Client::new()
+            .post(url)
+            .bearer_auth("secret")
+            .json(&serde_json::json!({}));
+        let call = tokio::spawn(async move { request.send().await });
+        decline_for(Some(receive.await?.ready), &failure);
+        let reply = call.await??;
+        assert_eq!(reply.status(), 409);
+        assert_eq!(
+            reply.json::<serde_json::Value>().await?,
+            serde_json::json!({"reason": reason, "message": message})
+        );
+        server.abort();
+    }
+    Ok(())
+}

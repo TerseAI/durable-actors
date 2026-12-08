@@ -325,7 +325,11 @@ async fn declined_assignment_operation_has_a_known_outcome() -> Result<()> {
     spare.control_route = format!("http://{}", listener.local_addr()?);
     let routes = axum::Router::new().route(
         "/assign",
-        axum::routing::post(|| async { axum::http::StatusCode::CONFLICT }),
+        axum::routing::post(|| async {
+            let long = "é".repeat(3000);
+            let decline = serde_json::json!({"reason": "code_load_failed", "message": long});
+            (axum::http::StatusCode::CONFLICT, axum::Json(decline))
+        }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, routes).await });
     let operation = assignment::InitialOperation {
@@ -345,6 +349,11 @@ async fn declined_assignment_operation_has_a_known_outcome() -> Result<()> {
         .await
         .unwrap_err();
     assert!(!error.is::<assignment::AssignmentOutcomeUnknown>());
+    let decline = error
+        .downcast_ref::<assignment::AssignmentDecline>()
+        .context("the host's reason must be kept")?;
+    assert_eq!(decline.reason, assignment::DeclineReason::CodeLoadFailed);
+    assert_eq!(decline.message, "é".repeat(2048));
     server.abort();
     Ok(())
 }

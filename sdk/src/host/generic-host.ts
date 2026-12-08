@@ -14,9 +14,17 @@ async function runGenericHost(): Promise<never> {
     const { entrypoint, environment } = await assignment
     Object.assign(process.env, environment)
     const session = new ActorSession({ ...settings, actorEntrypoint: entrypoint }, undefined, socket)
-    await session.start()
+    await session.start().catch((error: unknown) => reportLoadFailure(socket, error))
     await session.waitUntilDisconnected()
     throw new Error("Rust host disconnected")
+}
+
+/** Tells the host why the actor's code did not load: it passes that on to the actor's caller. */
+async function reportLoadFailure(socket: Socket, error: unknown): Promise<never> {
+    const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+    const line = `${JSON.stringify({ type: "load_failed", message: message.slice(0, 4096) })}\n`
+    if (!socket.destroyed) await new Promise<void>(resolve => socket.write(line, () => resolve()))
+    throw error
 }
 
 function readAssignment(socket: Socket): Promise<z.infer<typeof assignmentSchema>> {
