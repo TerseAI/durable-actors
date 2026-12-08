@@ -36,7 +36,7 @@ pub(crate) trait Replicator: DatabaseRestore {
 
 #[async_trait]
 pub(crate) trait DatabaseRestore: Send + Sync {
-    async fn restore(&self, files: &[LtxFile], path: &Path, txid: u64) -> Result<()>;
+    async fn restore(&self, files: Vec<LtxFile>, path: &Path, txid: u64) -> Result<()>;
 }
 
 pub(crate) struct EmbeddedRestore;
@@ -77,16 +77,16 @@ impl Replicator for Litestream {
 
 #[async_trait]
 impl DatabaseRestore for Litestream {
-    async fn restore(&self, files: &[LtxFile], path: &Path, txid: u64) -> Result<()> {
+    async fn restore(&self, files: Vec<LtxFile>, path: &Path, txid: u64) -> Result<()> {
         EmbeddedRestore.restore(files, path, txid).await
     }
 }
 
 #[async_trait]
 impl DatabaseRestore for EmbeddedRestore {
-    async fn restore(&self, files: &[LtxFile], path: &Path, txid: u64) -> Result<()> {
+    async fn restore(&self, files: Vec<LtxFile>, path: &Path, txid: u64) -> Result<()> {
         ensure!(txid > 0, "cannot restore an empty SQLite position");
-        let (files, path) = (files.to_vec(), path.to_owned());
+        let path = path.to_owned();
         tokio::task::spawn_blocking(move || {
             if !apply::supported(&files)? {
                 let replica = MemoryReplica::decode(&files)?;
@@ -98,7 +98,7 @@ impl DatabaseRestore for EmbeddedRestore {
             if partial.exists() {
                 std::fs::remove_file(&partial)?;
             }
-            apply::apply(&partial, None, &files, txid)?;
+            apply::apply(&partial, None, files, txid)?;
             std::fs::rename(&partial, &path)?;
             anyhow::Ok(())
         })

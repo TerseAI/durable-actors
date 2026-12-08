@@ -62,6 +62,7 @@ const HOST_CID: u32 = 2;
 const INIT_PORT: u32 = 9000;
 const LOG_PORT: u32 = 9001;
 const MTU: i32 = 1460;
+const OPEN_FILES: u64 = 65_536;
 const BLKFLSBUF: libc::c_ulong = 0x1261;
 const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
 const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
@@ -69,6 +70,7 @@ const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
 pub fn run() -> Result<()> {
     mount_filesystems()?;
     open_missing_stdio();
+    allow_open_files()?;
     create_cgroups()?;
     let options = boot_options(&fs::read_to_string("/proc/cmdline")?);
     let dns = options.get("fc_dns").context("fc_dns missing")?;
@@ -104,6 +106,13 @@ fn open_missing_stdio() {
             }
         }
     }
+}
+
+/// A restore holds a file for each stretch of history it stages, and a long history has more
+/// than the 1,024 the kernel lets init and everything it starts open.
+fn allow_open_files() -> Result<()> {
+    use nix::sys::resource::{Resource, setrlimit};
+    setrlimit(Resource::RLIMIT_NOFILE, OPEN_FILES, OPEN_FILES).context("raise the open file limit")
 }
 
 fn mount_filesystems() -> Result<()> {

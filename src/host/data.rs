@@ -66,7 +66,7 @@ fn query(database: &Path, sql: &str) -> Result<QueryResult> {
 
 /// Uploads a copy of the last commit to a signed Cloud Storage URL and returns its size.
 async fn export(database: &Path, upload_url: &str) -> Result<u64> {
-    let directory = tempfile::tempdir()?;
+    let directory = crate::payload::temporary_directory()?;
     let output = directory.path().join("export.sqlite");
     let (source, target) = (database.to_owned(), output.clone());
     tokio::task::spawn_blocking(move || copy(&source, &target)).await??;

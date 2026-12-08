@@ -310,9 +310,13 @@ impl Write for Spool {
 
 static SPOOL_DIRECTORY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-/// Keeps this process's spooled files in `directory` from now on. A process whose temporary
-/// directory is memory names a disk here, so what it downloads is not held in memory.
+/// Keeps this process's spooled files in `directory` from now on, emptied of what an earlier
+/// process left. A process whose temporary directory is memory names a disk here, so what it
+/// downloads is not held in memory.
 pub(crate) fn spool_in(directory: std::path::PathBuf) -> io::Result<()> {
+    if directory.exists() {
+        std::fs::remove_dir_all(&directory)?;
+    }
     std::fs::create_dir_all(&directory)?;
     let _ = SPOOL_DIRECTORY.set(directory);
     Ok(())
@@ -323,6 +327,14 @@ pub(crate) fn temporary_file() -> io::Result<File> {
     match SPOOL_DIRECTORY.get() {
         Some(directory) => tempfile::tempfile_in(directory),
         None => tempfile::tempfile(),
+    }
+}
+
+/// A directory beside the spooled files, for a large file that needs a name.
+pub(crate) fn temporary_directory() -> io::Result<tempfile::TempDir> {
+    match SPOOL_DIRECTORY.get() {
+        Some(directory) => tempfile::tempdir_in(directory),
+        None => tempfile::tempdir(),
     }
 }
 

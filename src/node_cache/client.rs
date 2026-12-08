@@ -35,6 +35,8 @@ const SLOT_MOUNT: &str = "/slot";
 pub(crate) struct NodeCacheConnection {
     http: reqwest::Client,
     restores: reqwest::Client,
+    /// A park answers once any base it uploads is stored, however long the host allows that.
+    parks: reqwest::Client,
     url: reqwest::Url,
     /// Where code is read and stored: `url`, unless the node keeps code apart, as a Firecracker
     /// node does for its VMs, whose own caches hold only their actor's database.
@@ -79,6 +81,9 @@ impl NodeCacheConnection {
             restores: reqwest::Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
                 .read_timeout(RESTORE_TIMEOUT)
+                .build()?,
+            parks: reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
                 .build()?,
             code: url.clone(),
             url,
@@ -200,21 +205,33 @@ impl NodeCacheClient {
     /// Hands the closed database in this host's slot to the node, recorded at `snapshot`, whose
     /// SQLite transaction is `txid`.
     /// Parks the closed database; with `base`, the node also uploads it as the actor's base, with
-    /// `storage` when it has no bucket of its own.
+    /// `storage` when it has no bucket of its own. A node that uploads inside the park is given
+    /// `base_budget` for it.
     pub(crate) async fn park_slot(
         &self,
         snapshot: &SnapshotRef,
         txid: u64,
         base: bool,
         storage: Option<SlotStorage>,
+        base_budget: Duration,
     ) -> Result<SlotFile> {
         let request = SlotPark {
             snapshot: snapshot.clone(),
             txid,
             base,
             storage,
+            base_budget_ms: Some(base_budget.as_millis() as u64),
         };
-        self.slot_call("park", &request).await
+        let response = self
+            .connection
+            .parks
+            .post(self.connection.url.join("slot/park")?)
+            .header(AUTHORIZATION, self.authorization.header()?)
+            .timeout(READ_TIMEOUT + base_budget)
+            .json(&request)
+            .send()
+            .await?;
+        Ok(response.error_for_status()?.json().await?)
     }
 
     /// Asks the node to start downloading the actor's newest base into this host's slot.

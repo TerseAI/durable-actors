@@ -49,6 +49,9 @@ pub(crate) struct SlotPark {
     /// The host's storage access, which a cache without a bucket of its own uploads the base with.
     #[serde(default)]
     pub storage: Option<SlotStorage>,
+    /// How long the host waits for a base that is uploaded inside its park.
+    #[serde(default)]
+    pub base_budget_ms: Option<u64>,
 }
 
 /// The actor a parked database belongs to and the committed snapshot and transaction it was
@@ -143,6 +146,7 @@ impl SqliteSlots {
         txid: u64,
         base: bool,
         storage: Option<SlotStorage>,
+        base_budget: Option<std::time::Duration>,
     ) -> Result<SlotFile> {
         ensure!(
             crate::storage_paths::actor_from_snapshot(&snapshot.object)? == *actor,
@@ -162,7 +166,7 @@ impl SqliteSlots {
         self.store.track(&key, file.bytes).await;
         if base {
             self.uploads
-                .start(actor, database, snapshot, txid, storage)
+                .start(actor, database, snapshot, txid, storage, base_budget)
                 .await;
         }
         Ok(file)

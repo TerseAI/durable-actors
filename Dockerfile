@@ -117,8 +117,8 @@ RUN curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o /tmp/firecracker.
 COPY --from=firecracker-guest / /rootfs/
 RUN rm -f /rootfs/etc/resolv.conf && ln -s /tmp/resolv.conf /rootfs/etc/resolv.conf \
     && mke2fs -q -t ext4 -L rootfs -d /rootfs /rootfs.ext4 "$(( $(du -sm /rootfs | cut -f1) * 3 / 2 + 64 ))M" \
-    && truncate -s 12G /slot.ext4 \
-    && mke2fs -q -t ext4 -F -L slot -E root_owner=10000:10000,lazy_itable_init=1,lazy_journal_init=1 /slot.ext4
+    && truncate -s 24G /slot.ext4 \
+    && mke2fs -q -t ext4 -F -m 0 -L slot -E root_owner=10000:10000,lazy_itable_init=1,lazy_journal_init=1 /slot.ext4
 
 FROM debian:bookworm-slim AS firecracker-agent
 RUN apt-get update -qq \

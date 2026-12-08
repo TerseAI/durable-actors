@@ -15,13 +15,14 @@ pub(crate) struct Applied {
 /// Restores the database at `path` to `txid` from `files`, newest file first, so each page is
 /// written once: from the newest file that holds it. `base` is the transaction an existing file
 /// already holds; without one the file is created and the files must start at a full copy.
+/// Each file is dropped once applied, so staged history gives its disk back as the database grows.
 pub(crate) fn apply(
     path: &Path,
     base: Option<u64>,
-    files: &[LtxFile],
+    files: Vec<LtxFile>,
     txid: u64,
 ) -> Result<Applied> {
-    let plan = plan(base, files, txid)?;
+    let mut plan = plan(base, files, txid)?;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -40,11 +41,12 @@ pub(crate) fn apply(
     }
     let mut pages = PageWriter::new(&file, format.page_size);
     let mut limit = u32::MAX;
-    for ltx in plan.iter().rev() {
-        limit = apply_file(ltx, &format, limit, &mut pages)?;
+    let files = plan.len();
+    while let Some(ltx) = plan.pop() {
+        limit = apply_file(&ltx, &format, limit, &mut pages)?;
     }
     let mut applied = pages.finish()?;
-    applied.files = plan.len();
+    applied.files = files;
     file.set_len(u64::from(format.commit) * u64::from(format.page_size))?;
     Ok(applied)
 }
@@ -63,17 +65,19 @@ pub(crate) fn supported(files: &[LtxFile]) -> Result<bool> {
 
 /// The files a sequential restore would apply: from `base`, each step the file that reaches
 /// furthest without passing `txid`.
-fn plan(base: Option<u64>, files: &[LtxFile], txid: u64) -> Result<Vec<&LtxFile>> {
+fn plan(base: Option<u64>, mut files: Vec<LtxFile>, txid: u64) -> Result<Vec<LtxFile>> {
     let mut end = base.unwrap_or(0);
     ensure!(end <= txid, "base is newer than the restore target");
     let mut plan = Vec::new();
     while end < txid {
         let next = end + 1;
-        let ltx = files
+        let (index, _) = files
             .iter()
-            .filter(|ltx| ltx.first <= next && ltx.last > end && ltx.last <= txid)
-            .max_by_key(|ltx| (ltx.last, ltx.level))
+            .enumerate()
+            .filter(|(_, ltx)| ltx.first <= next && ltx.last > end && ltx.last <= txid)
+            .max_by_key(|(_, ltx)| (ltx.last, ltx.level))
             .with_context(|| format!("LTX files have a gap after transaction {end}"))?;
+        let ltx = files.remove(index);
         ensure!(
             end > 0 || ltx.first == 1,
             "LTX files start without a full copy"

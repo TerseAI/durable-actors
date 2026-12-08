@@ -136,7 +136,7 @@ fn newest_first_matches_a_sequential_restore() {
         let directory = tempfile::tempdir().unwrap();
         let (expected, actual) = (directory.path().join("a"), directory.path().join("b"));
         sequential(&history.files, history.txid(), &expected);
-        apply(&actual, None, &history.files, history.txid()).unwrap();
+        apply(&actual, None, history.files.clone(), history.txid()).unwrap();
         assert_eq!(
             std::fs::read(&actual).unwrap(),
             std::fs::read(&expected).unwrap()
@@ -157,7 +157,7 @@ fn applies_the_changes_after_a_base() {
     let applied = apply(
         &path,
         Some(base),
-        &history.files[base as usize..],
+        history.files[base as usize..].to_vec(),
         history.txid(),
     );
     assert_eq!(applied.unwrap().files, 40);
@@ -172,7 +172,7 @@ fn writes_each_page_once() {
     }
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db");
-    let applied = apply(&path, None, &history.files, history.txid()).unwrap();
+    let applied = apply(&path, None, history.files.clone(), history.txid()).unwrap();
     assert_eq!(applied.pages, 64);
     assert_eq!(std::fs::read(&path).unwrap(), history.database());
 }
@@ -184,7 +184,7 @@ fn keeps_a_shrink_that_newer_files_do_not_undo() {
     history.grow(3);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db");
-    apply(&path, None, &history.files, history.txid()).unwrap();
+    apply(&path, None, history.files.clone(), history.txid()).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), history.database());
 }
 
@@ -195,7 +195,7 @@ fn refuses_a_gap_in_the_history() {
     let mut files = history.files.clone();
     files.remove(3);
     let directory = tempfile::tempdir().unwrap();
-    let error = apply(&directory.path().join("db"), None, &files, history.txid()).unwrap_err();
+    let error = apply(&directory.path().join("db"), None, files, history.txid()).unwrap_err();
     assert!(error.to_string().contains("gap"), "{error:#}");
 }
 
@@ -205,5 +205,5 @@ fn refuses_to_restore_over_an_existing_file_without_a_base() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db");
     std::fs::write(&path, b"stale").unwrap();
-    assert!(apply(&path, None, &history.files, history.txid()).is_err());
+    assert!(apply(&path, None, history.files.clone(), history.txid()).is_err());
 }

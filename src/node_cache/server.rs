@@ -159,6 +159,7 @@ async fn park(
             request.txid,
             request.base,
             request.storage,
+            request.base_budget_ms.map(std::time::Duration::from_millis),
         )
         .await
     {

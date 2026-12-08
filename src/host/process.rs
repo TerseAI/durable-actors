@@ -32,6 +32,10 @@ use super::{
 const HOST_TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const HOST_ACTOR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const PARK_BUDGET: Duration = Duration::from_secs(10);
+/// How long an idle host in its own VM may spend uploading its database as a base, which nothing
+/// else can do once the VM stops: a 10 GB database at 32 MiB/s, the slowest rate a transfer is
+/// allowed.
+const IDLE_BASE_UPLOAD: Duration = Duration::from_secs(300);
 /// How long the executor waits for its host to attach. Falling back from Rapid can
 /// spend two operation timeouts before Standard starts: the failed open, then
 /// deleting the replicas that did open.
@@ -183,7 +187,8 @@ pub(super) async fn serve_assigned_host(
     let mut executor_task = Box::pin(executor_connection.run(executor_stop.clone()).fuse());
     let shutdown = async {
         tokio::select! { () = shutdown => {}, () = storage.stop.cancelled() => {} }
-    };
+    }
+    .fuse();
     tokio::pin!(shutdown);
 
     info!(%host_id, route, "durable-actors host is ready");
@@ -209,7 +214,7 @@ pub(super) async fn serve_assigned_host(
             .finish(shutdown_deadline - Duration::from_secs(2))
             .await;
         if result.is_ok() {
-            database.park(PARK_BUDGET).await;
+            park(&database, shutdown.as_mut()).await;
         }
         lifecycle.stop().await;
         result
@@ -637,6 +642,26 @@ where
                 break Ok(());
             },
         }
+    }
+}
+
+/// Parks the database. A host that went idle in its own VM also gets [`IDLE_BASE_UPLOAD`] for a
+/// base that is due; its actor is already released, so a wake starts elsewhere without waiting.
+/// Once asked to stop, the host has [`PARK_BUDGET`] left, as one stopped while busy has.
+async fn park(
+    database: &super::HostDatabase,
+    mut asked: std::pin::Pin<&mut (impl FusedFuture<Output = ()> + ?Sized)>,
+) {
+    if asked.is_terminated() || std::env::var_os("DURABLE_ACTORS_GUEST_SLOT").is_none() {
+        return database.park(PARK_BUDGET).await;
+    }
+    let cut_short = async {
+        asked.as_mut().await;
+        tokio::time::sleep(PARK_BUDGET).await;
+    };
+    tokio::select! {
+        () = database.park(PARK_BUDGET + IDLE_BASE_UPLOAD) => {}
+        () = cut_short => tracing::warn!("host asked to stop; its base upload was abandoned"),
     }
 }
 

@@ -14,11 +14,11 @@ use crate::{actor::ActorKey, bucket::Bucket, storage::SnapshotRef};
 
 /// Uploads at once per node, so a wave of sleeping actors shares the node's network.
 const CONCURRENT_UPLOADS: usize = 4;
-/// A cache inside its host's VM stops with the host, so its upload runs inside the park, which
-/// the host gives 10 s.
+/// A cache inside its host's VM stops with the host, so its upload runs inside the park, for as
+/// long as the parking host gives it. A host that names no time is one asked to stop.
 const HOST_UPLOAD_BUDGET: Duration = Duration::from_secs(8);
-/// What that budget uploads at the slowest transfer rate storage operations allow, 32 MiB/s.
-const HOST_UPLOAD_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// The slowest transfer rate storage operations allow, which an upload must fit its budget at.
+const HOST_UPLOAD_BYTES_PER_SECOND: u64 = 32 * 1024 * 1024;
 
 /// Uploads parked databases as bases, after their hosts have exited and outside any sandbox.
 /// Each upload reads its own copy, made once it has an upload permit so waiting uploads hold no
@@ -67,7 +67,8 @@ impl BaseUploads {
     }
 
     /// Uploads the database parked at `path` as the actor's base at `snapshot`, unless an earlier
-    /// base of the actor's is still uploading from its copy. `storage` is the parking host's.
+    /// base of the actor's is still uploading from its copy. `storage` is the parking host's, as
+    /// is `budget`, the time it waits for an upload that runs inside its park.
     pub async fn start(
         &self,
         actor: &ActorKey,
@@ -75,10 +76,12 @@ impl BaseUploads {
         snapshot: SnapshotRef,
         txid: u64,
         storage: Option<SlotStorage>,
+        budget: Option<Duration>,
     ) {
         if self.with_host {
             let archive = Box::pin(forwarded_archive(storage));
-            return upload_within(HOST_UPLOAD_BUDGET, archive, &path, &snapshot, txid).await;
+            let budget = budget.unwrap_or(HOST_UPLOAD_BUDGET);
+            return upload_within(budget, archive, &path, &snapshot, txid).await;
         }
         let Some(bucket) = self.bucket.clone() else {
             tracing::warn!(event = "sqlite_base_skipped", "no base bucket configured");
@@ -157,7 +160,7 @@ async fn upload_within(
     txid: u64,
 ) {
     let bytes = tokio::fs::metadata(path).await.map_or(0, |file| file.len());
-    if bytes > HOST_UPLOAD_MAX_BYTES {
+    if bytes > max_upload_bytes(budget) {
         tracing::warn!(
             event = "sqlite_base_skipped",
             bytes,
@@ -181,6 +184,11 @@ async fn upload_within(
             "base upload timed out"
         );
     }
+}
+
+/// What `budget` uploads at the slowest rate a transfer is allowed.
+fn max_upload_bytes(budget: Duration) -> u64 {
+    (budget.as_secs_f64() * HOST_UPLOAD_BYTES_PER_SECOND as f64) as u64
 }
 
 /// The archive bucket of the host's actor, written with the host's own scope.
