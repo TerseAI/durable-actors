@@ -49,3 +49,12 @@ pub(crate) fn declined_before_execution(status: reqwest::StatusCode) -> bool {
         StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::CONFLICT
     )
 }
+
+/// Whether an assignment that failed may succeed in another sandbox: this one was retired or
+/// never answered. A sandbox that answered and declined, or any other failure, would repeat.
+pub(crate) fn worth_another_sandbox(error: &anyhow::Error) -> bool {
+    error.is::<super::SandboxRetired>()
+        || error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+            error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
+        })
+}
