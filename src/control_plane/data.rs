@@ -286,7 +286,28 @@ impl DataApi {
             .ensure_project_access(&actor.project_id)
             .await
             .map_err(ApiError::access)?;
+        self.require_existing(&actor).await?;
         Ok(actor)
+    }
+
+    /// Forwarding wakes the actor, which would create one that was never activated.
+    async fn require_existing(&self, actor: &ActorKey) -> Result<(), ApiError> {
+        let exists = self
+            .service
+            .actor_exists(actor)
+            .await
+            .map_err(ApiError::internal)?;
+        if exists {
+            return Ok(());
+        }
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!(
+                "actor {}/{} does not exist",
+                actor.actor_name, actor.actor_id
+            ),
+        ))
     }
 
     /// Wakes the actor when it sleeps and sends `body` to its host, rerouting once when the
