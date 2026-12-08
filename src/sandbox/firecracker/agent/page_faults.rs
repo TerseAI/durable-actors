@@ -1,7 +1,7 @@
 //! Loads the memory of a VM whose guest memory is 2 MiB pages. Firecracker can't map a snapshot's
 //! file onto those, so it hands over a userfaultfd and this copies the file in: first the pages a
-//! VM restored from the snapshot waited on before, then all of it in the background, and whichever
-//! page the guest waits on first.
+//! VM restored from the snapshot waited on before, then the rest in the background, one VM of the
+//! node at a time, and whichever page the guest waits on first.
 
 use std::path::PathBuf;
 
@@ -58,6 +58,21 @@ impl HotPages {
     }
 }
 
+/// Whether `file` holds anything but a hole in the `length` bytes at `offset`. A filesystem that
+/// keeps no holes says it does.
+#[cfg(any(target_os = "linux", test))]
+fn has_data(file: &std::fs::File, offset: u64, length: u64) -> bool {
+    use nix::{
+        errno::Errno,
+        unistd::{Whence, lseek},
+    };
+    match lseek(file, offset as nix::libc::off_t, Whence::SeekData) {
+        Ok(data) => (data as u64) < offset + length,
+        Err(Errno::ENXIO) => false,
+        Err(_) => true,
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::{
@@ -86,7 +101,7 @@ mod linux {
 
     use tokio::sync::oneshot;
 
-    use super::{HotPages, Jail, Loading, SOCKET};
+    use super::{HotPages, Jail, Loading, SOCKET, has_data};
 
     const CONNECT_TIMEOUT_MS: u16 = 30_000;
     const UFFDIO_COPY: libc::c_ulong = 0xC028_AA03;
@@ -95,6 +110,11 @@ mod linux {
     const FAULT_ADDRESS_AT: usize = 16;
     /// Long enough to cover a VM's restore and its actor's first call.
     const RECORDING: Duration = Duration::from_millis(1500);
+    /// Held while a VM is given the rest of its memory, so a burst of starts loads one VM at a
+    /// time and leaves the node's other cores to the VMs' own threads. The loading thread keeps
+    /// its priority: descheduled mid-copy, it would hold a kernel lock that the copies and
+    /// faults of any VM on the node can wait on.
+    static BACKGROUND: Mutex<()> = Mutex::new(());
 
     pub(super) fn serve(jail: &Jail, loading: Loading) -> Result<oneshot::Receiver<()>> {
         let path = jail.path(SOCKET);
@@ -132,17 +152,17 @@ mod linux {
         let background = guest.clone();
         let vm = vm.to_owned();
         std::thread::spawn(move || {
-            match (hot, loading.hot) {
-                (Some(hot), _) => background.load_hot(&vm, &hot),
+            match (&hot, &loading.hot) {
+                (Some(hot), _) => background.load_hot(&vm, hot),
                 (None, Some(path)) => {
                     let _ = started.send(());
-                    background.record(&path);
-                    return background.finish(vm, loading.preload);
+                    background.record(path);
+                    return background.finish(vm, loading.preload, &[]);
                 }
                 (None, None) => {}
             }
             let _ = started.send(());
-            background.finish(vm, loading.preload);
+            background.finish(vm, loading.preload, hot.as_deref().unwrap_or_default());
         });
         guest.answer_faults(&stream)
     }
@@ -199,16 +219,21 @@ mod linux {
     }
 
     impl Guest {
-        fn finish(&self, vm: String, preload: bool) {
+        /// Loads what the guest has yet to get, `given` being the pages it has, once no other
+        /// VM on the node is being loaded.
+        fn finish(&self, vm: String, preload: bool, given: &[u64]) {
             if !preload {
                 return;
             }
+            let queued = Instant::now();
+            let _turn = BACKGROUND.lock().unwrap();
             let started = Instant::now();
-            let loaded_bytes = self.load_all();
+            let loaded_bytes = self.load_all(given);
             tracing::info!(
                 event = "firecracker_vm_memory_loaded",
                 vm,
                 loaded_bytes,
+                queued_ms = (started - queued).as_secs_f64() * 1000.0,
                 duration_ms = started.elapsed().as_secs_f64() * 1000.0
             );
         }
@@ -261,11 +286,17 @@ mod linux {
         }
 
         /// Pages of zeros are left for the guest to ask for, so they take no memory until then.
-        fn load_all(&self) -> u64 {
+        /// Neither those the file keeps as holes nor the `given` ones are read.
+        fn load_all(&self, given: &[u64]) -> u64 {
             let mut loaded = 0;
             for region in &self.regions {
                 let mut page = vec![0; region.page_size as usize];
                 for at in (0..region.size).step_by(region.page_size as usize) {
+                    let offset = region.offset + at;
+                    if given.contains(&offset) || !has_data(&self.memory, offset, region.page_size)
+                    {
+                        continue;
+                    }
                     match self.copy(region, at, &mut page, true) {
                         Ok(true) => loaded += region.page_size,
                         Ok(false) => {}
