@@ -780,6 +780,124 @@ async fn an_actor_on_replaced_code_keeps_its_host_until_that_host_retires() -> R
     Ok(())
 }
 
+/// Fails every host it starts and ends its lease, as the pool does once the host's sandbox stops.
+struct FailingProvisioner {
+    ownerships: Arc<Ownerships>,
+    failure: fn() -> anyhow::Error,
+    hosts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl HostProvisioner for FailingProvisioner {
+    async fn prepare_deployment(
+        &self,
+        source: &HostLaunchSpec,
+        _previous: Option<&HostLaunchSpec>,
+        _region: &str,
+    ) -> Result<(
+        HostLaunchSpec,
+        Option<crate::control_plane::contracts::PublicActorContract>,
+    )> {
+        Ok((source.clone(), None))
+    }
+
+    async fn ensure_actor_host(
+        &self,
+        _spec: &HostLaunchSpec,
+        _region: &str,
+        actor: &ActorKey,
+        claim: &crate::ownership::ActorClaim,
+        _node: Option<&str>,
+        _: Option<&crate::sandbox::assignment::InitialOperation>,
+    ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
+        self.hosts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let lease = &claim.record.lease;
+        self.ownerships
+            .release(actor, &lease.id, &lease.session_id, None)
+            .await?;
+        Err((self.failure)())
+    }
+
+    async fn terminate_hosts(
+        &self,
+        _spec: &HostLaunchSpec,
+        _regions: &[String],
+    ) -> Result<HostTermination> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn a_request_starts_few_hosts_for_an_actor_whose_hosts_fail() -> Result<()> {
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await?
+        .local_addr()?;
+    let unreachable = reqwest::get(format!("http://{closed}")).await.unwrap_err();
+    assert!(crate::sandbox::assignment::worth_another_sandbox(
+        &anyhow::Error::new(unreachable).context(HostFailed)
+    ));
+
+    let declined: fn() -> anyhow::Error = || anyhow::anyhow!("spare declined the assignment");
+    let retired: fn() -> anyhow::Error = || SandboxRetired.into();
+    for (failure, hosts) in [(declined, 1), (retired, MAX_HOSTS_PER_REQUEST as usize)] {
+        let issuer = test_issuer()?;
+        let auth = ActorJwtVerifier::for_scope(
+            issuer.verifier_keys_json()?,
+            "issuer",
+            "invocation",
+            ActorTokenPurpose::Invocation,
+            Duration::from_secs(60),
+        )?;
+        let registry = Arc::new(LocalAdminRegistry::default());
+        registry
+            .register_test_deployment(&HostLaunchSpec {
+                image_policy: Default::default(),
+                organization_id: "org-test".into(),
+                sandboxes: Default::default(),
+                project_id: "default".into(),
+                source: None,
+                code_snapshot: None,
+                image_ref: "image".into(),
+                working_directory: "/app".into(),
+                actor_entrypoint: None,
+                secret_refs: vec![],
+            })
+            .await?;
+        let placements = TestOwnership::default();
+        let actor = ActorKey {
+            project_id: "default".into(),
+            actor_name: "Counter".into(),
+            actor_id: "one".into(),
+        };
+        let provisioner = Arc::new(FailingProvisioner {
+            ownerships: placements.ownerships.clone(),
+            failure,
+            hosts: Default::default(),
+        });
+        let service = ControlPlaneService::new(
+            placements.ownerships.clone(),
+            auth,
+            registry,
+            issuer,
+            provisioner.clone(),
+        );
+
+        let failed = service
+            .route_actor_when_ready(&actor, "north-america-east", None, None, None)
+            .await
+            .err()
+            .context("an actor whose hosts fail must not be routed")?;
+        assert!(failed.is::<ActorStartFailed>());
+        let reply = crate::control_plane::public_api::ApiError::routing(failed).into_outcome();
+        assert_eq!(reply["code"], "actor_start_failed");
+        assert_eq!(
+            provisioner.hosts.load(std::sync::atomic::Ordering::SeqCst),
+            hosts
+        );
+    }
+    Ok(())
+}
+
 struct FakeRoutingProvisioner {
     failed_regions: Vec<&'static str>,
     calls: Mutex<Vec<String>>,

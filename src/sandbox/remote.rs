@@ -302,6 +302,7 @@ impl HostAssignment for HttpAssignment {
         environment: HashMap<String, String>,
         operation: Option<assignment::InitialOperation>,
     ) -> Result<ActorHostHandle> {
+        let has_operation = operation.is_some();
         let request = self
             .0
             .client
@@ -309,15 +310,19 @@ impl HostAssignment for HttpAssignment {
                 "{}/assign",
                 spare.control_route.trim_end_matches('/')
             ))
-            .bearer_auth(&spare.control_token)
-            .timeout(Duration::from_secs(120));
-        let request = match &operation {
+            .bearer_auth(&spare.control_token);
+        let mut request = match &operation {
             Some(operation) => request.json(&assignment::AssignmentRequest {
                 environment,
                 operation: operation.clone(),
             }),
             None => request.json(&environment),
         };
+        // An operation's call runs inside the assignment and may take as long as a call to a
+        // ready host, which has no time limit either: keep-alive pings notice a sandbox that is gone.
+        if !has_operation {
+            request = request.timeout(Duration::from_secs(120));
+        }
         let response = request.send().await.map_err(|error| {
             if operation.is_some() && !error.is_connect() {
                 anyhow::Error::new(error).context(assignment::AssignmentOutcomeUnknown)
