@@ -14,6 +14,8 @@ const REGION: &str = "north-america-east";
 #[derive(Default)]
 struct TieredProvider {
     assigned: Mutex<Vec<(String, u32, Option<String>)>>,
+    /// Where each host's sandbox is retired while the host is assigned.
+    retires_in: Option<PostgresDatabase>,
 }
 
 #[async_trait]
@@ -43,9 +45,19 @@ impl SandboxProvider for TieredProvider {
             request.resources.memory_mib,
             spare.map(|spare| spare.resource_id.clone()),
         ));
+        if let Some(database) = &self.retires_in {
+            database
+                .connection()
+                .await?
+                .execute(
+                    "UPDATE durable_actors_spares SET status = 'retiring' WHERE host_id = $1",
+                    &[&request.host_id.as_str()],
+                )
+                .await?;
+        }
         let route = spare.map_or("https://on-demand.test".into(), |spare| spare.route.clone());
         Ok(ActorHostHandle {
-            initial_reply: None,
+            initial_reply: request.initial_operation.as_ref().map(|_| JsonText::null()),
             route: route.clone(),
             lease: Some(HostLease {
                 id: request.host_id.clone(),
@@ -92,6 +104,42 @@ fn tiers() -> PoolConfig {
     }
 }
 
+fn spec() -> Result<HostLaunchSpec> {
+    Ok(serde_json::from_value(serde_json::json!({
+        "projectId":"default", "organizationId":"org-test", "imageRef":"image",
+        "codeSnapshot":crate::sandbox::testing::code_artifact(1),
+        "workingDirectory":"/customer", "actorEntrypoint":"actors.mjs", "secretRefs":[],
+        "sandboxes":{"Room":{"memoryMiB":512},"Batch":{"memoryMiB":1024}}
+    }))?)
+}
+
+fn provisioner(
+    provider: Arc<TieredProvider>,
+    pool: Arc<SparePool>,
+) -> Result<SandboxHostProvisioner> {
+    Ok(SandboxHostProvisioner::new(
+        provider,
+        HostSandboxRuntimeConfig {
+            otlp_endpoint: None,
+            control_plane_url: "http://control".into(),
+            jwt_issuer: "issuer".into(),
+            invocation_jwt_audience: "invocation".into(),
+            host_idle_timeout_ms: 10_000,
+        },
+        test_issuer()?,
+        None,
+    )
+    .with_pool(pool))
+}
+
+fn actor(actor_name: &str) -> ActorKey {
+    ActorKey {
+        project_id: "default".into(),
+        actor_name: actor_name.into(),
+        actor_id: "one".into(),
+    }
+}
+
 /// The memory label of every ready spare, once `count` are ready.
 async fn ready_spares(database: &PostgresDatabase, count: usize) -> Result<Vec<String>> {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -115,38 +163,17 @@ async fn actors_start_on_a_spare_of_their_own_size_which_is_then_replaced() -> R
         let provider = Arc::new(TieredProvider::default());
         let database = PostgresDatabase::connect(&fixture.url).await?;
         let pool = SparePool::new(database.clone(), provider.clone(), tiers());
-        let spec: HostLaunchSpec = serde_json::from_value(serde_json::json!({
-            "projectId":"default", "organizationId":"org-test", "imageRef":"image",
-            "codeSnapshot":crate::sandbox::testing::code_artifact(1),
-            "workingDirectory":"/customer", "actorEntrypoint":"actors.mjs", "secretRefs":[],
-            "sandboxes":{"Room":{"memoryMiB":512},"Batch":{"memoryMiB":1024}}
-        }))?;
+        let spec = spec()?;
         let registry = Arc::new(LocalAdminRegistry::default());
         registry.register_test_deployment(&spec).await?;
         let stop = tokio_util::sync::CancellationToken::new();
         let _guard = stop.clone().drop_guard();
         tokio::spawn(pool.clone().run(registry, stop));
-        let provisioner = SandboxHostProvisioner::new(
-            provider.clone(),
-            HostSandboxRuntimeConfig {
-                otlp_endpoint: None,
-                control_plane_url: "http://control".into(),
-                jwt_issuer: "issuer".into(),
-                invocation_jwt_audience: "invocation".into(),
-                host_idle_timeout_ms: 10_000,
-            },
-            test_issuer()?,
-            None,
-        )
-        .with_pool(pool);
+        let provisioner = provisioner(provider.clone(), pool)?;
         assert_eq!(ready_spares(&database, 2).await?, ["256mib", "512mib"]);
 
         for actor_name in ["Room", "Counter", "Batch"] {
-            let actor = ActorKey {
-                project_id: "default".into(),
-                actor_name: actor_name.into(),
-                actor_id: "one".into(),
-            };
+            let actor = actor(actor_name);
             provisioner
                 .ensure_actor_host(
                     &spec,
@@ -178,6 +205,45 @@ async fn actors_start_on_a_spare_of_their_own_size_which_is_then_replaced() -> R
             ]
         );
         assert_eq!(ready_spares(&database, 2).await?, ["256mib", "512mib"]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_first_operation_keeps_its_reply_when_its_sandbox_is_retired_meanwhile() -> Result<()> {
+    with_postgres(async |fixture| {
+        let database = PostgresDatabase::connect(&fixture.url).await?;
+        let provider = Arc::new(TieredProvider {
+            retires_in: Some(database.clone()),
+            ..Default::default()
+        });
+        let pool = SparePool::new(database, provider.clone(), tiers());
+        let (spec, actor) = (spec()?, actor("Counter"));
+        let provisioner = provisioner(provider, pool)?;
+        let operation = InitialOperation {
+            request: crate::sandbox::assignment::InitialRequest::Invoke {
+                invocation: crate::actor::ActorInvocation {
+                    actor: actor.clone(),
+                    request_id: "first".into(),
+                    method: "read".into(),
+                    args: Default::default(),
+                },
+                grant: None,
+            },
+            routing_ms: 0.0,
+        };
+
+        for (operation, kept) in [(Some(&operation), true), (None, false)] {
+            let claim = crate::ownership::testing::new_claim(&actor, &spec.host_config_key());
+            let assigned = provisioner
+                .ensure_actor_host(&spec, REGION, &actor, &claim, None, operation)
+                .await;
+            match assigned {
+                Ok((.., reply)) => assert!(kept && reply.is_some()),
+                Err(error) => assert!(!kept && error.is::<SandboxRetired>()),
+            }
+        }
         Ok(())
     })
     .await
