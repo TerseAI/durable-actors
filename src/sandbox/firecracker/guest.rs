@@ -1,9 +1,9 @@
 //! PID 1 of a Firecracker guest. It starts the Rust host as a spare, streams the host's logs to the
-//! node over vsock and answers the node's agent on vsock 9000. The host's executor, once warm, runs
-//! in a memory cgroup that init caps at the actor's limit. The VM is snapshotted with the spare
-//! parked at its resume gate; each VM restored from the snapshot is resumed with its own clock,
-//! entropy and token. When the host goes idle it exits, and init unmounts the actor's disk and
-//! powers the VM off.
+//! node over vsock and answers the node's agent on vsock 9000. Init moves the host's executor, once
+//! warm, into a memory cgroup that it caps at the actor's limit. The VM is snapshotted with the
+//! spare parked at its resume gate; each VM restored from the snapshot is resumed with its own
+//! clock, entropy and token. When the host goes idle it exits, and init unmounts the actor's disk
+//! and powers the VM off.
 //!
 //! The kernel configures the guest's address and route from its `ip=` argument; init only mounts,
 //! starts the host and relays.
@@ -87,6 +87,7 @@ pub fn run() -> Result<()> {
     while read_state().as_deref() != Some("parked") {
         thread::sleep(Duration::from_millis(5));
     }
+    admit_executor(host)?;
     serve_agent(host)
 }
 
@@ -126,12 +127,11 @@ fn mount_filesystems() -> Result<()> {
     Ok(())
 }
 
-/// Puts what the executor allocates for the actor, and nothing else, under the actor's limit. The
-/// host's user owns the member lists of `vm`, which moving a process below it takes, and of
-/// `vm/actor`; root keeps the limit, every other member list and the directories. So the host can
-/// move its warm executor into `vm/actor`, and nothing the actor runs can leave it or raise its
-/// limit. Init joins `vm/host`, where the host it starts stays and keeps the charge for what the
-/// executor held before it moved.
+/// Puts what the executor allocates for the actor, and nothing else, under the actor's limit. Root
+/// keeps the limit, every member list and the directories, so only init moves a process: the warm
+/// executor into `vm/actor`, in [`admit_executor`]. Nothing the actor runs can leave it, raise its
+/// limit or bring the host or init under it. Init joins `vm/host`, where the host it starts stays
+/// and keeps the charge for what the executor held before it moved.
 fn create_cgroups() -> Result<()> {
     let enable_memory = |cgroup: &str| {
         fs::write(format!("{cgroup}/cgroup.subtree_control"), "+memory")
@@ -142,8 +142,6 @@ fn create_cgroups() -> Result<()> {
         fs::create_dir(cgroup).with_context(|| format!("create {cgroup}"))?;
     }
     enable_memory(VM_CGROUP)?;
-    give(&format!("{VM_CGROUP}/cgroup.procs"))?;
-    give(&format!("{ACTOR_CGROUP}/cgroup.procs"))?;
     fs::write(format!("{ACTOR_CGROUP}/memory.swap.max"), "0").context("forbid swap")?;
     fs::write(format!("{ACTOR_CGROUP}/memory.oom.group"), "1").context("group memory kills")?;
     fs::write(format!("{HOST_CGROUP}/cgroup.procs"), "0").context("join the host cgroup")
@@ -336,6 +334,32 @@ fn connect_node(port: u32) -> Result<File> {
     )?;
     connect(connection.as_raw_fd(), &VsockAddr::new(HOST_CID, port))?;
     Ok(File::from(connection))
+}
+
+/// Moves the executor into `vm/actor` once the host has parked, so every snapshot is taken with it
+/// there: its warm start stays charged to `vm/host`, and the code it is handed later counts
+/// against the actor's limit. The parked host has started nothing else, so the executor is
+/// whatever shares `vm/host` with init and the host.
+fn admit_executor(host: Pid) -> Result<()> {
+    let members = fs::read_to_string(format!("{HOST_CGROUP}/cgroup.procs"))
+        .context("list the host cgroup")?;
+    let executor = executor_processes(&members, &[Pid::this(), host]);
+    ensure!(!executor.is_empty(), "the parked host has no executor");
+    for process in executor {
+        fs::write(format!("{ACTOR_CGROUP}/cgroup.procs"), process.to_string())
+            .context("move the executor into the actor's cgroup")?;
+    }
+    Ok(())
+}
+
+/// The processes of a cgroup's `members` list other than `kept`.
+pub(crate) fn executor_processes(members: &str, kept: &[Pid]) -> Vec<Pid> {
+    members
+        .lines()
+        .filter_map(|process| process.trim().parse::<i32>().ok())
+        .map(Pid::from_raw)
+        .filter(|process| !kept.contains(process))
+        .collect()
 }
 
 fn serve_agent(host: Pid) -> Result<()> {

@@ -4,7 +4,7 @@
 use std::{
     fs::File,
     io,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
@@ -32,7 +32,9 @@ const VM_CPU_WEIGHT: u32 = 2000;
 const FIRST_UID: u32 = 100_000;
 /// The port the guest's init answers on.
 const INIT_PORT: u32 = 9000;
-const MAX_GUEST_REPLY: u64 = 64 << 20;
+const MAX_GUEST_REPLY: u64 = 64 << 10;
+/// A `read` reply carries one file of a deployment's code.
+const MAX_CODE_REPLY: u64 = 64 << 20;
 const GUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 /// The port the guest's init streams the host's log lines to.
 pub(super) const LOG_PORT: u32 = 9001;
@@ -84,12 +86,7 @@ impl Jail {
     /// Moves a file the VM writes into the chroot and hands it to the VM's user. Copies of the
     /// read-only images keep their mode, so it is set here.
     pub async fn adopt(&self, from: &Path, name: &str) -> Result<()> {
-        let to = self.root.join(name);
-        tokio::fs::rename(from, &to).await?;
-        std::os::unix::fs::chown(&to, Some(self.uid), Some(self.uid))?;
-        tokio::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .await?;
-        Ok(())
+        hand_over(from.to_owned(), self.root.join(name), self.uid, 0o600).await
     }
 
     /// Leaves the jail's directory to the agent alone, for a VM whose files others on the node
@@ -104,9 +101,10 @@ impl Jail {
         self.root.join(name)
     }
 
-    /// Hands a file the agent made in the chroot, such as a socket, to the VM's user.
+    /// Hands a file the agent made in the chroot, such as a socket, to the VM's user, who owns
+    /// the directory: a link under the name is not followed.
     pub fn give(&self, name: &str) -> Result<()> {
-        std::os::unix::fs::chown(self.path(name), Some(self.uid), Some(self.uid))?;
+        std::os::unix::fs::lchown(self.path(name), Some(self.uid), Some(self.uid))?;
         Ok(())
     }
 
@@ -208,7 +206,7 @@ impl Jail {
 
     async fn ask_guest(&self, message: Value) -> Result<Value> {
         let stream = UnixStream::connect(self.path("vsock")).await?;
-        let mut reader = BufReader::new(stream).take(MAX_GUEST_REPLY);
+        let mut reader = BufReader::new(stream).take(reply_cap(&message));
         reader
             .get_mut()
             .get_mut()
@@ -228,6 +226,7 @@ impl Jail {
             .await?;
         line.clear();
         reader.read_line(&mut line).await?;
+        ensure!(line.ends_with('\n'), "guest reply cut off or over its cap");
         let reply: Value = serde_json::from_str(&line).context("guest reply")?;
         ensure!(reply["ok"] == true, "guest request failed: {reply}");
         Ok(reply)
@@ -267,29 +266,45 @@ impl Jail {
     }
 }
 
+/// How much of the agent's memory a reply to `message` may take.
+fn reply_cap(message: &Value) -> u64 {
+    match message["op"].as_str() {
+        Some("read") => MAX_CODE_REPLY,
+        _ => MAX_GUEST_REPLY,
+    }
+}
+
 /// Moves a file a VM wrote out of its jail to `to`, as the agent's own and read-only: VMs that
 /// start from it must not be able to change it. `mode` says who reads it: the VMs' users when it
 /// is linked into their jails, or the agent alone.
 pub(super) async fn publish(from: PathBuf, to: PathBuf, mode: u32) -> Result<()> {
+    hand_over(from, to, 0, mode).await
+}
+
+/// Moves the file at `from` to `to` as `owner`'s, with `mode`. Both are set on the opened file
+/// before it moves, never by a name the VM's user could have pointed elsewhere.
+async fn hand_over(from: PathBuf, to: PathBuf, owner: u32, mode: u32) -> Result<()> {
     tokio::task::spawn_blocking(move || {
-        let file = open_guest_file(&from)?;
-        std::os::unix::fs::fchown(&file, Some(0), Some(0))?;
+        let file = open_guest_file(&from).with_context(|| format!("open {}", from.display()))?;
+        std::os::unix::fs::fchown(&file, Some(owner), Some(owner))?;
         file.set_permissions(PermissionsExt::from_mode(mode))?;
         Ok(std::fs::rename(from, to)?)
     })
     .await?
 }
 
-/// Opens a file in a jail whose VM has run. The VM's user owns the directory and could have left
-/// a link or a pipe under the name, which is refused.
+/// Opens a file a VM could have written. The VM's user owns its jail's directory and could have
+/// left a link, a pipe or a directory under the name, or a second name of an image it shares
+/// with other VMs: all are refused.
 pub(super) fn open_guest_file(path: &Path) -> io::Result<File> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    match file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    match metadata.is_file() && metadata.nlink() == 1 {
         true => Ok(file),
-        false => Err(io::Error::other("not a regular file")),
+        false => Err(io::Error::other("not a regular file of its own")),
     }
 }
 
@@ -390,3 +405,7 @@ async fn numa_nodes() -> Vec<(String, String)> {
     tracing::info!(nodes = nodes.len(), "pinning VM slots to NUMA nodes");
     nodes
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/jail.rs"]
+mod tests;

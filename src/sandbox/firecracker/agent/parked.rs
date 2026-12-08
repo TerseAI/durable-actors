@@ -3,12 +3,15 @@
 //! evicting one costs a slower wake and nothing else.
 
 use std::{
+    fs::File,
+    io::ErrorKind,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
 use anyhow::Result;
 
+use super::jail::open_guest_file;
 use crate::actor::ActorKey;
 
 const DISK: &str = "slot.img";
@@ -32,7 +35,7 @@ impl ParkedDatabases {
     /// it; [`Self::discard`] deletes what is left.
     pub fn take(&self, actor: &ActorKey) -> Option<PathBuf> {
         let disk = self.path(actor).join(DISK);
-        let modified = std::fs::metadata(&disk).ok()?.modified().ok()?;
+        let modified = open_disk(&disk)?.metadata().ok()?.modified().ok()?;
         let age = SystemTime::now()
             .duration_since(modified)
             .unwrap_or_default();
@@ -43,11 +46,16 @@ impl ParkedDatabases {
         let _ = tokio::fs::remove_dir_all(self.path(actor)).await;
     }
 
-    /// Keeps `disk`, which a VM unmounted cleanly, as the actor's parked database.
+    /// Keeps `disk`, which a VM unmounted cleanly, as the actor's parked database. Whatever else
+    /// the VM left under the disk's name is deleted.
     pub async fn park(&self, actor: &ActorKey, disk: &Path) -> Result<()> {
-        let directory = self.fresh(actor).await?;
-        tokio::fs::rename(disk, directory.join(DISK)).await?;
-        touch(&directory.join(DISK))
+        let parked = self.fresh(actor).await?.join(DISK);
+        tokio::fs::rename(disk, &parked).await?;
+        match open_disk(&parked) {
+            Some(disk) => disk.set_modified(SystemTime::now())?,
+            None => self.discard(actor).await,
+        }
+        Ok(())
     }
 
     /// Deletes actors past the retention, then the oldest until the disk is below its share.
@@ -81,12 +89,18 @@ impl ParkedDatabases {
     }
 }
 
-fn touch(path: &Path) -> Result<()> {
-    std::fs::File::options()
-        .write(true)
-        .open(path)?
-        .set_modified(SystemTime::now())?;
-    Ok(())
+/// The parked disk at `path`, if there is one. It came out of a jail whose VM's user could have
+/// left something else under its name, which is refused.
+fn open_disk(path: &Path) -> Option<File> {
+    match open_guest_file(path) {
+        Ok(disk) => Some(disk),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::warn!(event = "firecracker_parked_disk_refused", %error,
+                path = %path.display(), "parked disk refused");
+            None
+        }
+    }
 }
 
 pub(super) struct ParkedImage {

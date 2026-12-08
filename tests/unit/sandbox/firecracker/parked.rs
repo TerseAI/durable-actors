@@ -57,3 +57,50 @@ async fn a_parked_disk_comes_back_for_its_actor_only() -> Result<()> {
     assert_eq!(std::fs::read(taken)?, b"db");
     Ok(())
 }
+
+/// An image the node shares between VMs, as a VM's user finds it, last written an hour ago.
+fn shared_image(directory: &Path) -> Result<(PathBuf, SystemTime)> {
+    let image = directory.join("rootfs.ext4");
+    std::fs::write(&image, "shared")?;
+    let written = File::options().write(true).open(&image)?;
+    written.set_modified(SystemTime::now() - HOUR)?;
+    let written = written.metadata()?.modified()?;
+    Ok((image, written))
+}
+
+fn assert_untouched(image: &Path, written: SystemTime) -> Result<()> {
+    assert_eq!(std::fs::read(image)?, b"shared");
+    assert_eq!(std::fs::metadata(image)?.modified()?, written);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_link_or_pipe_left_as_the_disk_is_not_parked() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let parked = ParkedDatabases::new(directory.path().join("parked"), 72 * HOUR, 0.8);
+    let (image, written) = shared_image(directory.path())?;
+    let disk = directory.path().join("slot.img");
+
+    std::os::unix::fs::symlink(&image, &disk)?;
+    parked.park(&actor("a"), &disk).await?;
+    assert!(!parked.path(&actor("a")).exists());
+    assert!(parked.take(&actor("a")).is_none());
+    assert_untouched(&image, written)?;
+
+    nix::unistd::mkfifo(&disk, nix::sys::stat::Mode::S_IRWXU)?;
+    parked.park(&actor("a"), &disk).await?;
+    assert!(!parked.path(&actor("a")).exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_link_parked_earlier_is_not_taken() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let parked = ParkedDatabases::new(directory.path().join("parked"), 72 * HOUR, 0.8);
+    let (image, written) = shared_image(directory.path())?;
+    std::fs::create_dir_all(parked.path(&actor("a")))?;
+    std::os::unix::fs::symlink(&image, parked.path(&actor("a")).join(DISK))?;
+
+    assert!(parked.take(&actor("a")).is_none());
+    assert_untouched(&image, written)
+}

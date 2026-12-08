@@ -588,10 +588,6 @@ async fn connect_executor(
 ) -> Result<(ActorExecutorConnection, tokio::process::Child)> {
     let mut listener = ActorExecutorListener::bind(&executor.socket).await?;
     let javascript = spawn_executor_process(false, &mut listener, executor.runtime)?;
-    // This executor loads the actor's code as it starts, so it has no warm start to keep out.
-    if let Some(cgroup) = ExecutorCgroup::from_env() {
-        cgroup.admit(&javascript)?;
-    }
     *javascript_spawned_at_ms = Some(started_at.elapsed().as_secs_f64() * 1_000.0);
     Ok((listener.accept().await?, javascript))
 }

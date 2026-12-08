@@ -34,3 +34,13 @@ fn cpu_time_leaves_out_idle_and_waiting() {
     let stat = "cpu  100 5 40 9000 30 2 3 7 0 0\ncpu0 100 5 40 9000 30 2 3 7 0 0\n";
     assert_eq!(cpu_usec(stat), 150 * 10_000);
 }
+
+#[test]
+fn the_executor_is_what_shares_the_host_cgroup_with_init_and_the_host() {
+    let kept = [Pid::from_raw(1), Pid::from_raw(57)];
+    assert_eq!(
+        executor_processes("1\n57\n63\n", &kept),
+        vec![Pid::from_raw(63)]
+    );
+    assert!(executor_processes("1\n57\n", &kept).is_empty());
+}
