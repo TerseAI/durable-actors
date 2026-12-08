@@ -25,6 +25,10 @@ use super::config::Images;
 /// against the agent.
 pub(super) const CGROUP_PARENT: &str = "firecracker";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+/// The VMs' share of a busy node against its pods, which hold the agent's own memory loading. At
+/// the default of 100 a burst of starting VMs waits behind that loading: 200 wakes at once had a
+/// median of 370 ms and a 99th percentile of 1.3 s, against 190 ms and 330 ms at this weight.
+const VM_CPU_WEIGHT: u32 = 2000;
 const FIRST_UID: u32 = 100_000;
 /// The port the guest's init answers on.
 const INIT_PORT: u32 = 9000;
@@ -320,7 +324,10 @@ pub(super) async fn enable_cgroups(numa_pin: bool) -> Result<()> {
     };
     tokio::fs::write(parent.join("cgroup.subtree_control"), controllers)
         .await
-        .context("enable VM cgroup controllers")
+        .context("enable VM cgroup controllers")?;
+    tokio::fs::write(parent.join("cpu.weight"), VM_CPU_WEIGHT.to_string())
+        .await
+        .context("weight the VMs' CPU share")
 }
 
 /// Kills every process in the VMs' cgroups.
