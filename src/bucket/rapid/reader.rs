@@ -106,7 +106,7 @@ impl LogStorage {
         let segments = match read {
             Ok(segments) => segments,
             Err(error) => {
-                tracing::warn!(event = "rapid_segment_prefetch_failed", %error);
+                tracing::warn!(event = "rapid_segment_prefetch_failed", error = %format!("{error:#}"));
                 return index::Prefetched::default();
             }
         };
@@ -371,6 +371,9 @@ impl LogStorage {
         for read in reads {
             match read {
                 Ok(bytes) => copies.push(frame::decode(&bytes)?),
+                Err(error) if out_of_space(&error) => {
+                    return Err(error.context("no space left to stage the log segment"));
+                }
                 Err(error) => tracing::warn!(%error, "Rapid log replica unavailable during read"),
             }
         }
@@ -390,6 +393,15 @@ impl LogStorage {
         // A complete uncertain tail is made durable in Standard before ownership advances.
         Ok(selected)
     }
+}
+
+/// Whether a read failed for lack of room on this machine, which no other replica would have.
+pub(super) fn out_of_space(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::StorageFull)
+    })
 }
 
 fn insert(records: &mut BTreeMap<String, Payload>, key: String, bytes: Payload) -> Result<()> {

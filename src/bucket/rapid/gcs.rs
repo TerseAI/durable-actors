@@ -145,7 +145,7 @@ impl GcsZone {
         }
         let file = Arc::new(
             tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
-                let file = tempfile::tempfile()?;
+                let file = crate::payload::temporary_file()?;
                 file.set_len(size)?;
                 Ok(file)
             })

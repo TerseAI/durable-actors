@@ -1039,3 +1039,11 @@ impl LogWriter for MemoryWriter {
         Ok(object.bytes.len() as u64)
     }
 }
+
+#[test]
+fn a_full_disk_is_not_an_unavailable_replica() {
+    let full = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        .context("download log segment");
+    assert!(reader::out_of_space(&full));
+    assert!(!reader::out_of_space(&anyhow::anyhow!("zone offline")));
+}

@@ -58,6 +58,28 @@ async fn a_database_parked_at_another_snapshot_is_dropped() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_slot_a_failed_restore_left_empty_is_checked_out_again() -> Result<()> {
+    let node = Node::start().await?;
+    let spare = node.spare()?;
+    std::fs::create_dir(node.database(&spare))?;
+
+    let retried = node
+        .slots
+        .check_out(&actor("one"), &spare, None, false)
+        .await?;
+    assert!(retried.is_none());
+
+    write_value(&node.database(&spare), 89)?;
+    let occupied = node
+        .slots
+        .check_out(&actor("one"), &spare, None, false)
+        .await;
+    assert!(occupied.is_err());
+    assert_eq!(read_value(&node.database(&spare))?, 89);
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_a_closed_database_of_plain_files_is_parked() -> Result<()> {
     let node = Node::start().await?;
     let slot = node.spare()?;

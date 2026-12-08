@@ -235,7 +235,7 @@ fn check_out(
     snapshot: Option<&SnapshotRef>,
 ) -> Result<Option<SlotFile>> {
     ensure_directory(target.parent().context("slot database has no slot")?)?;
-    ensure!(!present(target)?, "slot already holds a database");
+    ensure!(!occupied(target)?, "slot already holds a database");
     let clean = read_record(parked)
         .filter(|record| record.actor == actor && Some(&record.snapshot) == snapshot);
     // Described before the move: once in the slot, the host controls what its path names.
@@ -250,6 +250,16 @@ fn check_out(
         std::fs::remove_dir_all(parked)?;
     }
     Ok(None)
+}
+
+/// Whether the slot's database directory holds anything. A restore that failed leaves it empty,
+/// and it is removed so the host's next attempt starts as its first did.
+fn occupied(target: &Path) -> Result<bool> {
+    match std::fs::remove_dir(target) {
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => present(target),
+    }
 }
 
 /// Removes the record before the move, so a crash between the two leaves a database nothing trusts.

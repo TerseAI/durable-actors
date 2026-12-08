@@ -291,7 +291,7 @@ impl Write for Spool {
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| io::Error::other("temporary storage object overflow"))?;
         if self.file.is_none() && length > BUFFER_BYTES as u64 {
-            let mut file = tempfile::tempfile()?;
+            let mut file = temporary_file()?;
             file.write_all(&self.memory)?;
             self.memory = Vec::new();
             self.file = Some(file);
@@ -305,6 +305,24 @@ impl Write for Spool {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+static SPOOL_DIRECTORY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Keeps this process's spooled files in `directory` from now on. A process whose temporary
+/// directory is memory names a disk here, so what it downloads is not held in memory.
+pub(crate) fn spool_in(directory: std::path::PathBuf) -> io::Result<()> {
+    std::fs::create_dir_all(&directory)?;
+    let _ = SPOOL_DIRECTORY.set(directory);
+    Ok(())
+}
+
+/// An unnamed file for bytes too large to hold in memory, deleted when closed.
+pub(crate) fn temporary_file() -> io::Result<File> {
+    match SPOOL_DIRECTORY.get() {
+        Some(directory) => tempfile::tempfile_in(directory),
+        None => tempfile::tempfile(),
     }
 }
 

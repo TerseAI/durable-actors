@@ -265,6 +265,8 @@ async fn serve_guest_slot() -> Result<(Option<crate::node_cache::GuestSlotKeys>,
         }
     }
     let mount_ms = started.elapsed().as_secs_f64() * 1000.0;
+    // /tmp is the VM's memory, which a database's history does not fit in.
+    crate::payload::spool_in(Path::new(&root).join("spool"))?;
     let control_plane_url = std::env::var("DURABLE_ACTORS_CONTROL_PLANE_URL")
         .context("DURABLE_ACTORS_CONTROL_PLANE_URL is required")?;
     let keys = crate::node_cache::serve_guest_slot(root.into(), control_plane_url).await?;

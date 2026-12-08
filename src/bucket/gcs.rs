@@ -441,7 +441,7 @@ impl GcsBucket {
                 .then(|| response.object().checksums.and_then(|c| c.crc32c))
                 .flatten();
             let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
-                let file = tempfile::tempfile()?;
+                let file = crate::payload::temporary_file()?;
                 file.set_len(length)?;
                 Ok(file)
             })
