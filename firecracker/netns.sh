@@ -8,6 +8,8 @@
 # FC_AGENT_EGRESS_ALLOW (ip:port, space-separated) and the public internet; no private, link-local
 # or metadata addresses, no other guest, and nothing on the host itself but DNS and those addresses.
 set -eu
+# tap0 belongs to the slot's jailer uid (FIRST_UID + slot in jail.rs); Linux 7.x refuses an
+# unprivileged attach to a tap without an owner.
 if [ "${1:-}" = slot ]; then
     n=$2
     ns=fc$n
@@ -22,7 +24,7 @@ link set lo up
 addr add 10.200.$((n / 64)).$((n % 64 * 4 + 2))/30 dev veth0
 link set veth0 up
 route add default via 10.200.$((n / 64)).$((n % 64 * 4 + 1))
-tuntap add tap0 mode tap
+tuntap add tap0 mode tap user $((100000 + n))
 link set tap0 address 02:fc:00:00:00:01
 link set tap0 mtu 1460
 addr add 172.16.0.1/30 dev tap0
