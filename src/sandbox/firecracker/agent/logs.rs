@@ -25,6 +25,8 @@ const MAX_LINE: u64 = 1 << 20;
 const MAX_CONNECTIONS: usize = 8;
 /// What the agent prints of one VM's lines, so no guest fills the node's log pipeline.
 const LINES_PER_SECOND: u32 = 2_000;
+/// What those lines may hold in all; a second's first line is printed whatever its length.
+const BYTES_PER_SECOND: usize = 4 << 20;
 /// A connection that stops in the middle of a line holds one of the VM's few and its buffer.
 const PARTIAL_LINE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -52,11 +54,17 @@ pub(super) fn relay_console(vmm: &mut Child, vm: &str) -> ExitNote {
 
 async fn print_console(stream: impl AsyncRead + Unpin, vm: String, note: ExitNote) {
     let mut reader = BufReader::new(stream);
+    let mut limit = LineLimit::starting(Instant::now());
     while let Some(line) = next_line(&mut reader).await {
         if let Some(reason) = line.trim().strip_prefix("FC_EXIT ") {
             *note.0.lock().unwrap() = Some(reason.trim().to_owned());
         }
-        tracing::info!(event = "firecracker_console", vm = %vm, line = %line.trim_end());
+        if let Some(dropped) = limit.dropped_before(Instant::now()) {
+            tracing::warn!(event = "firecracker_logs_dropped", vm = %vm, dropped);
+        }
+        if limit.admits(line.len()) {
+            tracing::info!(event = "firecracker_console", vm = %vm, line = %line.trim_end());
+        }
     }
 }
 
@@ -120,16 +128,17 @@ impl Relay {
         if let Some(dropped) = limit.dropped_before(Instant::now()) {
             tracing::warn!(event = "firecracker_logs_dropped", sandbox_id = %self.sandbox, dropped);
         }
-        if limit.admits() {
+        if limit.admits(line.len()) {
             println!("{}", tagged(self.source.as_ref(), line));
         }
     }
 }
 
-/// One VM's allowance of [`LINES_PER_SECOND`], refilled every second.
+/// One VM's allowance of [`LINES_PER_SECOND`] and [`BYTES_PER_SECOND`], refilled every second.
 struct LineLimit {
     second: Instant,
     printed: u32,
+    printed_bytes: usize,
     dropped: u64,
 }
 
@@ -138,6 +147,7 @@ impl LineLimit {
         Self {
             second: now,
             printed: 0,
+            printed_bytes: 0,
             dropped: 0,
         }
     }
@@ -152,10 +162,14 @@ impl LineLimit {
         (dropped > 0).then_some(dropped)
     }
 
-    fn admits(&mut self) -> bool {
-        let admitted = self.printed < LINES_PER_SECOND;
+    fn admits(&mut self, bytes: usize) -> bool {
+        let fits = self.printed == 0 || self.printed_bytes + bytes <= BYTES_PER_SECOND;
+        let admitted = fits && self.printed < LINES_PER_SECOND;
         match admitted {
-            true => self.printed += 1,
+            true => {
+                self.printed += 1;
+                self.printed_bytes += bytes;
+            }
             false => self.dropped += 1,
         }
         admitted

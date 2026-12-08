@@ -89,7 +89,7 @@ fn a_vm_killed_for_the_nodes_memory_did_not_run_out_of_its_own() {
 
 fn config() -> AgentConfig {
     use crate::sandbox::firecracker::agent::config::{
-        GuestSettings, Images, IoLimits, TicketConfig,
+        CodeQuota, GuestSettings, Images, IoLimits, TicketConfig,
     };
     AgentConfig {
         bind: "0.0.0.0:7200".into(),
@@ -116,6 +116,7 @@ fn config() -> AgentConfig {
         parked_retention: Duration::from_secs(1),
         parked_disk_share: 0.8,
         default_resources: Default::default(),
+        code: CodeQuota::from_settings(|_, default| default.into()).unwrap(),
         io: IoLimits::from_settings(|_, default| default.into()).unwrap(),
         images: Images {
             firecracker: "firecracker".into(),

@@ -34,7 +34,9 @@ fn lines_over_the_limit_are_dropped_and_counted_once_a_second() {
     let start = Instant::now();
     let mut limit = LineLimit::starting(start);
 
-    let printed = (0..LINES_PER_SECOND + 5).filter(|_| limit.admits()).count();
+    let printed = (0..LINES_PER_SECOND + 5)
+        .filter(|_| limit.admits(10))
+        .count();
 
     assert_eq!(printed, LINES_PER_SECOND as usize);
     assert_eq!(
@@ -45,8 +47,23 @@ fn lines_over_the_limit_are_dropped_and_counted_once_a_second() {
         limit.dropped_before(start + Duration::from_secs(1)),
         Some(5)
     );
-    assert!(limit.admits());
+    assert!(limit.admits(10));
     assert_eq!(limit.dropped_before(start + Duration::from_secs(2)), None);
+}
+
+#[test]
+fn long_lines_are_dropped_once_a_second_holds_its_bytes() {
+    let start = Instant::now();
+    let mut limit = LineLimit::starting(start);
+
+    assert!(limit.admits(2 * BYTES_PER_SECOND));
+    assert!(!limit.admits(10));
+    assert_eq!(
+        limit.dropped_before(start + Duration::from_secs(1)),
+        Some(1)
+    );
+    assert!(limit.admits(BYTES_PER_SECOND));
+    assert!(!limit.admits(1));
 }
 
 #[tokio::test(start_paused = true)]

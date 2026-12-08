@@ -5,9 +5,12 @@
 # templates. Every tap0 has one MAC, so the gateway a snapshot's guest knows is right in any slot.
 #
 # Guests get the sandbox egress policy of the GKE sandboxes: DNS, the addresses in
-# FC_AGENT_EGRESS_ALLOW (ip:port, space-separated) and the public internet; no private, link-local
-# or metadata addresses, no other guest, and nothing on the host itself but DNS and those addresses.
-# No IPv6 is forwarded for them.
+# FC_AGENT_EGRESS_ALLOW (ip:port, space-separated) and the public internet; no private, shared,
+# link-local, metadata, multicast or reserved addresses, none of the ranges in FC_AGENT_EGRESS_DENY
+# (CIDRs, space-separated: the cluster's Pod and Service ranges where they are public ones), no
+# other guest, and nothing on the host itself but DNS and those addresses. A destination is
+# refused both as the guest addressed it and as a Service rewrote it. Guests have no IPv6: it is
+# off in their namespaces and on the host's end of each, and dropped from them besides.
 #
 # Any address that reaches the host's ports reaches the guests' unless FC_INGRESS_SOURCES
 # (CIDRs, comma-separated) names the ones that may; the host itself always may.
@@ -19,6 +22,10 @@ if [ "${1:-}" = slot ]; then
     ip link del "fcv$n" 2>/dev/null || true
     ip netns add "$ns"
     ip link add "fcv$n" type veth peer name veth0 netns "$ns"
+    if [ -e /proc/sys/net/ipv6 ]; then
+        ip netns exec "$ns" sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
+        sysctl -qw "net.ipv6.conf.fcv$n.disable_ipv6=1"
+    fi
     ip addr add "10.200.$((n / 64)).$((n % 64 * 4 + 1))/30" dev "fcv$n"
     ip link set "fcv$n" up
     ip -n "$ns" -batch - <<BATCH
@@ -66,8 +73,10 @@ iptables -D FORWARD -i fcv+ -j FC-EGRESS 2>/dev/null || true
 iptables -D FORWARD -o fcv+ -j ACCEPT 2>/dev/null || true
 iptables -D INPUT -i fcv+ -j FC-HOST 2>/dev/null || true
 if command -v ip6tables >/dev/null 2>&1; then
-    ip6tables -D FORWARD -i fcv+ -j DROP 2>/dev/null || true
-    ip6tables -I FORWARD -i fcv+ -j DROP || echo "netns setup: IPv6 from guests not dropped" >&2
+    for chain in FORWARD INPUT; do
+        ip6tables -D "$chain" -i fcv+ -j DROP 2>/dev/null || true
+        ip6tables -I "$chain" -i fcv+ -j DROP || echo "netns setup: IPv6 from guests not dropped" >&2
+    done
 fi
 {
     echo '*nat'
@@ -113,8 +122,10 @@ fi
         done
     done
     echo '-A FC-HOST -j DROP'
-    for private in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 127.0.0.0/8 100.64.0.0/10; do
+    for private in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 \
+        192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4 ${FC_AGENT_EGRESS_DENY:-}; do
         echo "-A FC-EGRESS -d $private -j DROP"
+        echo "-A FC-EGRESS -m conntrack --ctorigdst $private -j DROP"
     done
     echo '-A FC-EGRESS -j ACCEPT'
     echo COMMIT

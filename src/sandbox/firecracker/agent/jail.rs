@@ -356,6 +356,24 @@ pub(super) async fn kill_vms() -> Result<()> {
     Ok(())
 }
 
+/// Forgets the connections the slot's network namespace tracked for the VM that left it. The
+/// namespace outlives its VMs and rewrites every packet for the guest by what it tracked, so
+/// without them the slot's next VM gets none of the last one's packets.
+pub(super) async fn forget_connections(slot: u32) -> Result<()> {
+    let flushed = Command::new("ip")
+        .args(["netns", "exec", &format!("fc{slot}"), "conntrack", "-F"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("run conntrack")?;
+    ensure!(
+        flushed.status.success(),
+        "conntrack failed: {}",
+        String::from_utf8_lossy(&flushed.stderr).trim()
+    );
+    Ok(())
+}
+
 /// Creates the slots' cgroups ahead of their first VM, many at once: each costs the kernel tens
 /// of milliseconds.
 pub(super) async fn create_slot_cgroups(slots: Vec<u32>, numa_pin: bool) {

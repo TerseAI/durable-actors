@@ -133,7 +133,11 @@ impl Vms {
         );
         Arc::new(Self {
             templates: Arc::new(Templates::new()),
-            code: CodeSnapshots::new(config.templates().join("code")),
+            code: CodeSnapshots::new(
+                config.templates().join("code"),
+                config.directory.clone(),
+                config.code,
+            ),
             parked: ParkedDatabases::new(
                 config.parked(),
                 config.parked_retention,
@@ -662,7 +666,7 @@ impl Vms {
         let Some(key) = self.code_key(&request) else {
             return;
         };
-        if !self.code.claim(shape, &key) {
+        if !self.code.claim(shape, &key, &request.actor.project_id) {
             return;
         }
         let vms = self.clone();
@@ -677,8 +681,10 @@ impl Vms {
                     tracing::warn!(event = "firecracker_code_snapshot_failed",
                         error = %format!("{error:#}"), vm = %request.name,
                         project_id = %request.actor.project_id, "code snapshot not built");
+                    vms.code.failed(shape, &key, &error);
                 }
             }
+            vms.code.collect(CODE_SNAPSHOT_UNUSED).await;
         });
     }
 
@@ -860,6 +866,10 @@ impl Vms {
             task.abort();
         }
         vm.jail.remove().await;
+        if let Err(error) = super::jail::forget_connections(vm.slot).await {
+            tracing::warn!(event = "firecracker_connections_not_forgotten", slot = vm.slot,
+                error = %format!("{error:#}"), "the slot keeps its VM's tracked connections");
+        }
         let mut state = self.state.lock().unwrap();
         state.used_mib = state
             .used_mib

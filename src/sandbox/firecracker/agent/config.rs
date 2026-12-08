@@ -50,6 +50,7 @@ pub(super) struct AgentConfig {
     /// Parked databases are evicted, oldest first, above this share of the disk.
     pub parked_disk_share: f64,
     pub default_resources: ResourceLimits,
+    pub code: CodeQuota,
     pub io: IoLimits,
     pub images: Images,
     pub guest: GuestSettings,
@@ -196,6 +197,7 @@ impl AgentConfig {
                     .context("FC_AGENT_DEFAULT_RESOURCES must be resource limits JSON")?,
                 Err(_) => ResourceLimits::default(),
             },
+            code: CodeQuota::from_settings(or)?,
             io: IoLimits::from_settings(or)?,
             images: Images {
                 firecracker: work("FC_AGENT_FIRECRACKER", "firecracker"),
@@ -249,6 +251,46 @@ impl AgentConfig {
     pub fn stock(&self) -> PathBuf {
         self.directory.join("stock")
     }
+}
+
+/// What the node keeps of deployments' code on the disk every tenant's VMs and parked databases
+/// share.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CodeQuota {
+    /// The least recently used code disks and snapshots go once all of them hold this much.
+    pub budget_bytes: u64,
+    /// The code disks and snapshots kept for one project, one for each VM size and deployment.
+    pub kept_per_project: usize,
+    /// The builds one project has running or waiting for their turn.
+    pub builds_per_project: usize,
+    /// No build starts while less than this share of the disk is free.
+    pub min_free_disk_share: f64,
+}
+
+impl CodeQuota {
+    pub fn from_settings(or: impl Fn(&str, &str) -> String) -> Result<Self> {
+        let count = |name: &str, default: &str| -> Result<usize> {
+            let count = or(name, default).parse()?;
+            anyhow::ensure!(count > 0, "{name} must be 1 or more");
+            Ok(count)
+        };
+        let budget = "FC_AGENT_CODE_BUDGET_MIB";
+        Ok(Self {
+            budget_bytes: whole(budget, &or(budget, "20480"))? * MIB,
+            kept_per_project: count("FC_AGENT_CODE_KEPT_PER_PROJECT", "16")?,
+            builds_per_project: count("FC_AGENT_CODE_BUILDS_PER_PROJECT", "2")?,
+            min_free_disk_share: free_share(&or("FC_AGENT_CODE_MIN_FREE_DISK_SHARE", "0.1"))?,
+        })
+    }
+}
+
+fn free_share(share: &str) -> Result<f64> {
+    let share: f64 = share.parse()?;
+    anyhow::ensure!(
+        (0.0..1.0).contains(&share),
+        "FC_AGENT_CODE_MIN_FREE_DISK_SHARE must be 0 or more and less than 1"
+    );
+    Ok(share)
 }
 
 /// What one VM may do to the node's disk and network. Every VM size has the same: an actor's I/O

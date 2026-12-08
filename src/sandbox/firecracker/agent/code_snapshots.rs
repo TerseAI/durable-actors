@@ -28,7 +28,7 @@ use serde_json::json;
 
 use super::{
     code_disk,
-    config::AgentConfig,
+    config::{AgentConfig, CodeQuota},
     jail::{Jail, Limits},
     templates::{TEMPLATE_SLOT, Template, Templates, link_images, publish_snapshot},
 };
@@ -41,34 +41,83 @@ const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Follows a key's project and bundle when secrets name it too; the encoding of neither part
 /// uses it.
 const SECRETS_MARK: char = '.';
-/// A deployment whose build failed gets another one after this long.
-const RETRY_AFTER: Duration = Duration::from_secs(600);
-/// Each snapshot is a VM's memory beside its code, so the least recently used go once they hold
-/// this much disk.
-const BUDGET_BYTES: u64 = 20 << 30;
+/// A deployment whose build failed gets another one after this long, and twice as long after
+/// each further failure.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// A deployment whose build failed this often gets no other until the node forgets the failures.
+const MAX_FAILURES: u32 = 6;
+/// What a failure says when another build of the same code would end the same way.
+const UNRETRIED: [&str; 2] = ["drew randomness", "does not fit a code disk"];
 
-type Snapshots = HashMap<(VmShape, String), Snapshot>;
+type Snapshots = HashMap<(VmShape, String), Entry>;
 
 pub(super) struct CodeSnapshots {
     root: PathBuf,
+    /// Any directory of the disk the snapshots share with jails and parked databases.
+    volume: PathBuf,
+    quota: CodeQuota,
     /// Drawn as the agent starts and hashed with each set of secrets, so the name of a directory
     /// says nothing about the values.
     salt: [u8; 16],
     snapshots: Mutex<Snapshots>,
 }
 
+struct Entry {
+    project: String,
+    state: Snapshot,
+}
+
 enum Snapshot {
-    /// Being built, or its build failed: either way no other VM starts another for
-    /// [`RETRY_AFTER`].
-    Unavailable { since: Instant },
+    /// Being built, or its build failed.
+    Unavailable(Claim),
     Built {
         directory: PathBuf,
         used: Instant,
         bytes: u64,
-        /// When the snapshot's build last started, while the directory holds the code's disk
-        /// alone.
-        disk_only_since: Option<Instant>,
+        /// The snapshot's build, while the directory holds the code's disk alone.
+        disk_only: Option<Claim>,
     },
+}
+
+/// The build of what a deployment still lacks: running, or failed and waiting for its next try.
+#[derive(Clone, Copy)]
+struct Claim {
+    /// When the build started, or failed.
+    since: Instant,
+    building: bool,
+    failures: u32,
+}
+
+impl Claim {
+    fn starting(now: Instant) -> Self {
+        Self {
+            since: now,
+            building: true,
+            failures: 0,
+        }
+    }
+
+    /// Whether a failed build's wait is over.
+    fn due(&self, now: Instant) -> bool {
+        let wait = RETRY_AFTER * 2u32.pow(self.failures.saturating_sub(1));
+        !self.building && self.failures < MAX_FAILURES && now.duration_since(self.since) >= wait
+    }
+}
+
+impl Entry {
+    fn claim(&mut self) -> Option<&mut Claim> {
+        match &mut self.state {
+            Snapshot::Unavailable(claim) => Some(claim),
+            Snapshot::Built { disk_only, .. } => disk_only.as_mut(),
+        }
+    }
+
+    fn building(&self) -> bool {
+        match &self.state {
+            Snapshot::Unavailable(claim) => claim.building,
+            Snapshot::Built { disk_only, .. } => disk_only.is_some_and(|claim| claim.building),
+        }
+    }
 }
 
 /// What a deployment's VM starts with.
@@ -79,9 +128,11 @@ pub(super) struct BuiltCode {
 }
 
 impl CodeSnapshots {
-    pub fn new(root: PathBuf) -> Self {
+    pub fn new(root: PathBuf, volume: PathBuf, quota: CodeQuota) -> Self {
         Self {
             root,
+            volume,
+            quota,
             salt: uuid::Uuid::new_v4().into_bytes(),
             snapshots: Mutex::default(),
         }
@@ -112,48 +163,108 @@ impl CodeSnapshots {
 
     pub fn get(&self, shape: VmShape, key: &str) -> Option<BuiltCode> {
         let mut snapshots = self.snapshots.lock().unwrap();
-        match snapshots.get_mut(&(shape, key.to_owned()))? {
-            Snapshot::Unavailable { .. } => None,
+        match &mut snapshots.get_mut(&(shape, key.to_owned()))?.state {
+            Snapshot::Unavailable(_) => None,
             Snapshot::Built {
                 directory,
                 used,
-                disk_only_since,
+                disk_only,
                 ..
             } => {
                 *used = Instant::now();
                 Some(BuiltCode {
                     disk: directory.join(code_disk::NAME),
-                    snapshot: disk_only_since.is_none().then(|| Template::at(directory)),
+                    snapshot: disk_only.is_none().then(|| Template::at(directory)),
                 })
             }
         }
     }
 
-    /// Whether the caller is the one to build what the deployment still lacks.
-    pub fn claim(&self, shape: VmShape, key: &str) -> bool {
-        self.claim_at(shape, key, Instant::now())
+    /// Whether the caller is the one to build what the deployment still lacks. Nobody is while
+    /// the disk is short of free space or `project` has its share of builds.
+    pub fn claim(&self, shape: VmShape, key: &str, project: &str) -> bool {
+        let disk_short = free_share(&self.volume) < self.quota.min_free_disk_share;
+        self.claim_at(shape, key, project, Instant::now(), disk_short)
     }
 
-    fn claim_at(&self, shape: VmShape, key: &str, now: Instant) -> bool {
+    fn claim_at(
+        &self,
+        shape: VmShape,
+        key: &str,
+        project: &str,
+        now: Instant,
+        disk_short: bool,
+    ) -> bool {
         let mut snapshots = self.snapshots.lock().unwrap();
-        let claimed = match snapshots.get_mut(&(shape, key.to_owned())) {
-            None => {
-                let claimed = Snapshot::Unavailable { since: now };
-                snapshots.insert((shape, key.to_owned()), claimed);
-                return true;
-            }
-            Some(Snapshot::Unavailable { since }) => since,
-            Some(Snapshot::Built {
-                disk_only_since: Some(since),
-                ..
-            }) => since,
-            Some(Snapshot::Built { .. }) => return false,
+        let id = (shape, key.to_owned());
+        let claim = match snapshots.get_mut(&id) {
+            Some(entry) => match entry.claim() {
+                Some(claim) if claim.due(now) => Some(*claim),
+                _ => return false,
+            },
+            None => None,
         };
-        let unclaimed = now.duration_since(*claimed) >= RETRY_AFTER;
-        if unclaimed {
-            *claimed = now;
+        if let Some(reason) = self.refusal(&snapshots, project, disk_short) {
+            tracing::info!(event = "firecracker_code_build_refused", reason, project_id = %project,
+                shape = %shape.key());
+            return false;
         }
-        unclaimed
+        let claim = Claim {
+            since: now,
+            building: true,
+            failures: claim.map_or(0, |claim| claim.failures),
+        };
+        match snapshots.get_mut(&id).and_then(Entry::claim) {
+            Some(failed) => *failed = claim,
+            None => {
+                let state = Snapshot::Unavailable(claim);
+                let project = project.to_owned();
+                snapshots.insert(id, Entry { project, state });
+            }
+        }
+        true
+    }
+
+    /// Why no build starts for `project` now, if none does.
+    fn refusal(
+        &self,
+        snapshots: &Snapshots,
+        project: &str,
+        disk_short: bool,
+    ) -> Option<&'static str> {
+        let building = snapshots
+            .values()
+            .filter(|entry| entry.project == project && entry.building())
+            .count();
+        match (disk_short, building >= self.quota.builds_per_project) {
+            (true, _) => Some("disk_short"),
+            (false, true) => Some("project_builds"),
+            (false, false) => None,
+        }
+    }
+
+    /// Ends a build that failed: its deployment gets another after a wait that doubles with each
+    /// failure, or none when `error` says the code itself cannot be built.
+    pub fn failed(&self, shape: VmShape, key: &str, error: &anyhow::Error) {
+        self.failed_at(shape, key, retried(&format!("{error:#}")), Instant::now());
+    }
+
+    fn failed_at(&self, shape: VmShape, key: &str, retried: bool, now: Instant) {
+        let mut snapshots = self.snapshots.lock().unwrap();
+        let Some(claim) = snapshots
+            .get_mut(&(shape, key.to_owned()))
+            .and_then(Entry::claim)
+        else {
+            return;
+        };
+        *claim = Claim {
+            since: now,
+            building: false,
+            failures: match retried {
+                true => claim.failures + 1,
+                false => MAX_FAILURES,
+            },
+        };
     }
 
     pub fn directory(&self, shape: VmShape, key: &str) -> PathBuf {
@@ -184,29 +295,29 @@ impl CodeSnapshots {
     fn built(&self, shape: VmShape, key: &str, snapshot: bool) -> bool {
         let directory = self.directory(shape, key);
         let mut snapshots = self.snapshots.lock().unwrap();
-        let claimed = match snapshots.get(&(shape, key.to_owned())) {
-            Some(Snapshot::Unavailable { since }) => *since,
-            Some(Snapshot::Built { .. }) => Instant::now(),
-            None => return false,
+        let Some(entry) = snapshots.get_mut(&(shape, key.to_owned())) else {
+            return false;
         };
-        let built = Snapshot::Built {
+        let claim = entry
+            .claim()
+            .map_or_else(|| Claim::starting(Instant::now()), |claim| *claim);
+        entry.state = Snapshot::Built {
             bytes: disk_bytes(&directory),
             directory,
             used: Instant::now(),
-            disk_only_since: (!snapshot).then_some(claimed),
+            disk_only: (!snapshot).then_some(claim),
         };
-        snapshots.insert((shape, key.to_owned()), built);
         true
     }
 
     /// Deletes snapshots no VM started from for `unused`, then the least recently used until the
-    /// rest fit in [`BUDGET_BYTES`].
+    /// rest fit in the quota, and forgets the failures that old.
     pub async fn collect(&self, unused: Duration) {
         let evicted = evict(
             &mut self.snapshots.lock().unwrap(),
             Instant::now(),
             unused,
-            BUDGET_BYTES,
+            &self.quota,
         );
         for directory in evicted {
             let _ = tokio::fs::remove_dir_all(directory).await;
@@ -229,29 +340,57 @@ fn code_of(key: &str) -> &str {
     key.split_once(SECRETS_MARK).map_or(key, |(code, _)| code)
 }
 
-/// Forgets the built snapshots that are unused or over `budget` and returns their directories. One
-/// being built is not counted and stays.
-fn evict(snapshots: &mut Snapshots, now: Instant, unused: Duration, budget: u64) -> Vec<PathBuf> {
+/// Whether a build that failed with `error` is worth another try.
+fn retried(error: &str) -> bool {
+    !UNRETRIED.iter().any(|unretried| error.contains(unretried))
+}
+
+/// Forgets the built snapshots that are unused, over the quota's budget or more than it keeps for
+/// their project, and returns their directories. One being built is not counted and stays. A
+/// failed build is forgotten once `unused` passed, so its deployment gets new tries.
+fn evict(
+    snapshots: &mut Snapshots,
+    now: Instant,
+    unused: Duration,
+    quota: &CodeQuota,
+) -> Vec<PathBuf> {
+    snapshots.retain(|_, entry| match entry.state {
+        Snapshot::Unavailable(claim) => claim.building || now.duration_since(claim.since) <= unused,
+        Snapshot::Built { .. } => true,
+    });
     let mut built: Vec<_> = snapshots
         .iter()
-        .filter_map(|(key, snapshot)| match snapshot {
-            Snapshot::Built { used, bytes, .. } => Some((*used, *bytes, key.clone())),
-            Snapshot::Unavailable { .. } => None,
+        .filter(|(_, entry)| !entry.building())
+        .filter_map(|(key, entry)| match entry.state {
+            Snapshot::Built { used, bytes, .. } => Some((used, bytes, key.clone())),
+            Snapshot::Unavailable(_) => None,
         })
         .collect();
     built.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
     let mut kept_bytes = 0;
+    let mut kept_of = HashMap::<String, usize>::new();
     let mut evicted = Vec::new();
     for (used, bytes, key) in built {
         kept_bytes += bytes;
-        if now.duration_since(used) <= unused && kept_bytes <= budget {
+        let kept = kept_of.entry(snapshots[&key].project.clone()).or_default();
+        *kept += 1;
+        let fits = kept_bytes <= quota.budget_bytes && *kept <= quota.kept_per_project;
+        if now.duration_since(used) <= unused && fits {
             continue;
         }
-        if let Some(Snapshot::Built { directory, .. }) = snapshots.remove(&key) {
+        if let Some(Snapshot::Built { directory, .. }) = snapshots.remove(&key).map(|e| e.state) {
             evicted.push(directory);
         }
     }
     evicted
+}
+
+/// The share of the disk under `volume` that is free, or all of it when it cannot be read.
+fn free_share(volume: &Path) -> f64 {
+    match nix::sys::statvfs::statvfs(volume) {
+        Ok(disk) if disk.blocks() > 0 => disk.blocks_available() as f64 / disk.blocks() as f64,
+        _ => 1.0,
+    }
 }
 
 /// What the directory's files hold on disk: the memory file and the code's disk are sparse.
@@ -318,6 +457,8 @@ pub(super) async fn build(
         publish_snapshot(config, &jail, "code.", directory).await?;
     }
     jail.remove().await;
+    // The next deployment built in this namespace gets none of this one's packets.
+    let _ = super::jail::forget_connections(TEMPLATE_SLOT).await;
     result
 }
 
