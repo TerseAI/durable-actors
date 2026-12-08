@@ -15,13 +15,16 @@ use tokio::sync::OnceCell;
 use super::{
     code_disk,
     config::{AgentConfig, IoLimits, Limit},
-    jail::{Jail, Limits, publish},
+    jail::{Jail, Limits},
+    memory::copy_sparse,
 };
 use crate::sandbox::firecracker::shape::VmShape;
 
 /// The network namespace reserved for building templates; VMs use 1 and up.
 pub(super) const TEMPLATE_SLOT: u32 = 0;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// More than Firecracker writes of any VM's devices and vCPUs.
+const MAX_STATE_BYTES: u64 = 64 << 20;
 
 pub(super) struct Templates {
     built: Mutex<HashMap<VmShape, Arc<OnceCell<PathBuf>>>>,
@@ -92,7 +95,7 @@ async fn build(config: &AgentConfig, shape: VmShape) -> Result<PathBuf> {
     let jail = Jail::create(&config.jails(), &format!("template-{}", shape.key()), 0).await?;
     let result = boot_and_snapshot(config, shape, &jail).await;
     if result.is_ok() {
-        publish_snapshot(config, &jail, "", &directory).await?;
+        publish_snapshot(config, &jail, "", shape, &directory).await?;
     }
     jail.remove().await;
     result?;
@@ -128,25 +131,31 @@ async fn boot_and_snapshot(config: &AgentConfig, shape: VmShape, jail: &Jail) ->
     .await?;
     vmm.kill().await?;
     logs.abort();
-    super::memory::drop_zero_pages(jail.path("memory")).await
+    Ok(())
 }
 
-/// Moves the snapshot the VM in `jail` wrote under `prefix` into `directory`. Every VM's
-/// Firecracker opens the state under the VM's own user. The memory is the agent's alone when it
-/// serves it, as it does for huge pages; otherwise each VM's Firecracker maps it too.
+/// Copies the snapshot the VM in `jail` wrote under `prefix` into `directory`, as files of the
+/// agent's own that no VM can change. Every VM's Firecracker opens the state under the VM's own
+/// user. The memory is the agent's alone when it serves it, as it does for huge pages; otherwise
+/// each VM's Firecracker maps it too.
 pub(super) async fn publish_snapshot(
     config: &AgentConfig,
     jail: &Jail,
     prefix: &str,
+    shape: VmShape,
     directory: &Path,
 ) -> Result<()> {
     let memory_mode = match config.guest_pages.filled_by_agent() {
         true => 0o400,
         false => 0o444,
     };
-    for (file, mode) in [("vmstate", 0o444), ("memory", memory_mode)] {
+    let memory_bytes = u64::from(shape.memory_mib) << 20;
+    for (file, mode, max_bytes) in [
+        ("vmstate", 0o444, MAX_STATE_BYTES),
+        ("memory", memory_mode, memory_bytes),
+    ] {
         let written = jail.path(&format!("{prefix}{file}"));
-        publish(written, directory.join(file), mode).await?;
+        copy_sparse(written, directory.join(file), mode, max_bytes).await?;
     }
     Ok(())
 }
@@ -158,8 +167,8 @@ pub(super) async fn link_images(config: &AgentConfig, jail: &Jail, code_disk: &P
     jail.link(&local.join("vmlinux"), "vmlinux").await?;
     jail.link(&local.join("rootfs.ext4"), "rootfs.ext4").await?;
     jail.link(code_disk, code_disk::NAME).await?;
-    let slot = jail.path("slot.pending");
-    tokio::fs::copy(local.join("slot.ext4"), &slot).await?;
+    let slot = jail.beside("slot.pending");
+    super::disks::copy_image(&local.join("slot.ext4"), &slot).await?;
     jail.adopt(&slot, "slot.img").await
 }
 

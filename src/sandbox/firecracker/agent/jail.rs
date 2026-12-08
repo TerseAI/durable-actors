@@ -101,11 +101,44 @@ impl Jail {
         self.root.join(name)
     }
 
-    /// Hands a file the agent made in the chroot, such as a socket, to the VM's user, who owns
-    /// the directory: a link under the name is not followed.
+    /// A path beside the chroot, where the agent alone writes.
+    pub fn beside(&self, name: &str) -> PathBuf {
+        self.root.with_file_name(name)
+    }
+
+    /// Hands a socket the agent bound in the chroot to the VM's user. That user owns the
+    /// directory and could have put a link, or another name of an image the node's VMs share,
+    /// under the socket's: only a socket is handed over, and by the file itself.
+    #[cfg(target_os = "linux")]
+    pub fn give(&self, name: &str) -> Result<()> {
+        use nix::{
+            fcntl::AtFlags,
+            unistd::{Gid, Uid, fchownat},
+        };
+        let socket = open_socket(&self.root, name)?;
+        let (user, group) = (Uid::from_raw(self.uid), Gid::from_raw(self.uid));
+        fchownat(&socket, "", Some(user), Some(group), AtFlags::AT_EMPTY_PATH)?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn give(&self, name: &str) -> Result<()> {
         std::os::unix::fs::lchown(self.path(name), Some(self.uid), Some(self.uid))?;
         Ok(())
+    }
+
+    /// Connects to a socket Firecracker made in the chroot. The VM's user could have left a link
+    /// to another VM's socket anywhere in `path`, so no link is followed.
+    #[cfg(target_os = "linux")]
+    async fn connect(&self, path: &str) -> io::Result<UnixStream> {
+        use std::os::fd::AsRawFd;
+        let socket = open_socket(&self.root, path)?;
+        UnixStream::connect(format!("/proc/self/fd/{}", socket.as_raw_fd())).await
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn connect(&self, path: &str) -> io::Result<UnixStream> {
+        UnixStream::connect(self.path(path)).await
     }
 
     /// Starts Firecracker in the jail, in network namespace `fc<slot>`, and waits for its API.
@@ -159,7 +192,7 @@ impl Jail {
 
     /// One request on the Firecracker API.
     pub async fn api(&self, method: &str, path: &str, body: Value) -> Result<()> {
-        let mut stream = UnixStream::connect(self.path("run/firecracker.socket")).await?;
+        let mut stream = self.connect("run/firecracker.socket").await?;
         let body = body.to_string();
         stream
             .write_all(
@@ -205,7 +238,7 @@ impl Jail {
     }
 
     async fn ask_guest(&self, message: Value) -> Result<Value> {
-        let stream = UnixStream::connect(self.path("vsock")).await?;
+        let stream = self.connect("vsock").await?;
         let mut reader = BufReader::new(stream).take(reply_cap(&message));
         reader
             .get_mut()
@@ -274,15 +307,8 @@ fn reply_cap(message: &Value) -> u64 {
     }
 }
 
-/// Moves a file a VM wrote out of its jail to `to`, as the agent's own and read-only: VMs that
-/// start from it must not be able to change it. `mode` says who reads it: the VMs' users when it
-/// is linked into their jails, or the agent alone.
-pub(super) async fn publish(from: PathBuf, to: PathBuf, mode: u32) -> Result<()> {
-    hand_over(from, to, 0, mode).await
-}
-
-/// Moves the file at `from` to `to` as `owner`'s, with `mode`. Both are set on the opened file
-/// before it moves, never by a name the VM's user could have pointed elsewhere.
+/// Moves the file at `from`, a path the agent alone writes, to `to` as `owner`'s, with `mode`.
+/// Both are set on the opened file, never by a name the VM's user could have pointed elsewhere.
 async fn hand_over(from: PathBuf, to: PathBuf, owner: u32, mode: u32) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         let file = open_guest_file(&from).with_context(|| format!("open {}", from.display()))?;
@@ -305,6 +331,26 @@ pub(super) fn open_guest_file(path: &Path) -> io::Result<File> {
     match metadata.is_file() && metadata.nlink() == 1 {
         true => Ok(file),
         false => Err(io::Error::other("not a regular file of its own")),
+    }
+}
+
+/// Opens the socket at `path` below the chroot `root`, following no link in `path`, as a
+/// descriptor that names the file and reads nothing.
+#[cfg(target_os = "linux")]
+fn open_socket(root: &Path, path: &str) -> io::Result<File> {
+    use nix::{
+        fcntl::{OFlag, OpenHow, ResolveFlag, open, openat2},
+        sys::stat::Mode,
+    };
+    use std::os::unix::fs::FileTypeExt;
+    let named = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let root = open(root, named | OFlag::O_DIRECTORY, Mode::empty())?;
+    let beneath = ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS;
+    let how = OpenHow::new().flags(named).resolve(beneath);
+    let socket = File::from(openat2(&root, path, how)?);
+    match socket.metadata()?.file_type().is_socket() {
+        true => Ok(socket),
+        false => Err(io::Error::other("not a socket")),
     }
 }
 

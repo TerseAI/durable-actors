@@ -454,7 +454,7 @@ pub(super) async fn build(
     let result = restore_and_snapshot(config, shape, &template, &jail, code).await;
     if result.is_ok() {
         create_private(directory).await?;
-        publish_snapshot(config, &jail, "code.", directory).await?;
+        publish_snapshot(config, &jail, "code.", shape, directory).await?;
     }
     jail.remove().await;
     // The next deployment built in this namespace gets none of this one's packets.
@@ -506,7 +506,7 @@ async fn restore_and_snapshot(
     .await?;
     vmm.kill().await?;
     logs.abort();
-    super::memory::drop_zero_pages(jail.path("code.memory")).await
+    Ok(())
 }
 
 #[cfg(test)]

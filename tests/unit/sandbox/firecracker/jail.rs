@@ -77,3 +77,87 @@ async fn only_a_reply_with_code_may_be_large() -> Result<()> {
     assert!(usage.to_string().contains("over its cap"), "{usage:#}");
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+mod sockets {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    use super::*;
+
+    /// Two VMs' chroots under one directory, the second with a guest that answers.
+    fn two_jails(directory: &Path) -> Result<(Jail, Jail)> {
+        let (ours, theirs) = (directory.join("ours"), directory.join("theirs"));
+        for root in [&ours, &theirs] {
+            std::fs::create_dir_all(root.join("run"))?;
+        }
+        Ok((jail(&ours), jail(&theirs)))
+    }
+
+    #[tokio::test]
+    async fn a_link_to_another_vms_socket_is_not_connected_to() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (ours, theirs) = two_jails(directory.path())?;
+        guest_replying(&theirs, format!("{}\n", json!({"ok": true})))?;
+        theirs.guest(json!({"op": "usage"})).await?;
+
+        symlink(theirs.path("vsock"), ours.path("vsock"))?;
+
+        assert!(ours.guest(json!({"op": "stop"})).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_directory_swapped_for_a_link_is_not_entered() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (ours, theirs) = two_jails(directory.path())?;
+        let _api = UnixListener::bind(theirs.path("run/firecracker.socket"))?;
+        assert!(ours.connect("run/firecracker.socket").await.is_err());
+        theirs.connect("run/firecracker.socket").await?;
+
+        std::fs::remove_dir(ours.path("run"))?;
+        symlink(theirs.path("run"), ours.path("run"))?;
+
+        assert!(ours.connect("run/firecracker.socket").await.is_err());
+        assert!(
+            ours.connect("../theirs/run/firecracker.socket")
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_shared_image_left_under_a_sockets_name_is_not_given_away() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (ours, _) = two_jails(directory.path())?;
+        let image = shared_image(directory.path())?;
+        let owner = std::fs::metadata(&image)?.uid();
+
+        std::fs::hard_link(&image, ours.path("vsock_9001"))?;
+        assert!(ours.give("vsock_9001").is_err());
+        std::fs::remove_file(ours.path("vsock_9001"))?;
+        symlink(&image, ours.path("vsock_9001"))?;
+        assert!(ours.give("vsock_9001").is_err());
+
+        assert_eq!(std::fs::metadata(&image)?.uid(), owner);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_socket_the_agent_bound_is_given_to_the_vms_user() -> Result<()> {
+        if !nix::unistd::geteuid().is_root() {
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        let (ours, _) = two_jails(directory.path())?;
+        let _listener = UnixListener::bind(ours.path("vsock_9001"))?;
+
+        ours.give("vsock_9001")?;
+
+        assert_eq!(
+            std::fs::metadata(ours.path("vsock_9001"))?.uid(),
+            FIRST_UID + 1
+        );
+        Ok(())
+    }
+}

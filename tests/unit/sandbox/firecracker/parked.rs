@@ -104,3 +104,23 @@ async fn a_link_parked_earlier_is_not_taken() -> Result<()> {
     assert!(parked.take(&actor("a")).is_none());
     assert_untouched(&image, written)
 }
+
+#[tokio::test]
+async fn a_parked_disk_is_the_agents_alone() -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let directory = tempfile::tempdir()?;
+    let parked = ParkedDatabases::new(directory.path().join("parked"), 72 * HOUR, 0.8);
+    let disk = directory.path().join("slot.img");
+    std::fs::write(&disk, b"db")?;
+    std::fs::set_permissions(&disk, PermissionsExt::from_mode(0o666))?;
+    if nix::unistd::geteuid().is_root() {
+        std::os::unix::fs::chown(&disk, Some(100_001), Some(100_001))?;
+    }
+
+    parked.park(&actor("a"), &disk).await?;
+
+    let kept = std::fs::metadata(parked.take(&actor("a")).unwrap())?;
+    assert_eq!(kept.permissions().mode() & 0o777, 0o600);
+    assert_eq!(kept.uid(), nix::unistd::geteuid().as_raw());
+    Ok(())
+}

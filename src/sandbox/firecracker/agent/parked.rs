@@ -46,13 +46,14 @@ impl ParkedDatabases {
         let _ = tokio::fs::remove_dir_all(self.path(actor)).await;
     }
 
-    /// Keeps `disk`, which a VM unmounted cleanly, as the actor's parked database. Whatever else
-    /// the VM left under the disk's name is deleted.
+    /// Keeps `disk`, which a VM unmounted cleanly, as the actor's parked database. It moves out
+    /// of the VM's jail first, then becomes the agent's own. Whatever else the VM left under the
+    /// disk's name is deleted.
     pub async fn park(&self, actor: &ActorKey, disk: &Path) -> Result<()> {
         let parked = self.fresh(actor).await?.join(DISK);
         tokio::fs::rename(disk, &parked).await?;
         match open_disk(&parked) {
-            Some(disk) => disk.set_modified(SystemTime::now())?,
+            Some(disk) => own(&disk)?,
             None => self.discard(actor).await,
         }
         Ok(())
@@ -87,6 +88,15 @@ impl ParkedDatabases {
         self.directory
             .join(URL_SAFE_NO_PAD.encode(digest(&SHA256, actor.storage_key().as_str().as_bytes())))
     }
+}
+
+/// Takes a parked disk from the user of the VM that wrote it, and notes when it was parked.
+fn own(disk: &File) -> std::io::Result<()> {
+    use nix::unistd::{getegid, geteuid};
+    use std::os::unix::fs::{PermissionsExt, fchown};
+    fchown(disk, Some(geteuid().as_raw()), Some(getegid().as_raw()))?;
+    disk.set_permissions(PermissionsExt::from_mode(0o600))?;
+    disk.set_modified(SystemTime::now())
 }
 
 /// The parked disk at `path`, if there is one. It came out of a jail whose VM's user could have

@@ -1,7 +1,7 @@
 //! Copies of the empty slot image made ahead of time, so a new actor's VM doesn't wait on one.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -62,14 +62,20 @@ impl EmptyDisks {
             "slot-{}.img",
             self.next.fetch_add(1, Ordering::Relaxed)
         ));
-        let status = tokio::process::Command::new("cp")
-            .arg("--sparse=always")
-            .arg(&self.template)
-            .arg(&disk)
-            .status()
-            .await
-            .context("copy the empty slot disk")?;
-        ensure!(status.success(), "copy of the empty slot disk failed");
+        copy_image(&self.template, &disk).await?;
         Ok(disk)
     }
+}
+
+/// Copies the empty slot image at `template` to `disk`, holes and all.
+pub(super) async fn copy_image(template: &Path, disk: &Path) -> Result<()> {
+    let status = tokio::process::Command::new("cp")
+        .arg("--sparse=always")
+        .arg(template)
+        .arg(disk)
+        .status()
+        .await
+        .context("copy the empty slot disk")?;
+    ensure!(status.success(), "copy of the empty slot disk failed");
+    Ok(())
 }
