@@ -30,13 +30,6 @@ fn counts_the_kills_in_the_actor_cgroup() {
 }
 
 #[test]
-fn reported_memory_leaves_out_the_executor_baseline() {
-    let baseline = u64::from(EXECUTOR_BASELINE_MIB) << 20;
-    assert_eq!(actor_memory_bytes(baseline + 4096), 4096);
-    assert_eq!(actor_memory_bytes(baseline - 1), 0);
-}
-
-#[test]
 fn cpu_time_leaves_out_idle_and_waiting() {
     let stat = "cpu  100 5 40 9000 30 2 3 7 0 0\ncpu0 100 5 40 9000 30 2 3 7 0 0\n";
     assert_eq!(cpu_usec(stat), 150 * 10_000);

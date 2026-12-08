@@ -42,18 +42,12 @@ fn only_an_actor_without_a_cpu_limit_gets_the_nodes_vcpus() {
 }
 
 #[test]
-fn the_executor_cgroup_holds_the_limit_plus_the_executor_baseline() {
-    let mib = |mib: u32| u64::from(mib) * 1024 * 1024;
-    assert_eq!(
-        executor_memory_max_bytes(&resources(250, None, 300)),
-        mib(300 + EXECUTOR_BASELINE_MIB)
-    );
+fn the_executor_cgroup_holds_exactly_the_limit() {
+    let limit = 300 * 1024 * 1024;
+    assert_eq!(executor_memory_max_bytes(&resources(250, None, 300)), limit);
     let limit_unset = ResourceLimits {
         memory_limit_mib: None,
         ..resources(250, None, 300)
     };
-    assert_eq!(
-        executor_memory_max_bytes(&limit_unset),
-        mib(300 + EXECUTOR_BASELINE_MIB)
-    );
+    assert_eq!(executor_memory_max_bytes(&limit_unset), limit);
 }

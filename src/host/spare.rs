@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use tokio::net::TcpListener;
 
 use super::config::{ActorHostConfig, executor_runtime};
+use super::executor_cgroup::ExecutorCgroup;
 use super::process::{HostStartupTimings, serve_assigned_host, spawn_executor_process};
 use crate::actor::{ActorExecutorListener, WarmExecutor};
 use crate::bucket::WarmStorage;
@@ -48,8 +49,8 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     let mut javascript = spawn_executor_process(true, &mut ipc, runtime)?;
     let resumes = std::env::var_os("DURABLE_ACTORS_SPARE_RESUME_FILE");
     let (executor, storage, mut connections, node_cache, token, prepared) = match resumes {
-        Some(resume) => warm_across_snapshot(ipc, &ready, resume.into()).await?,
-        None => warm(ipc).await?,
+        Some(resume) => warm_across_snapshot(ipc, &javascript, &ready, resume.into()).await?,
+        None => warm(ipc, &javascript).await?,
     };
     ensure!(token.len() >= 32, "spare token is too short");
     let (send, mut receive) = tokio::sync::oneshot::channel();
@@ -145,17 +146,14 @@ type Warmed = (
     Option<String>,
 );
 
-async fn warm(ipc: ActorExecutorListener) -> Result<Warmed> {
+async fn warm(ipc: ActorExecutorListener, javascript: &tokio::process::Child) -> Result<Warmed> {
     let (warmed, control_plane, node_cache) = tokio::join!(
         async {
-            tokio::try_join!(
-                async { tokio::time::timeout(Duration::from_secs(30), ipc.accept_warm()).await? },
-                async {
-                    let storage = WarmStorage::new().await?;
-                    storage.preconnect().await;
-                    anyhow::Ok(storage)
-                },
-            )
+            tokio::try_join!(warm_executor(ipc, javascript), async {
+                let storage = WarmStorage::new().await?;
+                storage.preconnect().await;
+                anyhow::Ok(storage)
+            })
         },
         prewarm_control_plane(std::env::var("DURABLE_ACTORS_CONTROL_PLANE_URL").ok()),
         crate::node_cache::NodeCacheConnection::warm_from_env(),
@@ -178,11 +176,12 @@ async fn warm(ipc: ActorExecutorListener) -> Result<Warmed> {
 /// spare already takes its assignment.
 async fn warm_across_snapshot(
     ipc: ActorExecutorListener,
+    javascript: &tokio::process::Child,
     ready: &str,
     resume: std::path::PathBuf,
 ) -> Result<Warmed> {
     let (mut executor, storage, ()) = tokio::try_join!(
-        async { tokio::time::timeout(Duration::from_secs(30), ipc.accept_warm()).await? },
+        warm_executor(ipc, javascript),
         WarmStorage::new(),
         super::actor_database::warm_sqlite("/tmp/warm.sqlite3".into()),
     )?;
@@ -194,6 +193,19 @@ async fn warm_across_snapshot(
     // A resumed clone reports ready before its first storage connection, which takes longer.
     storage.preconnect_in_background();
     Ok((executor, storage, None, node_cache, token, prepared))
+}
+
+/// The executor warms beside the host, whose cgroup keeps what that start allocates, and joins the
+/// actor's before it is handed any of the actor's code.
+async fn warm_executor(
+    ipc: ActorExecutorListener,
+    javascript: &tokio::process::Child,
+) -> Result<WarmExecutor> {
+    let executor = tokio::time::timeout(Duration::from_secs(30), ipc.accept_warm()).await??;
+    if let Some(cgroup) = ExecutorCgroup::from_env() {
+        cgroup.admit(javascript)?;
+    }
+    Ok(executor)
 }
 
 async fn reconnect(
@@ -255,7 +267,8 @@ async fn serve_guest_slot() -> Result<(Option<crate::node_cache::GuestSlotKeys>,
 }
 
 /// Waits for the VM's token. A VM that a deployment's snapshot is taken from is first handed the
-/// deployment's code: it installs it, has the executor import it and reports `prepared`.
+/// deployment's code: it installs it, has the executor import it and reports `prepared`, or
+/// `failed:` with the reason.
 async fn wait_for_token(
     resume: &Path,
     executor: &mut WarmExecutor,
@@ -271,7 +284,12 @@ async fn wait_for_token(
         if let (None, Some(path)) = (&prepared, &prepare)
             && let Some(code) = read_if_present(Path::new(path)).await?
         {
-            prepared = Some(install_prepared(&code, executor).await?);
+            let installed = install_prepared(&code, executor).await;
+            if let Err(error) = &installed {
+                // Init passes the reason to the node while this host's exit powers the VM off.
+                tokio::fs::write(ready, format!("failed: {error:#}\n")).await?;
+            }
+            prepared = Some(installed?);
             tokio::fs::remove_file(path).await?;
             tokio::fs::write(ready, b"prepared\n").await?;
         }

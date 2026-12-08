@@ -1,6 +1,6 @@
 //! PID 1 of a Firecracker guest. It starts the Rust host as a spare, streams the host's logs to the
-//! node over vsock and answers the node's agent on vsock 9000. The host's executor runs in a memory
-//! cgroup that init caps at the actor's limit. The VM is snapshotted with the spare
+//! node over vsock and answers the node's agent on vsock 9000. The host's executor, once warm, runs
+//! in a memory cgroup that init caps at the actor's limit. The VM is snapshotted with the spare
 //! parked at its resume gate; each VM restored from the snapshot is resumed with its own clock,
 //! entropy and token. When the host goes idle it exits, and init unmounts the actor's disk and
 //! powers the VM off.
@@ -43,16 +43,14 @@ use nix::{
 };
 use serde_json::{Value, json};
 
-use super::shape::EXECUTOR_BASELINE_MIB;
-
 const UID: u32 = 10000;
 const READY: &str = "/tmp/spare-ready";
 const RESUME: &str = "/tmp/spare-resume";
 const PREPARE: &str = "/tmp/spare-prepare";
 /// Written once the actor's disk is mounted, which init does after handing over the token.
 const SLOT_MOUNTED: &str = "/tmp/slot-mounted";
-/// Init and the host run in `vm/host`. The executor runs in `vm/actor`, which holds the actor's
-/// memory limit.
+/// Init and the host run in `vm/host`, where the executor starts. Once warm it runs in `vm/actor`,
+/// which holds the actor's memory limit.
 const CGROUPS: &str = "/sys/fs/cgroup";
 const VM_CGROUP: &str = "/sys/fs/cgroup/vm";
 const HOST_CGROUP: &str = "/sys/fs/cgroup/vm/host";
@@ -125,11 +123,12 @@ fn mount_filesystems() -> Result<()> {
     Ok(())
 }
 
-/// Puts the executor's memory, and nothing else, under the actor's limit. The host's user owns
-/// the member lists of `vm`, which moving a process below it takes, and of `vm/actor`; root keeps
-/// the limit, every other member list and the directories. So the host can move the executor it
-/// starts into `vm/actor`, and nothing the actor runs can leave it or raise its limit. Init joins
-/// `vm/host`, where the host it starts stays.
+/// Puts what the executor allocates for the actor, and nothing else, under the actor's limit. The
+/// host's user owns the member lists of `vm`, which moving a process below it takes, and of
+/// `vm/actor`; root keeps the limit, every other member list and the directories. So the host can
+/// move its warm executor into `vm/actor`, and nothing the actor runs can leave it or raise its
+/// limit. Init joins `vm/host`, where the host it starts stays and keeps the charge for what the
+/// executor held before it moved.
 fn create_cgroups() -> Result<()> {
     let enable_memory = |cgroup: &str| {
         fs::write(format!("{cgroup}/cgroup.subtree_control"), "+memory")
@@ -468,8 +467,8 @@ fn read_code(request: &Value) -> Result<Value> {
 /// guest has used.
 fn usage() -> Result<Value> {
     Ok(json!({
-        "memory_bytes": actor_memory_bytes(cgroup_bytes("memory.current")?),
-        "memory_peak_bytes": actor_memory_bytes(cgroup_bytes("memory.peak")?),
+        "memory_bytes": cgroup_bytes("memory.current")?,
+        "memory_peak_bytes": cgroup_bytes("memory.peak")?,
         "cpu_usec": cpu_usec(&fs::read_to_string("/proc/stat")?),
     }))
 }
@@ -478,12 +477,6 @@ fn cgroup_bytes(counter: &str) -> Result<u64> {
     let path = format!("{ACTOR_CGROUP}/{counter}");
     let bytes = fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
     Ok(bytes.trim().parse()?)
-}
-
-/// What the actor's code holds of its cgroup's `bytes`: its limit is what it gets on top of the
-/// executor's baseline.
-pub(crate) fn actor_memory_bytes(bytes: u64) -> u64 {
-    bytes.saturating_sub(u64::from(EXECUTOR_BASELINE_MIB) << 20)
 }
 
 /// CPU time the guest spent busy since it booted: `/proc/stat` counts hundredths of a second.
@@ -591,12 +584,17 @@ fn mount_slot() -> Result<()> {
 }
 
 /// Waits for the host to write one of `states` to its ready file, woken by each write in /tmp.
+/// Fails with the host's reason if it writes that it failed instead.
 fn await_state(states: &[&str], timeout: Duration) -> Result<String> {
     let changes = ready_file_changes()?;
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(state) = read_state().filter(|state| states.contains(&state.as_str())) {
+        let state = read_state().unwrap_or_default();
+        if states.contains(&state.as_str()) {
             return Ok(state);
+        }
+        if let Some(reason) = state.strip_prefix("failed: ") {
+            bail!("the host failed: {reason}");
         }
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             bail!("the host did not reach {states:?}");

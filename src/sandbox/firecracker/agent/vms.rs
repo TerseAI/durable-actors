@@ -586,6 +586,7 @@ impl Vms {
             return;
         }
         let (vms, vm) = (self.clone(), request.name.clone());
+        let project = request.actor.project_id.clone();
         let memory_max_bytes = executor_memory_max_bytes(&request.resources);
         tokio::spawn(async move {
             let started = Instant::now();
@@ -598,7 +599,8 @@ impl Vms {
                 }
                 Err(error) => {
                     tracing::warn!(event = "firecracker_code_snapshot_failed",
-                        error = %format!("{error:#}"), vm, "code snapshot not built");
+                        error = %format!("{error:#}"), vm, project_id = %project,
+                        "code snapshot not built");
                 }
             }
         });
