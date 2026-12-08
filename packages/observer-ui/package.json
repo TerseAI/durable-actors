@@ -1,6 +1,6 @@
 {
     "name": "durable-actors-observer",
-    "version": "0.24.0",
+    "version": "0.25.0",
     "description": "Embeddable React observer for Durable Actors",
     "type": "module",
     "license": "MIT",
