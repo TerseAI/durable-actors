@@ -80,6 +80,17 @@ impl Templates {
         Ok(Template::at(directory))
     }
 
+    /// Whether the shape's template is built.
+    pub fn holds(&self, shape: VmShape) -> bool {
+        let built = self.built.lock().unwrap();
+        built.get(&shape).is_some_and(|cell| cell.initialized())
+    }
+
+    pub fn count(&self) -> usize {
+        let built = self.built.lock().unwrap();
+        built.values().filter(|cell| cell.initialized()).count()
+    }
+
     /// Held by whoever uses the network namespace templates and snapshots are built in.
     pub async fn building(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.building.lock().await

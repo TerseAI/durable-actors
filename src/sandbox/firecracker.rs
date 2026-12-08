@@ -27,6 +27,7 @@ pub mod guest;
 mod identity;
 mod placeholders;
 mod shape;
+pub(crate) mod sizes;
 
 use agents::{Agent, AgentListing};
 use api::{CreateVm, Drain, Inventory};
@@ -444,6 +445,10 @@ impl SandboxCluster for Arc<Fleet> {
 
     fn starts_for_actors(&self) -> bool {
         true
+    }
+
+    fn prepare_sizes(&self, sizes: Vec<super::ResourceLimits>) {
+        self.prepare_templates(sizes);
     }
 
     fn retirement_proves_stop(&self) -> bool {

@@ -263,13 +263,16 @@ An actor's Firecracker microVM has the actor's memory limit plus 128 MiB for the
 
 An actor's CPU request (`cpuMillis` in `@Compute`, or `DURABLE_ACTORS_HOST_CPU_MILLIS` for an actor that sets none) is reserved: a node takes a VM only while the requests of its VMs fit in `FC_AGENT_CPU_MILLIS`, and when the node's CPU is busy each VM gets a share in proportion to its request. Snapshot builds get the smallest share.
 
+A VM restores from the template of its shape, its vCPUs and memory, which each node builds once. A node builds the template of the default actor size, `FC_AGENT_DEFAULT_RESOURCES`, before it serves. When a deployment is registered, the control plane asks every node for the templates of up to 8 of its actors' sizes. The pool manager asks each node it has not asked yet for those of every current deployment, up to 32 sizes, those most deployments use first. A node builds them in the background, one at a time between the code snapshots it builds, and builds no more ahead once it holds 32 templates. A VM whose shape has no template yet waits for its build, which takes a few seconds.
+
 The pool manager adds nodes when VMs take three quarters of the nodes' memory or of their CPU for requests, and gives up a node when one fewer would still be less than 35% full of both for 15 minutes.
 
-| Variable                  | Default                 | Description                                                                                              |
-| ------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------- |
-| `FC_AGENT_MEMORY_MIB`     | `16384`                 | Guest memory the node gives VMs, which their full sizes add up to at most. Set it to the huge-page pool. |
-| `FC_AGENT_CPU_MILLIS`     | The node's CPUs × 1000  | CPU the requests of the node's VMs add up to at most.                                                    |
-| `FC_AGENT_UNCAPPED_VCPUS` | The node's CPUs, ≤ 32   | vCPUs of a VM whose actor has no CPU limit.                                                              |
+| Variable                     | Default                                                  | Description                                                                                                 |
+| ---------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `FC_AGENT_MEMORY_MIB`        | `16384`                                                  | Guest memory the node gives VMs, which their full sizes add up to at most. Set it to the huge-page pool.    |
+| `FC_AGENT_CPU_MILLIS`        | The node's CPUs × 1000                                   | CPU the requests of the node's VMs add up to at most.                                                       |
+| `FC_AGENT_UNCAPPED_VCPUS`    | The node's CPUs, ≤ 32                                    | vCPUs of a VM whose actor has no CPU limit.                                                                 |
+| `FC_AGENT_DEFAULT_RESOURCES` | `{"cpuMillis":250,"memoryMib":256,"memoryLimitMib":256}` | The default actor size as resource limits JSON. Set it to the control plane's `DURABLE_ACTORS_HOST_*` size. |
 
 ## Firecracker scratch disks
 

@@ -81,6 +81,12 @@ impl Inventory {
     }
 }
 
+/// Has an agent build the templates of the VMs of these resources, in the background.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct PrepareTemplates {
+    pub resources: Vec<ResourceLimits>,
+}
+
 /// Drains an agent: its VMs get `deadline_seconds` to go idle before their hosts are stopped.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

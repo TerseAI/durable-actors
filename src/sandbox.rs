@@ -22,7 +22,7 @@ pub(crate) use local::LocalSandboxProvider;
 
 /// Kubernetes-style resources: `cpu_millis` and `memory_mib` are requests; an unset limit
 /// leaves that resource uncapped.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceLimits {
     pub cpu_millis: u32,
@@ -314,6 +314,8 @@ pub trait SandboxProvider: Send + Sync {
     /// [`Self::prefetch_secrets`] fetches for it are resolved; [`Self::ensure_host`] for that
     /// sandbox takes it.
     fn prestart(&self, _request: CreateSpareRequest) {}
+    /// Readies sandboxes of these sizes ahead of a deployment's actors, without delaying it.
+    fn prepare_sizes(&self, _sizes: Vec<ResourceLimits>) {}
     /// Retires the sandbox prestarted as `name`, unless a host took it.
     fn abandon_prestart(&self, _name: &str) {}
     /// Starts resolving the secrets of the host that sandbox `name` is for, before the host is

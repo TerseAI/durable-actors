@@ -206,6 +206,10 @@ impl SandboxProvider for RemoteSandboxProvider {
         self.prestarts.lock().unwrap().insert(name, start);
     }
 
+    fn prepare_sizes(&self, sizes: Vec<ResourceLimits>) {
+        self.cluster.prepare_sizes(sizes);
+    }
+
     fn prefetch_secrets(&self, name: &str, project_id: &str, revision: &[String]) -> Result<()> {
         self.secrets.check(project_id, revision)?;
         let fetch = self.fetch_secrets(project_id, revision);
@@ -416,6 +420,7 @@ pub(super) trait SandboxCluster: Send + Sync {
     async fn create_spare(&self, request: &CreateSpareRequest) -> Result<SpareHandle>;
     /// Runs as `spare` is handed to an actor, without delaying the assignment.
     fn claimed(&self, _spare: &SpareHandle) {}
+    fn prepare_sizes(&self, _sizes: Vec<ResourceLimits>) {}
     /// Whether every sandbox starts for its actor, so one can start before the actor is claimed.
     /// Such a sandbox is created with the secrets of its actor's project.
     fn starts_for_actors(&self) -> bool {

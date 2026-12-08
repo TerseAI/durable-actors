@@ -33,7 +33,7 @@ use crate::{
     bundle::ActorBundle,
     platform_events::sandboxes::KillReason,
     sandbox::{
-        SpareHandle,
+        ResourceLimits, SpareHandle,
         firecracker::{
             api::{CreateVm, Inventory},
             shape::{VmShape, executor_memory_max_bytes},
@@ -55,6 +55,9 @@ const KILL_POLL: Duration = Duration::from_millis(10);
 const CODE_SNAPSHOT_UNUSED: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long a deployment's first VM is given to install its code before a snapshot is built.
 const CODE_INSTALL_CHECKS: u32 = 60;
+/// The templates a node builds before a VM of their shape starts, the default size's included;
+/// past them a shape's template is built as its first VM starts.
+const MAX_PREPARED_TEMPLATES: usize = 32;
 
 pub(super) struct Vms {
     config: Arc<AgentConfig>,
@@ -65,6 +68,8 @@ pub(super) struct Vms {
     /// `None` where VMs get no scratch disk.
     scratch: Option<Arc<EmptyDisks>>,
     restores: Semaphore,
+    /// Held by the one request for templates being built, which later ones wait behind.
+    preparing: tokio::sync::Mutex<()>,
     telemetry: Telemetry,
     state: Mutex<State>,
     /// Held while a VM takes the actor's parked files or parks new ones.
@@ -153,6 +158,7 @@ impl Vms {
             disks,
             scratch,
             restores: Semaphore::new(config.restore_concurrency.max(1)),
+            preparing: tokio::sync::Mutex::new(()),
             telemetry,
             state: Mutex::new(State {
                 free_slots: (1..=config.slots).collect(),
@@ -187,6 +193,20 @@ impl Vms {
         let _memory = self.reserve_build(shape)?;
         self.templates.get(&self.config, shape).await?;
         Ok(())
+    }
+
+    /// Builds the templates of VMs of `resources` in the background, one at a time and behind
+    /// those asked for before. Each build takes the node's build lock on its own, so a code
+    /// snapshot waits for one template at most.
+    pub fn prepare_templates(self: &Arc<Self>, resources: Vec<ResourceLimits>) {
+        let shapes = self.shapes(&resources);
+        let vms = self.clone();
+        tokio::spawn(async move {
+            let _turn = vms.preparing.lock().await;
+            for shape in shapes {
+                vms.prepare_template(shape).await;
+            }
+        });
     }
 
     pub fn inventory(&self) -> Inventory {
@@ -426,8 +446,38 @@ impl Vms {
             .collect()
     }
 
-    fn shape(&self, resources: &crate::sandbox::ResourceLimits) -> VmShape {
+    fn shape(&self, resources: &ResourceLimits) -> VmShape {
         VmShape::of(resources).uncapped(resources, self.config.uncapped_vcpus)
+    }
+
+    /// The shapes of VMs of `resources`, each once.
+    fn shapes(&self, resources: &[ResourceLimits]) -> Vec<VmShape> {
+        let mut shapes = Vec::new();
+        for shape in resources.iter().map(|resources| self.shape(resources)) {
+            if !shapes.contains(&shape) {
+                shapes.push(shape);
+            }
+        }
+        shapes
+    }
+
+    /// A template the node has no room or memory for now is left to the shape's first VM.
+    async fn prepare_template(&self, shape: VmShape) {
+        if self.templates.holds(shape) {
+            return;
+        }
+        if self.templates.count() >= MAX_PREPARED_TEMPLATES {
+            return tracing::info!(event = "firecracker_template_deferred", shape = %shape.key(),
+                "template left to the shape's first VM");
+        }
+        let built = async {
+            let _memory = self.reserve_build(shape)?;
+            self.templates.get(&self.config, shape).await
+        };
+        if let Err(error) = built.await {
+            tracing::warn!(event = "firecracker_template_not_prepared", shape = %shape.key(),
+                error = %format!("{error:#}"), "template left to the shape's first VM");
+        }
     }
 
     fn reserve(

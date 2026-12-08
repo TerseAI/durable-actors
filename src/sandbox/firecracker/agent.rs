@@ -15,7 +15,7 @@ use axum::{
 };
 
 use super::{
-    api::{CreateVm, Drain, Inventory},
+    api::{CreateVm, Drain, Inventory, PrepareTemplates},
     identity::{IDENTITY_PATH, IdentityProof},
 };
 use crate::{
@@ -67,6 +67,7 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/inventory", get(inventory))
         .route("/vms", post(create))
         .route("/vms/{name}", delete(retire))
+        .route("/templates", post(prepare_templates))
         .route("/drain", post(drain).delete(undrain))
         .with_state(vms.clone())
         .merge(identity_routes(config.identity_token_file.clone()))
@@ -203,6 +204,14 @@ async fn retire(State(vms): State<Arc<Vms>>, Path(name): Path<String>) -> Status
         Retired::Running => StatusCode::GATEWAY_TIMEOUT,
         Retired::Unknown => StatusCode::NOT_FOUND,
     }
+}
+
+async fn prepare_templates(
+    State(vms): State<Arc<Vms>>,
+    Json(request): Json<PrepareTemplates>,
+) -> StatusCode {
+    vms.prepare_templates(request.resources);
+    StatusCode::ACCEPTED
 }
 
 async fn drain(State(vms): State<Arc<Vms>>, request: Option<Json<Drain>>) -> StatusCode {

@@ -337,6 +337,25 @@ async fn a_node_reserves_its_vms_cpu_requests_until_they_stop() -> Result<()> {
 }
 
 #[tokio::test]
+async fn templates_are_prepared_once_per_shape_of_the_nodes_own() -> Result<()> {
+    let vms = vms().await?;
+    let limited = |cpu_limit_millis, memory_mib| ResourceLimits {
+        cpu_millis: 125,
+        cpu_limit_millis,
+        memory_mib,
+        memory_limit_mib: Some(memory_mib),
+    };
+    let shapes = vms.shapes(&[
+        limited(None, 128),
+        limited(None, 100),
+        limited(Some(4000), 4096),
+    ]);
+    let shape = |vcpus, memory_mib| VmShape { vcpus, memory_mib };
+    assert_eq!(shapes, [shape(1, 256), shape(4, 4224)]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_build_vm_counts_against_the_nodes_memory_while_it_runs() -> Result<()> {
     let vms = vms().await?;
     let shape = vms.shape(&Default::default());

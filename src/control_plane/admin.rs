@@ -129,6 +129,39 @@ impl HostLaunchSpec {
         }
         Ok(())
     }
+
+    /// The sizes of the deployment's actors: the default one, then each other one their
+    /// `@Compute` settings give.
+    pub(crate) fn actor_resources(
+        &self,
+        defaults: &crate::sandbox::ResourceLimits,
+    ) -> Vec<crate::sandbox::ResourceLimits> {
+        let mut sizes = vec![defaults.clone()];
+        for options in self.sandboxes.values() {
+            let size = options.resources(defaults.clone());
+            if !sizes.contains(&size) {
+                sizes.push(size);
+            }
+        }
+        sizes
+    }
+}
+
+/// The actor sizes of the deployments a registry holds.
+pub(crate) struct RegisteredSizes {
+    pub registry: std::sync::Arc<dyn AdminRegistry>,
+    pub defaults: crate::sandbox::ResourceLimits,
+}
+
+#[async_trait]
+impl crate::sandbox::firecracker::sizes::DeploymentSizes for RegisteredSizes {
+    async fn sizes(&self) -> Result<Vec<Vec<crate::sandbox::ResourceLimits>>> {
+        let specs = self.registry.launch_specs().await?;
+        Ok(specs
+            .iter()
+            .map(|spec| spec.actor_resources(&self.defaults))
+            .collect())
+    }
 }
 
 #[async_trait]
