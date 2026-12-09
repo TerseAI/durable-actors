@@ -69,16 +69,18 @@ impl ReservationStore for RedisReservations {
         }
     }
 
-    async fn release(&self, activation: &Activation) -> Result<()> {
+    async fn release(&self, activation: &Activation, refund: bool) -> Result<()> {
         let prefix = self.prefix(&activation.organization);
         let member = activation.member()?;
         let mut command = redis::cmd("EVAL");
         command
             .arg(include_str!("release.lua"))
-            .arg(2)
+            .arg(3)
             .arg(format!("{prefix}:active"))
             .arg(format!("{prefix}:session:{member}"))
-            .arg(member);
+            .arg(format!("{prefix}:bucket"))
+            .arg(member)
+            .arg(refund);
         let _: i32 = self.redis.run(command).await?;
         Ok(())
     }

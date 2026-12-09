@@ -1685,9 +1685,10 @@ impl SandboxHostProvisioner {
         let launched = self
             .provision(spec, region, actor, request, node, started_at)
             .await;
-        if launched.is_err() {
+        if let Err(error) = &launched {
+            let refund = error.is::<NoCapacity>();
             admission
-                .release(organization, actor, &host, &session)
+                .release(organization, actor, &host, &session, refund)
                 .await;
         }
         launched

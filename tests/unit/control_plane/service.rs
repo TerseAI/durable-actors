@@ -1109,6 +1109,72 @@ async fn a_request_waits_for_room_until_its_deadline() -> Result<()> {
     Ok(())
 }
 
+struct FullSandboxes;
+
+#[async_trait]
+impl SandboxProvider for FullSandboxes {
+    async fn stopped_spares(&self, _: &[crate::sandbox::SpareHandle]) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    async fn ensure_host(&self, _: &EnsureHostRequest) -> Result<crate::sandbox::ActorHostHandle> {
+        Err(NoCapacity.into())
+    }
+
+    async fn terminate_hosts(&self, _: &TerminateHostsRequest) -> Result<HostTermination> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn launches_that_find_no_room_spend_no_start_tokens() -> Result<()> {
+    use super::super::organization_limits::{
+        ActorAdmission, MemoryReservations, OrganizationLimits,
+    };
+    let limits = OrganizationLimits {
+        max_active_actors: 10,
+        starts_per_second: 1,
+        start_burst: 1,
+    };
+    let reservations =
+        MemoryReservations::new(Arc::new(crate::clock::SystemClock), Duration::from_secs(60));
+    let provisioner = SandboxHostProvisioner::new(
+        Arc::new(FullSandboxes),
+        HostSandboxRuntimeConfig {
+            otlp_endpoint: None,
+            control_plane_url: "http://control".into(),
+            jwt_issuer: "issuer".into(),
+            invocation_jwt_audience: "invocation".into(),
+            host_idle_timeout_ms: 10_000,
+        },
+        test_issuer()?,
+        None,
+    )
+    .with_actor_admission(Arc::new(ActorAdmission::new(
+        limits,
+        Arc::new(reservations),
+    )));
+    let spec: HostLaunchSpec = serde_json::from_value(serde_json::json!({
+        "projectId":"default", "organizationId":"org-test", "imageRef":"image",
+        "workingDirectory":"/app", "secretRefs":[]
+    }))?;
+    let actor = ActorKey {
+        project_id: "default".into(),
+        actor_name: "Counter".into(),
+        actor_id: "one".into(),
+    };
+
+    for _ in 0..3 {
+        let claim = crate::ownership::testing::new_claim(&actor, &spec.host_config_key());
+        let launched = provisioner
+            .launch(&spec, "canada", &actor, &claim, None, None)
+            .await;
+        let failed = launched.err().context("a full platform starts no host")?;
+        assert!(failed.is::<NoCapacity>(), "{failed:#}");
+    }
+    Ok(())
+}
+
 struct FakeRoutingProvisioner {
     failed_regions: Vec<&'static str>,
     calls: Mutex<Vec<String>>,
