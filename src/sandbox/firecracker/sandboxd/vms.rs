@@ -22,7 +22,6 @@ use super::{
     disks::BlankDisks,
     jail::{Jail, Limits},
     logs::{ExitNote, LogSource, relay_console, relay_host_logs},
-    page_faults::Loading,
     parked::ParkedDatabases,
     size_snapshots::SizeSnapshots,
     telemetry::{self, Sample, Telemetry},
@@ -807,11 +806,7 @@ pub(super) async fn load_snapshot(
 ) -> Result<()> {
     let (memory, starts) = match config.huge_pages {
         true => {
-            let loading = Loading {
-                preload: config.preload_memory,
-                hot,
-            };
-            let starts = super::page_faults::serve(jail, loading)?;
+            let starts = super::page_faults::serve(jail, hot)?;
             (
                 json!({"backend_type": "Uffd", "backend_path": super::page_faults::SOCKET}),
                 Some(starts),

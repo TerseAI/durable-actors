@@ -10,47 +10,13 @@ use super::jail::Jail;
 
 pub(super) const SOCKET: &str = "uffd.sock";
 
-pub(super) struct Loading {
-    pub preload: bool,
-    pub hot: Option<PathBuf>,
-}
-
-pub(super) fn serve(jail: &Jail, loading: Loading) -> Result<oneshot::Receiver<()>> {
+/// `hot` lists the pages a restore of this snapshot touches first: they are loaded before the
+/// guest resumes, or recorded there on the snapshot's first restore.
+pub(super) fn serve(jail: &Jail, hot: Option<PathBuf>) -> Result<oneshot::Receiver<()>> {
     #[cfg(target_os = "linux")]
-    return linux::serve(jail, loading);
+    return linux::serve(jail, hot);
     #[cfg(not(target_os = "linux"))]
-    anyhow::bail!(
-        "{} needs userfaultfd (preload {}, hot {:?})",
-        jail.id,
-        loading.preload,
-        loading.hot
-    )
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-/// Offsets, relative to a region of `size` bytes, of the `page_size` pages that hold any of the
-/// file's `data` ranges (absolute offsets, as SEEK_DATA/SEEK_HOLE report them).
-pub(super) fn pages_with_data(
-    data: &[(u64, u64)],
-    region_offset: u64,
-    size: u64,
-    page_size: u64,
-) -> Vec<u64> {
-    let mut pages: Vec<u64> = Vec::new();
-    for &(start, end) in data {
-        let start = start.max(region_offset);
-        let end = end.min(region_offset + size);
-        if start >= end {
-            continue;
-        }
-        let first = (start - region_offset) / page_size * page_size;
-        for page in (first..end - region_offset).step_by(page_size as usize) {
-            if pages.last() != Some(&page) {
-                pages.push(page);
-            }
-        }
-    }
-    pages
+    anyhow::bail!("{} needs userfaultfd (hot {:?})", jail.id, hot)
 }
 
 #[cfg(target_os = "linux")]
@@ -66,7 +32,7 @@ mod linux {
         path::{Path, PathBuf},
         ptr::NonNull,
         sync::{
-            Arc, Condvar, Mutex, OnceLock,
+            Arc, Mutex, OnceLock,
             atomic::{AtomicU64, Ordering},
             mpsc,
         },
@@ -82,13 +48,12 @@ mod linux {
             mman::{MapFlags, ProtFlags, mmap, munmap},
             socket::{ControlMessageOwned, MsgFlags, recvmsg},
         },
-        unistd::{Whence, lseek},
     };
     use serde::Deserialize;
 
     use tokio::sync::oneshot;
 
-    use super::{Jail, Loading, SOCKET, pages_with_data};
+    use super::{Jail, SOCKET};
 
     const CONNECT_TIMEOUT_MS: u16 = 30_000;
     const UFFDIO_COPY: libc::c_ulong = 0xC028_AA03;
@@ -97,12 +62,10 @@ mod linux {
     const FAULT_ADDRESS_AT: usize = 16;
     /// Long enough to cover a VM's restore and its actor's first call.
     const RECORDING: Duration = Duration::from_millis(1500);
-    /// Every loader takes CPU from the node's actors; hot pages are the start's critical path, so
-    /// they get these threads and full preloads queue behind them.
+    /// Every loader takes CPU from the node's actors; staging measured 4 faster than 16 in bursts.
     const HOT_LOADERS: usize = 4;
-    const PRELOADS: usize = 2;
 
-    pub(super) fn serve(jail: &Jail, loading: Loading) -> Result<oneshot::Receiver<()>> {
+    pub(super) fn serve(jail: &Jail, hot: Option<PathBuf>) -> Result<oneshot::Receiver<()>> {
         let path = jail.path(SOCKET);
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
@@ -111,7 +74,7 @@ mod linux {
         let vm = jail.id.clone();
         let (started, starts) = oneshot::channel();
         std::thread::spawn(move || {
-            if let Err(error) = load(&vm, listener, memory, loading, started) {
+            if let Err(error) = load(&vm, listener, memory, hot, started) {
                 tracing::warn!(vm, error = %format!("{error:#}"), "VM memory not loaded");
             }
         });
@@ -122,28 +85,24 @@ mod linux {
         vm: &str,
         listener: UnixListener,
         memory: File,
-        loading: Loading,
+        hot_file: Option<PathBuf>,
         started: oneshot::Sender<()>,
     ) -> Result<()> {
         let stream = accept(&listener)?;
         let (uffd, regions) = receive(&stream)?;
-        let hot = loading.hot.as_deref().and_then(read_hot);
-        let recording = loading.hot.is_some() && hot.is_none();
-        let guest = Arc::new(Guest::new(uffd, regions, memory, recording)?);
+        let hot = hot_file.as_deref().and_then(read_hot);
+        let recording = hot_file.is_some() && hot.is_none();
+        let guest = Arc::new(Guest::new(uffd, regions, &memory, recording)?);
         let background = guest.clone();
         let vm = vm.to_owned();
         std::thread::spawn(move || {
-            match (hot, loading.hot) {
-                (Some(hot), _) => background.load_hot(&vm, hot),
-                (None, Some(path)) => {
-                    let _ = started.send(());
-                    background.record(&path);
-                    return background.finish(vm, loading.preload);
-                }
-                (None, None) => {}
+            if let Some(hot) = hot {
+                background.load_hot(&vm, hot);
             }
             let _ = started.send(());
-            background.finish(vm, loading.preload);
+            if let (true, Some(path)) = (recording, hot_file) {
+                background.record(&path, &vm);
+            }
         });
         guest.answer_faults(&stream)
     }
@@ -195,7 +154,6 @@ mod linux {
     struct Guest {
         uffd: OwnedFd,
         regions: Vec<Region>,
-        memory: File,
         mapped: Mapping,
         loaded: Vec<AtomicU64>,
         waited_on: Mutex<Option<Vec<u64>>>,
@@ -205,7 +163,7 @@ mod linux {
         fn new(
             uffd: OwnedFd,
             mut regions: Vec<Region>,
-            memory: File,
+            memory: &File,
             recording: bool,
         ) -> Result<Self> {
             let mut pages = 0;
@@ -214,7 +172,7 @@ mod linux {
                 region.first_page = pages;
                 pages += region.size.div_ceil(region.page_size) as usize;
             }
-            let mapped = Mapping::of(&memory)?;
+            let mapped = Mapping::of(memory)?;
             let end = regions
                 .iter()
                 .map(|region| region.offset + region.size)
@@ -227,25 +185,9 @@ mod linux {
                 uffd,
                 mapped,
                 regions,
-                memory,
                 loaded: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
                 waited_on: Mutex::new(recording.then(Vec::new)),
             })
-        }
-
-        fn finish(&self, vm: String, preload: bool) {
-            if !preload {
-                return;
-            }
-            let _slot = preloads().enter();
-            let started = Instant::now();
-            let loaded_bytes = self.load_all();
-            tracing::info!(
-                event = "firecracker_vm_memory_loaded",
-                vm,
-                loaded_bytes,
-                duration_ms = started.elapsed().as_secs_f64() * 1000.0
-            );
         }
 
         fn load_hot(self: &Arc<Self>, vm: &str, hot: Vec<u64>) {
@@ -278,12 +220,13 @@ mod linux {
             );
         }
 
-        fn record(&self, path: &Path) {
+        /// First restores of one snapshot can record at once; the last rename wins.
+        fn record(&self, path: &Path, vm: &str) {
             std::thread::sleep(RECORDING);
             let Some(waited_on) = self.waited_on.lock().unwrap().take() else {
                 return;
             };
-            let pending = PathBuf::from(format!("{}.pending", path.display()));
+            let pending = PathBuf::from(format!("{}.{vm}.pending", path.display()));
             let written = serde_json::to_vec(&waited_on)
                 .map_err(anyhow::Error::from)
                 .and_then(|list| Ok(std::fs::write(&pending, list)?))
@@ -298,25 +241,6 @@ mod linux {
                 .iter()
                 .enumerate()
                 .find(|(_, region)| (region.offset..region.offset + region.size).contains(&offset))
-        }
-
-        /// Holes are left for the guest to ask for, so pages of zeros take no memory until then.
-        fn load_all(&self) -> u64 {
-            let mut loaded = 0;
-            for (index, region) in self.regions.iter().enumerate() {
-                let data =
-                    match data_ranges(&self.memory, region.offset, region.offset + region.size) {
-                        Ok(data) => data,
-                        Err(_) => return loaded,
-                    };
-                for at in pages_with_data(&data, region.offset, region.size, region.page_size) {
-                    match self.copy(index, region, at) {
-                        Ok(()) => loaded += region.page_size,
-                        Err(_) => return loaded,
-                    }
-                }
-            }
-            loaded
         }
 
         fn answer_faults(&self, firecracker: &UnixStream) -> Result<()> {
@@ -438,22 +362,6 @@ mod linux {
         }
     }
 
-    fn data_ranges(file: &File, start: u64, end: u64) -> Result<Vec<(u64, u64)>> {
-        let mut ranges = Vec::new();
-        let mut at = start as i64;
-        while (at as u64) < end {
-            let data = match lseek(file, at, Whence::SeekData) {
-                Ok(data) => data,
-                Err(Errno::ENXIO) => break,
-                Err(error) => return Err(error.into()),
-            };
-            let hole = lseek(file, data, Whence::SeekHole)?;
-            ranges.push((data as u64, hole as u64));
-            at = hole;
-        }
-        Ok(ranges)
-    }
-
     type Job = Box<dyn FnOnce() + Send>;
 
     struct Loaders(Mutex<mpsc::Sender<Job>>);
@@ -485,39 +393,6 @@ mod linux {
         })
     }
 
-    struct Gate {
-        free: Mutex<usize>,
-        freed: Condvar,
-    }
-
-    struct Entered(&'static Gate);
-
-    impl Gate {
-        fn enter(&'static self) -> Entered {
-            let mut free = self
-                .freed
-                .wait_while(self.free.lock().unwrap(), |free| *free == 0)
-                .unwrap();
-            *free -= 1;
-            Entered(self)
-        }
-    }
-
-    impl Drop for Entered {
-        fn drop(&mut self) {
-            *self.0.free.lock().unwrap() += 1;
-            self.0.freed.notify_one();
-        }
-    }
-
-    fn preloads() -> &'static Gate {
-        static GATE: Gate = Gate {
-            free: Mutex::new(PRELOADS),
-            freed: Condvar::new(),
-        };
-        &GATE
-    }
-
     #[repr(C)]
     struct CopyRequest {
         to: u64,
@@ -527,7 +402,3 @@ mod linux {
         copied: i64,
     }
 }
-
-#[cfg(test)]
-#[path = "../../../../tests/unit/sandbox/firecracker/page_faults.rs"]
-mod tests;
