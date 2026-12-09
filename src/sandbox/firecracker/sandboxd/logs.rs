@@ -1,7 +1,8 @@
 use std::{
     collections::BTreeMap,
     io::Write,
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{Arc, OnceLock, mpsc},
+    time::Duration,
 };
 
 use serde_json::value::RawValue;
@@ -9,7 +10,7 @@ use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     net::UnixListener,
     process::Child,
-    sync::Semaphore,
+    sync::{Semaphore, watch},
 };
 
 use super::jail::{Jail, LOG_PORT};
@@ -23,11 +24,21 @@ const CONNECTIONS_PER_VM: usize = 4;
 const QUEUED_LINES: usize = 65_536;
 
 #[derive(Clone, Default)]
-pub(super) struct ExitNote(Arc<Mutex<Option<String>>>);
+pub(super) struct ExitNote(Arc<watch::Sender<Option<String>>>);
 
 impl ExitNote {
     pub fn reason(&self) -> Option<String> {
-        self.0.lock().unwrap().clone()
+        self.0.borrow().clone()
+    }
+
+    /// The guest's exit line can reach the sandboxd just after its VMM exits.
+    pub async fn settle(&self, grace: Duration) {
+        let mut reason = self.0.subscribe();
+        let _ = tokio::time::timeout(grace, reason.wait_for(Option::is_some)).await;
+    }
+
+    fn set(&self, reason: &str) {
+        self.0.send_replace(Some(reason.trim().to_owned()));
     }
 }
 
@@ -48,7 +59,7 @@ async fn print_console(stream: impl AsyncRead + Unpin, vm: String, note: ExitNot
     while next_line(&mut reader, &mut buffer).await {
         let line = String::from_utf8_lossy(&buffer);
         if let Some(reason) = line.trim().strip_prefix("FC_EXIT ") {
-            *note.0.lock().unwrap() = Some(reason.trim().to_owned());
+            note.set(reason);
         }
         tracing::info!(event = "firecracker_console", vm = %vm, line = %line.trim_end());
     }
@@ -88,7 +99,7 @@ async fn relay_connection(
         let line = String::from_utf8_lossy(&buffer);
         let line = line.trim_end_matches('\n');
         match line.trim().strip_prefix("FC_EXIT ") {
-            Some(reason) => *note.0.lock().unwrap() = Some(reason.trim().to_owned()),
+            Some(reason) => note.set(reason),
             None => print(source.map_or_else(|| line.to_owned(), |source| source.tag(line))),
         }
     }

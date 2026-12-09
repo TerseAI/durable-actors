@@ -2,10 +2,7 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::process::CommandExt,
-    },
+    os::{fd::AsRawFd, unix::process::CommandExt},
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -24,10 +21,7 @@ use nix::{
     sys::{
         inotify::{AddWatchFlags, InitFlags, Inotify},
         reboot::{RebootMode, reboot},
-        socket::{
-            AddressFamily, Backlog, SockFlag, SockType, VsockAddr, accept4, bind, connect, listen,
-            socket,
-        },
+        socket::{AddressFamily, SockFlag, SockType, socket},
         time::TimeSpec,
         wait::{WaitStatus, waitpid},
     },
@@ -35,6 +29,7 @@ use nix::{
     unistd::{Gid, Pid, Uid, chown},
 };
 use serde_json::{Value, json};
+use vsock::{VMADDR_CID_ANY, VsockListener, VsockStream};
 
 const UID: u32 = 10000;
 const READY: &str = "/tmp/spare-ready";
@@ -244,7 +239,7 @@ fn forward_logs(output: impl Read + Send + 'static) {
             }
         }
     });
-    let mut connection: Option<File> = None;
+    let mut connection: Option<VsockStream> = None;
     while let Ok(mut batch) = pending.recv() {
         while batch.len() < LOG_BATCH_BYTES
             && let Ok(line) = pending.try_recv()
@@ -296,37 +291,19 @@ fn ready_file_changes() -> Result<&'static Inotify> {
     Ok(CHANGES.get_or_init(|| changes))
 }
 
-fn connect_node(port: u32) -> Result<File> {
-    let connection = socket(
-        AddressFamily::Vsock,
-        SockType::Stream,
-        SockFlag::SOCK_CLOEXEC,
-        None,
-    )?;
-    connect(connection.as_raw_fd(), &VsockAddr::new(HOST_CID, port))?;
-    Ok(File::from(connection))
+fn connect_node(port: u32) -> Result<VsockStream> {
+    Ok(VsockStream::connect_with_cid_port(HOST_CID, port)?)
 }
 
 fn serve_sandboxd() -> Result<()> {
-    let listener = socket(
-        AddressFamily::Vsock,
-        SockType::Stream,
-        SockFlag::SOCK_CLOEXEC,
-        None,
-    )?;
-    bind(
-        listener.as_raw_fd(),
-        &VsockAddr::new(libc::VMADDR_CID_ANY, INIT_PORT),
-    )?;
-    listen(&listener, Backlog::new(16)?)?;
+    let listener = VsockListener::bind_with_cid_port(VMADDR_CID_ANY, INIT_PORT)?;
     loop {
-        let accepted = accept4(listener.as_raw_fd(), SockFlag::SOCK_CLOEXEC)?;
-        let connection = unsafe { File::from_raw_fd(accepted) };
+        let (connection, _) = listener.accept()?;
         thread::spawn(move || serve(connection));
     }
 }
 
-fn serve(mut connection: File) {
+fn serve(mut connection: VsockStream) {
     let mut line = String::new();
     let reply = match BufReader::new(&connection).read_line(&mut line) {
         Err(error) => Err(error.into()),
@@ -422,7 +399,7 @@ fn prepare(line: String) -> Result<Value> {
     Ok(json!({}))
 }
 
-fn send_code(connection: &mut File, line: &str) -> Result<()> {
+fn send_code(connection: &mut VsockStream, line: &str) -> Result<()> {
     use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
     #[derive(serde::Deserialize)]
     struct Read<'a> {

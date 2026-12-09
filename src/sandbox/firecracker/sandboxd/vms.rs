@@ -9,8 +9,12 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use futures_util::future::join_all;
 use serde_json::json;
-use tokio::{process::Child, sync::Semaphore};
-use tokio_util::task::AbortOnDropHandle;
+use tokio::{
+    process::Child,
+    sync::{Notify, Semaphore},
+    task::JoinHandle,
+};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use super::{
     config::SandboxdConfig,
@@ -37,7 +41,7 @@ use crate::{
 };
 
 const VMM_OVERHEAD_MIB: u32 = 64;
-const REAP_INTERVAL: Duration = Duration::from_millis(250);
+const EXIT_NOTE_GRACE: Duration = Duration::from_millis(250);
 /// A guest too busy to answer in time misses one usage sample.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
 /// A cell that used less CPU than this since its last sample keeps its memory figure, without
@@ -56,6 +60,7 @@ pub(super) struct Vms {
     restores: Semaphore,
     telemetry: Telemetry,
     state: Mutex<State>,
+    standby_wanted: Notify,
     actors: Mutex<HashMap<ActorKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -81,7 +86,7 @@ struct Vm {
     _memory: MemoryLease,
     actor: ActorKey,
     jail: Jail,
-    vmm: Option<Child>,
+    vmm: Option<Vmm>,
     exit: ExitNote,
     tasks: Vec<AbortOnDropHandle<()>>,
     retiring: bool,
@@ -90,6 +95,12 @@ struct Vm {
     memory_bytes: Option<u64>,
     oom_kills: u64,
     furnished: bool,
+}
+
+/// The VMM process belongs to the task that waits for it to exit.
+struct Vmm {
+    stop: CancellationToken,
+    exited: JoinHandle<()>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -124,6 +135,7 @@ impl Vms {
                 free_cells: (1..=config.cells).collect(),
                 ..State::default()
             }),
+            standby_wanted: Notify::new(),
             actors: Mutex::default(),
             config,
         })
@@ -184,25 +196,20 @@ impl Vms {
             return false;
         };
         vm.retiring = true;
-        if let Some(vmm) = vm.vmm.as_mut() {
-            let _ = vmm.start_kill();
+        if let Some(vmm) = &vm.vmm {
+            vmm.stop.cancel();
         }
         true
     }
 
     pub async fn maintain(self: Arc<Self>) {
         tokio::spawn(self.clone().report_usage_every(telemetry::USAGE_INTERVAL));
-        let mut reap = tokio::time::interval(REAP_INTERVAL);
         let mut collect = tokio::time::interval(Duration::from_secs(60));
         loop {
-            tokio::select! {
-                _ = reap.tick() => self.reap().await,
-                _ = collect.tick() => {
-                    self.code.collect(DEPLOYMENT_SNAPSHOT_UNUSED).await;
-                    if let Err(error) = self.parked.collect().await {
-                        tracing::warn!(error = %format!("{error:#}"), "parked actors not collected");
-                    }
-                }
+            collect.tick().await;
+            self.code.collect(DEPLOYMENT_SNAPSHOT_UNUSED).await;
+            if let Err(error) = self.parked.collect().await {
+                tracing::warn!(error = %format!("{error:#}"), "parked actors not collected");
             }
         }
     }
@@ -217,8 +224,8 @@ impl Vms {
             if !existing.retiring {
                 return Err(CreateError::Exists);
             }
-            // The control plane replaces a VM it retired under the same name; the reaper still
-            // cleans up the old one.
+            // The control plane replaces a VM it retired under the same name; the old one is still
+            // cleaned up when its VMM exits.
             let old = state.vms.remove(&request.name).expect("checked above");
             state
                 .vms
@@ -229,6 +236,9 @@ impl Vms {
             .take(size.memory_mib)
             .ok_or(CreateError::Unavailable("the node's VM memory is full"))?;
         let standby = state.standby.pop_front();
+        if standby.is_some() {
+            self.standby_wanted.notify_one();
+        }
         let cell = match &standby {
             Some(standby) => standby.cell,
             None => state
@@ -338,7 +348,7 @@ impl Vms {
                 }
             };
             let Some(cell) = cell else {
-                tokio::time::sleep(REAP_INTERVAL).await;
+                self.standby_wanted.notified().await;
                 continue;
             };
             match self.standby_vmm(cell).await {
@@ -458,7 +468,7 @@ impl Vms {
     }
 
     fn attach(
-        &self,
+        self: &Arc<Self>,
         id: u64,
         vmm: Child,
         exit: ExitNote,
@@ -466,7 +476,7 @@ impl Vms {
     ) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         let vm = state.vm_mut(id).context("VM retired while starting")?;
-        vm.vmm = Some(vmm);
+        vm.vmm = Some(self.watch(id, vmm));
         vm.oom_kills = telemetry::oom_kills(&vm.jail.cgroup());
         vm.exit = exit;
         vm.tasks = tasks;
@@ -506,35 +516,42 @@ impl Vms {
     /// The actor's parked files went into the jail and go with it; its next wake restores from GCS.
     async fn abandon(&self, id: u64) {
         let vm = self.state.lock().unwrap().remove(id);
-        if let Some(vm) = vm {
+        if let Some((_, mut vm)) = vm {
+            if let Some(vmm) = vm.vmm.take() {
+                vmm.stop.cancel();
+                let _ = vmm.exited.await;
+            }
             self.dispose(vm).await;
         }
     }
 
-    async fn reap(&self) {
-        let exited: Vec<(Vm, String)> = {
-            let mut state = self.state.lock().unwrap();
-            let names: Vec<String> = state
-                .vms
-                .iter_mut()
-                .filter_map(|(name, vm)| {
-                    vm.vmm
-                        .as_mut()
-                        .is_some_and(|vmm| !matches!(vmm.try_wait(), Ok(None)))
-                        .then(|| name.clone())
-                })
-                .collect();
-            names
-                .into_iter()
-                .filter_map(|name| Some((state.vms.remove(&name)?, name)))
-                .collect()
-        };
-        for (vm, name) in exited {
-            self.finish(vm, name).await;
+    fn watch(self: &Arc<Self>, id: u64, mut process: Child) -> Vmm {
+        let stop = CancellationToken::new();
+        let vms = self.clone();
+        let stopped = stop.clone();
+        let exited = tokio::spawn(async move {
+            tokio::select! {
+                _ = process.wait() => {}
+                _ = stopped.cancelled() => {
+                    let _ = process.kill().await;
+                }
+            }
+            vms.reap(id).await;
+        });
+        Vmm { stop, exited }
+    }
+
+    async fn reap(&self, id: u64) {
+        let exited = self.state.lock().unwrap().remove(id);
+        if let Some((sandbox, vm)) = exited {
+            self.finish(vm, sandbox).await;
         }
     }
 
     async fn finish(&self, vm: Vm, sandbox: String) {
+        if !vm.retiring {
+            vm.exit.settle(EXIT_NOTE_GRACE).await;
+        }
         let exit = classify(
             vm.retiring,
             vm.exit.reason().as_deref(),
@@ -571,13 +588,12 @@ impl Vms {
         .await
     }
 
+    /// Runs once the VM's VMM has exited.
     async fn dispose(&self, mut vm: Vm) {
-        if let Some(vmm) = vm.vmm.as_mut() {
-            let _ = vmm.kill().await;
-        }
         vm.tasks.clear();
         vm.jail.remove().await;
         self.state.lock().unwrap().free_cells.push_back(vm.cell);
+        self.standby_wanted.notify_one();
     }
 
     async fn report_usage_every(self: Arc<Self>, every: Duration) {
@@ -687,9 +703,9 @@ impl State {
         self.vms.values_mut().find(|vm| vm.id == id)
     }
 
-    fn remove(&mut self, id: u64) -> Option<Vm> {
+    fn remove(&mut self, id: u64) -> Option<(String, Vm)> {
         let name = self.vms.iter().find(|(_, vm)| vm.id == id)?.0.clone();
-        self.vms.remove(&name)
+        self.vms.remove_entry(&name)
     }
 }
 

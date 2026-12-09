@@ -5,6 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use reqwest::{Method, StatusCode};
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -22,6 +23,7 @@ const FIRST_UID: u32 = 100_000;
 const INIT_PORT: u32 = 9000;
 /// Bounds a whole exchange with the guest's init, so a guest that stops answering can be abandoned.
 const GUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_API_ERROR: usize = 8 << 10;
 /// The guest runs customer code; a code file read back from it is the largest reply.
 const MAX_GUEST_REPLY: u64 = 64 << 20;
 pub(super) const LOG_PORT: u32 = 9001;
@@ -133,40 +135,32 @@ impl Jail {
     }
 
     pub async fn api(&self, method: &str, path: &str, body: Value) -> Result<()> {
-        let mut stream = UnixStream::connect(self.path("run/firecracker.socket")).await?;
-        let body = body.to_string();
-        stream
-            .write_all(
-                format!(
-                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
+        // The socket carries plain HTTP, and loading TLS roots would cost each client ~1 ms.
+        let client = reqwest::Client::builder()
+            .unix_socket(self.path("run/firecracker.socket"))
+            .tls_certs_only([])
+            .build()?;
+        let mut response = client
+            .request(
+                Method::from_bytes(method.as_bytes())?,
+                format!("http://localhost{path}"),
             )
+            .json(&body)
+            .send()
             .await?;
-        let mut reader = BufReader::new(stream);
-        let mut status = String::new();
-        reader.read_line(&mut status).await?;
-        if status.split_whitespace().nth(1) == Some("204") {
+        if response.status() == StatusCode::NO_CONTENT {
             return Ok(());
         }
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).await?;
-            let line = line.trim().to_ascii_lowercase();
-            if line.is_empty() {
-                break;
-            }
-            if let Some(value) = line.strip_prefix("content-length:") {
-                length = value.trim().parse().unwrap_or(0);
-            }
+        let mut detail = Vec::new();
+        while detail.len() < MAX_API_ERROR
+            && let Some(chunk) = response.chunk().await?
+        {
+            detail.extend_from_slice(&chunk);
         }
-        let mut detail = vec![0; length.min(8192)];
-        reader.read_exact(&mut detail).await?;
+        detail.truncate(MAX_API_ERROR);
         bail!(
             "Firecracker {method} {path}: {} {}",
-            status.trim(),
+            response.status(),
             String::from_utf8_lossy(&detail)
         )
     }
