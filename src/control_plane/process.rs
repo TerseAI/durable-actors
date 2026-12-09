@@ -549,7 +549,13 @@ async fn sandbox_provider(
             crate::sandbox::gke::provider(gke.clone(), secrets, connections, kills).await?
         }
         SandboxBackend::Firecracker(firecracker) => {
-            crate::sandbox::firecracker::provider(firecracker.clone(), secrets, connections).await?
+            crate::sandbox::firecracker::provider(
+                firecracker.clone(),
+                sandboxd_credentials(firecracker),
+                secrets,
+                connections,
+            )
+            .await?
         }
         SandboxBackend::Modal(modal) => {
             crate::sandbox::modal::provider(
@@ -564,6 +570,16 @@ async fn sandbox_provider(
             .await?
         }
     }))
+}
+
+fn sandboxd_credentials(
+    firecracker: &crate::sandbox::firecracker::FirecrackerConfig,
+) -> Arc<dyn crate::sandbox::firecracker::caller_identity::Credentials> {
+    Arc::new(
+        crate::sandbox::firecracker::caller_identity::kubernetes::ProjectedToken(
+            firecracker.sandboxd_token_file.clone(),
+        ),
+    )
 }
 
 fn firecracker_config(
@@ -584,7 +600,8 @@ fn firecracker_config(
             "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_PORT",
             7200,
         )? as u16,
-        sandboxd_token: required(get, "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN")?,
+        sandboxd_token_file: required(get, "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN_FILE")?
+            .into(),
     })
 }
 
@@ -722,6 +739,7 @@ pub async fn serve_pool_manager(
     if let SandboxBackend::Firecracker(firecracker) = &config.sandbox_provider.backend {
         tokio::spawn(crate::sandbox::firecracker::capacity::run(
             firecracker.clone(),
+            sandboxd_credentials(firecracker),
             stop.clone(),
         ));
     }

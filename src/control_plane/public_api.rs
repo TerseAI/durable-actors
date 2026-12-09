@@ -755,6 +755,12 @@ impl ApiError {
                 "secrets_unavailable",
                 unavailable.to_string(),
             )
+        } else if let Some(full) = error.downcast_ref::<crate::sandbox::NoCapacity>() {
+            Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                full.to_string(),
+            )
         } else if error.is::<super::access::AccessDisabled>() {
             Self::access(error)
         } else if let Some(rejected) =

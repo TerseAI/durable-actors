@@ -26,7 +26,7 @@ use crate::{
         NoPlatformEvents, PlatformEvents, deployments::DeploymentEvent, sessions::SessionRevocation,
     },
     sandbox::{
-        EnsureHostRequest, HostSandboxRuntimeConfig, HostTermination, SandboxProvider,
+        EnsureHostRequest, HostSandboxRuntimeConfig, HostTermination, NoCapacity, SandboxProvider,
         SandboxRetired, TerminateHostsRequest,
     },
 };
@@ -800,6 +800,12 @@ impl ControlPlaneService {
                     tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
                 }
                 Err(error) if error.is::<HostFailed>() => failed.add(actor, error, deadline)?,
+                Err(error)
+                    if error.is::<NoCapacity>()
+                        && tokio::time::Instant::now() + CAPACITY_RETRY_INTERVAL < deadline =>
+                {
+                    tokio::time::sleep(CAPACITY_RETRY_INTERVAL).await;
+                }
                 result => return result,
             }
         }
@@ -1275,6 +1281,8 @@ impl std::fmt::Display for ActorStartFailed {
 
 impl std::error::Error for ActorStartFailed {}
 
+const CAPACITY_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Provisioning failed before any host received the claim, so the claim can be given back.
 #[derive(Debug)]
 pub(crate) struct Unassigned;
@@ -1660,9 +1668,10 @@ impl SandboxHostProvisioner {
         let launched = self
             .provision(spec, region, actor, request, node, started_at)
             .await;
-        if launched.is_err() {
+        if let Err(error) = &launched {
+            let refund = error.is::<NoCapacity>();
             admission
-                .release(organization, actor, &host, &session)
+                .release(organization, actor, &host, &session, refund)
                 .await;
         }
         launched
@@ -1786,8 +1795,8 @@ impl SandboxHostProvisioner {
                 if let Some(pool) = &self.pool {
                     let _ = pool.failed(request.host_id.as_str()).await;
                 }
-                // Reported where the read failed; no host received the claim.
-                if error.is::<SecretsUnavailable>() {
+                // No host received the claim.
+                if error.is::<SecretsUnavailable>() || error.is::<NoCapacity>() {
                     return Err(error.context(Unassigned));
                 }
                 warn!(

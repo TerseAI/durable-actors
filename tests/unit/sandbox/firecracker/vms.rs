@@ -50,7 +50,7 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
     use super::super::config::{GuestSettings, Images};
     SandboxdConfig {
         bind: "0.0.0.0:7200".into(),
-        token: "token".into(),
+        control_plane_account: "system:serviceaccount:actors:control-plane".into(),
         node: "node-a".into(),
         pod_ip: "10.0.0.7".into(),
         directory: directory.into(),

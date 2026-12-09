@@ -1,12 +1,16 @@
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
-use super::{FirecrackerConfig, Fleet, api::Inventory, placeholders::Placeholders};
+use super::{
+    FirecrackerConfig, Fleet, api::Inventory, caller_identity::Credentials,
+    placeholders::Placeholders,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct CapacityConfig {
@@ -26,11 +30,15 @@ const GROW_AT_PERCENT: u64 = 75;
 const LOW_BELOW_PERCENT: u64 = 35;
 const LOW_PERIOD: Duration = Duration::from_secs(15 * 60);
 
-pub(crate) async fn run(config: FirecrackerConfig, stop: CancellationToken) {
+pub(crate) async fn run(
+    config: FirecrackerConfig,
+    credentials: Arc<dyn Credentials>,
+    stop: CancellationToken,
+) {
     let Some(capacity) = config.capacity.clone() else {
         return;
     };
-    let mut capacity = match Capacity::connect(config, capacity).await {
+    let mut capacity = match Capacity::connect(config, credentials, capacity).await {
         Ok(capacity) => capacity,
         Err(error) => {
             return tracing::warn!(error = %format!("{error:#}"), "Firecracker capacity disabled");
@@ -56,10 +64,14 @@ struct Capacity {
 }
 
 impl Capacity {
-    async fn connect(config: FirecrackerConfig, capacity: CapacityConfig) -> Result<Self> {
+    async fn connect(
+        config: FirecrackerConfig,
+        credentials: Arc<dyn Credentials>,
+        capacity: CapacityConfig,
+    ) -> Result<Self> {
         Ok(Self {
             nodes: Placeholders::connect(&capacity.namespace, capacity.deployment).await?,
-            fleet: Fleet::new(config).await?,
+            fleet: Fleet::new(config, credentials).await?,
             limits: capacity.limits,
             low_since: None,
         })

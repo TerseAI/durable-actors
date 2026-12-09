@@ -24,6 +24,7 @@ use crate::sandbox::firecracker::size::VmSize;
 /// VMs use cells 1 and up.
 pub(super) const SNAPSHOT_CELL: u32 = 0;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+const MIB: u64 = 1 << 20;
 
 pub(super) struct SizeSnapshots {
     built: Mutex<HashMap<VmSize, Arc<OnceCell<PathBuf>>>>,
@@ -180,6 +181,7 @@ pub(super) async fn link_images(
     jail.adopt(&slot, "slot.img").await
 }
 
+/// Snapshots keep their rate limiters, so each restored VM is limited from its first request.
 async fn configure(jail: &Jail, size: VmSize, huge_pages: bool, boot_args: &str) -> Result<()> {
     let huge_pages = if huge_pages { "2M" } else { "None" };
     for (method, path, body) in [
@@ -201,7 +203,16 @@ async fn configure(jail: &Jail, size: VmSize, huge_pages: bool, boot_args: &str)
         (
             "PUT",
             "/drives/slot",
-            json!({"drive_id": "slot", "path_on_host": "slot.img", "is_root_device": false, "is_read_only": false}),
+            json!({
+                "drive_id": "slot",
+                "path_on_host": "slot.img",
+                "is_root_device": false,
+                "is_read_only": false,
+                "rate_limiter": {
+                    "bandwidth": {"size": 128 * MIB, "one_time_burst": 4096 * MIB, "refill_time": 1000},
+                    "ops": {"size": 32_000, "one_time_burst": 1_000_000, "refill_time": 1000},
+                },
+            }),
         ),
         (
             "PUT",
@@ -211,7 +222,17 @@ async fn configure(jail: &Jail, size: VmSize, huge_pages: bool, boot_args: &str)
         (
             "PUT",
             "/network-interfaces/eth0",
-            json!({"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": "06:00:ac:10:00:02"}),
+            json!({
+                "iface_id": "eth0",
+                "host_dev_name": "tap0",
+                "guest_mac": "06:00:ac:10:00:02",
+                "rx_rate_limiter": {
+                    "bandwidth": {"size": 128 * MIB, "one_time_burst": 4096 * MIB, "refill_time": 1000},
+                },
+                "tx_rate_limiter": {
+                    "bandwidth": {"size": 64 * MIB, "one_time_burst": 256 * MIB, "refill_time": 1000},
+                },
+            }),
         ),
         (
             "PUT",

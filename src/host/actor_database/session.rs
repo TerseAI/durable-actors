@@ -367,7 +367,9 @@ impl DatabaseSession {
             "database has changes its history lacks; leaving it to kubelet"
         );
         sqlite.close().await?;
-        slot.park_slot(&snapshot, synced, self.storage.base_due())
+        let base = self.storage.base_due();
+        let storage = self.storage.slot_storage().filter(|_| base);
+        slot.park_slot(&snapshot, synced, base, storage)
             .await
             .map(Some)
     }

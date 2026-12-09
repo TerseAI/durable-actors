@@ -6,7 +6,7 @@ use crate::sandbox::ResourceLimits;
 
 pub(super) struct SandboxdConfig {
     pub bind: String,
-    pub token: String,
+    pub control_plane_account: String,
     pub node: String,
     pub pod_ip: String,
     /// Local SSD: size snapshots, jails and parked databases, which must share one filesystem for
@@ -59,7 +59,7 @@ impl SandboxdConfig {
         let work = |name: &str, file: &str| PathBuf::from(or(name, &format!("/work/{file}")));
         Ok(Self {
             bind: or("SANDBOXD_BIND", "0.0.0.0:7200"),
-            token: var("SANDBOXD_TOKEN")?,
+            control_plane_account: var("SANDBOXD_CONTROL_PLANE_SERVICE_ACCOUNT")?,
             node: var("SANDBOXD_NODE")?,
             pod_ip: var("SANDBOXD_POD_IP")?,
             directory: or("SANDBOXD_DIR", "/var/lib/sandboxd").into(),
