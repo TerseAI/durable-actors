@@ -13,11 +13,12 @@ use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
 use google_cloud_storage::client::Storage;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use crate::node_cache::NodeCacheClient;
 
 const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+pub(crate) const MARKER: &str = ".durable-actors-bundle";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActorRuntime {
@@ -81,13 +82,13 @@ impl ActorBundle {
         cache: Option<&NodeCacheClient>,
     ) -> Result<usize> {
         self.validate()?;
+        if self.installed_in(root).await {
+            return Ok(0);
+        }
         let bucket = format!("projects/_/buckets/{}", self.bucket);
         let hits = AtomicUsize::new(0);
         futures_util::stream::iter(self.files.iter().map(Ok))
             .try_for_each_concurrent(MAX_CONCURRENT_DOWNLOADS, |file| async {
-                if file.is_installed(root).await {
-                    return Ok(());
-                }
                 let cached = match cache {
                     Some(cache) => install_cached(root, file, cache).await,
                     None => Cached::Unreachable,
@@ -126,13 +127,10 @@ impl ActorBundle {
         URL_SAFE_NO_PAD.encode(hash.finish().as_ref())
     }
 
-    pub async fn is_installed(&self, root: &Path) -> bool {
-        for file in &self.files {
-            if !file.is_installed(root).await {
-                return false;
-            }
-        }
-        true
+    pub async fn installed_in(&self, root: &Path) -> bool {
+        tokio::fs::read_to_string(root.join(MARKER))
+            .await
+            .is_ok_and(|marked| marked == self.key())
     }
 
     pub fn entrypoint(&self) -> Result<&str> {
@@ -163,24 +161,6 @@ impl ActorBundle {
         }
         self.entrypoint()?;
         Ok(())
-    }
-}
-
-impl BundleFile {
-    async fn is_installed(&self, root: &Path) -> bool {
-        let digest = async {
-            let mut file = tokio::fs::File::open(root.join(&self.path)).await?;
-            let mut hash = Digest::new(&SHA256);
-            let mut chunk = vec![0; 64 << 10];
-            loop {
-                match file.read(&mut chunk).await? {
-                    0 => break,
-                    read => hash.update(&chunk[..read]),
-                }
-            }
-            std::io::Result::Ok(URL_SAFE_NO_PAD.encode(hash.finish().as_ref()))
-        };
-        digest.await.is_ok_and(|digest| digest == self.sha256)
     }
 }
 
@@ -270,5 +250,6 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
                 .all(|part| matches!(part, Component::Normal(_))),
         "artifact path must stay inside the customer directory"
     );
+    ensure!(path != MARKER, "artifact path {MARKER} is reserved");
     Ok(())
 }

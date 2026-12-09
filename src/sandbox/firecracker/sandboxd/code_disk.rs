@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use tokio::process::Command;
 
 use super::config::SandboxdConfig;
+use crate::bundle::{ActorBundle, MARKER};
 
 pub(super) const NAME: &str = "code.img";
 /// A restored guest keeps the disk size its snapshot saw, so every image has this size.
@@ -21,10 +22,15 @@ pub(super) fn empty(config: &SandboxdConfig) -> PathBuf {
 pub(super) async fn build_empty(config: &SandboxdConfig) -> Result<()> {
     let image = empty(config);
     let files = tempfile::tempdir_in(image.parent().context("images have a directory")?)?;
-    build(files.path(), &image).await
+    write(files.path(), &image).await
 }
 
-pub(super) async fn build(files: &Path, image: &Path) -> Result<()> {
+pub(super) async fn build(files: &Path, bundle: &ActorBundle, image: &Path) -> Result<()> {
+    tokio::fs::write(files.join(MARKER), bundle.key()).await?;
+    write(files, image).await
+}
+
+async fn write(files: &Path, image: &Path) -> Result<()> {
     let pending = image.with_extension("pending");
     pack(files, &pending).await?;
     pad(&pending).await?;

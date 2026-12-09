@@ -588,9 +588,10 @@ impl Vms {
         if self.code.get(size, key).is_none() {
             deployment_snapshots::create_private(&directory).await?;
             let files = tempfile::tempdir_in(&directory)?;
-            self.installed_code(&request.name, &ActorBundle::decode(bundle)?, files.path())
+            let decoded = ActorBundle::decode(bundle)?;
+            self.installed_code(&request.name, &decoded, files.path())
                 .await?;
-            code_disk::build(files.path(), &disk).await?;
+            code_disk::build(files.path(), &decoded, &disk).await?;
             drop(files);
             self.code.keep(size, key, false).await?;
         }

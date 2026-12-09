@@ -306,7 +306,7 @@ async fn import_prepared(path: &Path, executor: &mut WarmExecutor) -> Result<Str
     tokio::fs::remove_file(path).await?;
     let bundle = crate::bundle::ActorBundle::decode(&code.bundle)?;
     ensure!(
-        bundle.is_installed(Path::new("/customer")).await,
+        bundle.installed_in(Path::new("/customer")).await,
         "the VM's code disk does not hold its bundle"
     );
     let entrypoint = format!("/customer/{}", bundle.entrypoint()?);
