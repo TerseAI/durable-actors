@@ -28,6 +28,8 @@ const MAX_PROJECT_BYTES: usize = 64 * 1024;
 const MAX_VALUE_BYTES: usize = 32 * 1024;
 /// How long a failed read keeps wakes from reading the store again.
 const FAILURE_TTL: Duration = Duration::from_secs(5);
+/// Longer than a read's cache write can take to land after the store answered.
+const LATE_CACHE_WRITE: Duration = Duration::from_secs(1);
 const RESERVED_PREFIXES: [&str; 5] = [
     "DURABLE_ACTORS_",
     "DURABLE_OBJECT_",
@@ -69,6 +71,44 @@ pub(crate) trait SecretWriter: Send + Sync {
     async fn delete(&self, project_id: &str) -> Result<()>;
 }
 
+/// Writes through `writer`, then drops the project's cached sets so its next wake reads them.
+pub(crate) struct ClearingWriter {
+    writer: Arc<dyn SecretWriter>,
+    secrets: Arc<CachedSecrets>,
+}
+
+impl ClearingWriter {
+    pub(crate) fn new(writer: Arc<dyn SecretWriter>, secrets: Arc<CachedSecrets>) -> Self {
+        Self { writer, secrets }
+    }
+
+    /// A read that began before the write can still cache the old set, so it is dropped again.
+    async fn clear(&self, project_id: &str) -> Result<()> {
+        self.secrets.forget(project_id).await?;
+        let (secrets, project_id) = (self.secrets.clone(), project_id.to_owned());
+        tokio::spawn(async move {
+            tokio::time::sleep(LATE_CACHE_WRITE).await;
+            if let Err(error) = secrets.cache.forget(&project_id).await {
+                warn_unavailable(&error);
+            }
+        });
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SecretWriter for ClearingWriter {
+    async fn put(&self, project_id: &str, secrets: &CustomerSecrets) -> Result<()> {
+        self.writer.put(project_id, secrets).await?;
+        self.clear(project_id).await
+    }
+
+    async fn delete(&self, project_id: &str) -> Result<()> {
+        self.writer.delete(project_id).await?;
+        self.clear(project_id).await
+    }
+}
+
 pub(crate) struct NoSecrets;
 
 #[async_trait]
@@ -105,6 +145,15 @@ impl CachedSecrets {
             failures: Mutex::default(),
             reads: Arc::default(),
         }
+    }
+
+    async fn forget(&self, project_id: &str) -> Result<()> {
+        let prefix = format!("{project_id}:");
+        self.reads
+            .lock()
+            .unwrap()
+            .retain(|entry, _| !entry.starts_with(&prefix));
+        self.cache.forget(project_id).await
     }
 
     fn available(&self, entry: &str) -> Result<()> {
