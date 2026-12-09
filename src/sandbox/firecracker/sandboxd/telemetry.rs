@@ -129,6 +129,8 @@ pub(super) fn node_capacity(inventory: &Inventory, cells: u32, disk: &DiskUse) {
         node = %inventory.node,
         memory_mib = inventory.memory_mib,
         used_mib = inventory.used_mib,
+        cpu_millis = inventory.cpu_millis,
+        reserved_cpu_millis = inventory.reserved_cpu_millis,
         vms = inventory.vms.len(),
         free_cells = (cells as usize).saturating_sub(inventory.vms.len()),
         huge_pages_total_mib = huge_pages("nr_hugepages") * 2,

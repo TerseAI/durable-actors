@@ -143,6 +143,7 @@ fn request() -> Result<EnsureHostRequest> {
         host_token: "host-jwt".into(),
         slot_token: None,
         preferred_node: None,
+        reserve_cpu: false,
         jwt_public_keys: "{}".into(),
         otlp_endpoint: None,
         control_plane_url: "http://control:7100".into(),

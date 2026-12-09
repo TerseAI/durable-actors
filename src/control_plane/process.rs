@@ -735,8 +735,15 @@ pub async fn serve_pool_manager(
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .context("bind durable-actors pool manager")?;
-    let housekeeping = tokio::spawn(pool.run(registry, stop.clone()));
+    let housekeeping = tokio::spawn(pool.run(registry.clone(), stop.clone()));
     if let SandboxBackend::Firecracker(firecracker) = &config.sandbox_provider.backend {
+        tokio::spawn(crate::sandbox::firecracker::sizes::run(
+            firecracker.clone(),
+            sandboxd_credentials(firecracker),
+            registry,
+            config.sandbox_provider.default_resources.clone(),
+            stop.clone(),
+        ));
         tokio::spawn(crate::sandbox::firecracker::capacity::run(
             firecracker.clone(),
             sandboxd_credentials(firecracker),

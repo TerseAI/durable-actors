@@ -375,6 +375,7 @@ fn spare_request(request: &EnsureHostRequest) -> CreateSpareRequest {
         resources: request.resources.clone(),
         placement: request.actor.clone().map(|actor| SparePlacement {
             actor,
+            reserve_cpu: request.reserve_cpu,
             node: request.preferred_node.clone(),
             code: request.code_snapshot.clone(),
             secrets: CustomerSecrets::default(),

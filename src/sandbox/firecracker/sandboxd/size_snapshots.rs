@@ -18,7 +18,7 @@ use super::{
     config::SandboxdConfig,
     disks::{SCRATCH, SCRATCH_IMAGE, SLOT_IMAGE},
     jail::{Jail, Limits, publish},
-    vms::{MemoryBudget, MemoryLease},
+    vms::{Budget, Lease},
 };
 use crate::sandbox::firecracker::size::VmSize;
 
@@ -31,7 +31,7 @@ pub(super) struct SizeSnapshots {
     built: Mutex<HashMap<VmSize, Arc<OnceCell<PathBuf>>>>,
     /// Builds share network namespace 0, so they run one at a time.
     building: tokio::sync::Mutex<()>,
-    memory: Arc<MemoryBudget>,
+    memory: Arc<Budget>,
 }
 
 pub(super) struct SizeSnapshot {
@@ -71,7 +71,7 @@ impl SizeSnapshot {
 }
 
 impl SizeSnapshots {
-    pub fn new(memory: Arc<MemoryBudget>) -> Self {
+    pub fn new(memory: Arc<Budget>) -> Self {
         Self {
             built: Mutex::default(),
             building: tokio::sync::Mutex::new(()),
@@ -80,12 +80,25 @@ impl SizeSnapshots {
     }
 
     pub async fn get(&self, config: &SandboxdConfig, size: VmSize) -> Result<SizeSnapshot> {
+        self.built_once(config, size, false).await
+    }
+
+    pub async fn prepare(&self, config: &SandboxdConfig, size: VmSize) -> Result<SizeSnapshot> {
+        self.built_once(config, size, true).await
+    }
+
+    async fn built_once(
+        &self,
+        config: &SandboxdConfig,
+        size: VmSize,
+        ahead: bool,
+    ) -> Result<SizeSnapshot> {
         let cell = self.built.lock().unwrap().entry(size).or_default().clone();
         let directory = cell
             .get_or_try_init(|| async {
                 let _building = self.building.lock().await;
                 let _memory = self.build_memory(size)?;
-                build(config, size).await
+                build(config, size, ahead).await
             })
             .await?;
         Ok(SizeSnapshot::at(directory))
@@ -95,14 +108,14 @@ impl SizeSnapshots {
         self.building.lock().await
     }
 
-    pub fn build_memory(&self, size: VmSize) -> Result<MemoryLease> {
+    pub fn build_memory(&self, size: VmSize) -> Result<Lease> {
         self.memory
-            .take(size.memory_mib)
+            .take(u64::from(size.memory_mib))
             .context("the node's VM memory is full")
     }
 }
 
-async fn build(config: &SandboxdConfig, size: VmSize) -> Result<PathBuf> {
+async fn build(config: &SandboxdConfig, size: VmSize, ahead: bool) -> Result<PathBuf> {
     let started = Instant::now();
     let directory = config.size_snapshots().join(size.key());
     if tokio::fs::try_exists(&directory).await? {
@@ -110,7 +123,7 @@ async fn build(config: &SandboxdConfig, size: VmSize) -> Result<PathBuf> {
     }
     tokio::fs::create_dir_all(&directory).await?;
     let jail = Jail::create(&config.jails(), &format!("size-snapshot-{}", size.key()), 0).await?;
-    let result = boot_and_snapshot(config, size, &jail).await;
+    let result = boot_and_snapshot(config, size, &jail, ahead).await;
     if result.is_ok() {
         publish_snapshot(config, &jail, "", &directory).await?;
     }
@@ -121,11 +134,16 @@ async fn build(config: &SandboxdConfig, size: VmSize) -> Result<PathBuf> {
     Ok(directory)
 }
 
-async fn boot_and_snapshot(config: &SandboxdConfig, size: VmSize, jail: &Jail) -> Result<()> {
+async fn boot_and_snapshot(
+    config: &SandboxdConfig,
+    size: VmSize,
+    jail: &Jail,
+    ahead: bool,
+) -> Result<()> {
     link_images(config, jail, &code_disk::empty(config)).await?;
-    let limits = Limits {
-        cpu_millis: None,
-        memory_mib: size.memory_mib + 256,
+    let limits = match ahead {
+        true => Limits::idle(size.memory_mib + 256),
+        false => Limits::build(size.memory_mib + 256),
     };
     let mut vmm = jail.spawn(&config.images, SNAPSHOT_CELL, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);

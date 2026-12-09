@@ -18,6 +18,7 @@ use tokio::{
 };
 
 use super::config::Images;
+use crate::sandbox::firecracker::api::CreateVm;
 
 /// The parent cgroup of every VM, outside the sandboxd pod's, so the kubelet never counts VM memory
 /// against the sandboxd.
@@ -42,7 +43,38 @@ pub(super) struct Jail {
 
 pub(super) struct Limits {
     pub cpu_millis: Option<u32>,
+    pub cpu_weight: u32,
     pub memory_mib: u32,
+}
+
+impl Limits {
+    /// Snapshot builds and standby VMMs yield the CPU to actors' VMs.
+    pub fn idle(memory_mib: u32) -> Self {
+        Self {
+            cpu_weight: 1,
+            ..Self::build(memory_mib)
+        }
+    }
+
+    pub fn build(memory_mib: u32) -> Self {
+        Self {
+            cpu_millis: None,
+            cpu_weight: 100,
+            memory_mib,
+        }
+    }
+
+    pub fn actor(request: &CreateVm, memory_mib: u32) -> Self {
+        let cpu_weight = match request.reserved_cpu_millis() {
+            0 => 100,
+            millis => millis.clamp(1, 10_000) as u32,
+        };
+        Self {
+            cpu_millis: request.resources.cpu_limit_millis,
+            cpu_weight,
+            memory_mib,
+        }
+    }
 }
 
 impl Jail {
@@ -220,6 +252,7 @@ impl Jail {
             None => "max 100000".into(),
         };
         tokio::fs::write(cgroup.join("cpu.max"), cpu).await?;
+        tokio::fs::write(cgroup.join("cpu.weight"), limits.cpu_weight.to_string()).await?;
         Ok(())
     }
 

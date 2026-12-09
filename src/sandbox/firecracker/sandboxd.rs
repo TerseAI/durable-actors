@@ -11,7 +11,7 @@ use axum::{
 };
 
 use super::{
-    api::{CreateVm, Inventory},
+    api::{CreateVm, Inventory, PrepareSizes},
     caller_identity::{Cached, Verifier, kubernetes::TokenReviews},
 };
 use crate::sandbox::SpareHandle;
@@ -53,6 +53,7 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/vms", post(create))
         .route("/vms/{name}", delete(retire))
         .route("/drain", post(drain))
+        .route("/size_snapshots", post(prepare_sizes))
         .layer(middleware::from_fn_with_state(verifier, authorize))
         .with_state(vms.clone());
     axum::serve(listener, routes)
@@ -186,6 +187,14 @@ async fn retire(State(vms): State<Arc<Vms>>, Path(name): Path<String>) -> Status
 
 async fn drain(State(vms): State<Arc<Vms>>) -> StatusCode {
     vms.start_drain();
+    StatusCode::ACCEPTED
+}
+
+async fn prepare_sizes(
+    State(vms): State<Arc<Vms>>,
+    Json(request): Json<PrepareSizes>,
+) -> StatusCode {
+    vms.prepare_sizes(request.resources);
     StatusCode::ACCEPTED
 }
 

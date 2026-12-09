@@ -128,7 +128,8 @@ fn drained(daemons: &HashMap<String, Inventory>) -> Option<String> {
 }
 
 fn report(observed: &Observed, step: &Step) {
-    let (memory_mib, used_mib) = (observed.memory_mib(), observed.used_mib());
+    let (memory_mib, used_mib) = observed.total(Measure::Memory);
+    let (cpu_millis, reserved_cpu_millis) = observed.total(Measure::Cpu);
     tracing::info!(
         event = "firecracker_capacity",
         ready_nodes = observed.daemons.len(),
@@ -136,8 +137,35 @@ fn report(observed: &Observed, step: &Step) {
         memory_mib,
         used_mib,
         utilization = used_mib as f64 / memory_mib.max(1) as f64,
+        cpu_millis,
+        reserved_cpu_millis,
+        cpu_utilization = reserved_cpu_millis as f64 / cpu_millis.max(1) as f64,
         action = step.action(),
     );
+}
+
+#[derive(Clone, Copy)]
+enum Measure {
+    Memory,
+    Cpu,
+}
+
+impl Measure {
+    const ALL: [Self; 2] = [Self::Memory, Self::Cpu];
+
+    fn given(self, sandboxd: &Inventory) -> u64 {
+        match self {
+            Self::Memory => sandboxd.memory_mib,
+            Self::Cpu => sandboxd.cpu_millis,
+        }
+    }
+
+    fn taken(self, sandboxd: &Inventory) -> u64 {
+        match self {
+            Self::Memory => sandboxd.used_mib,
+            Self::Cpu => sandboxd.reserved_cpu_millis,
+        }
+    }
 }
 
 pub(super) struct Observed {
@@ -168,24 +196,35 @@ impl Observed {
     }
 
     pub fn low(&self, limits: Limits) -> bool {
-        let one_fewer_mib = self.serving_mib().saturating_sub(self.node_mib());
         self.draining.is_none()
             && self.booting() == 0
             && self.replicas > limits.min_nodes
             && self.serving().count() > 1
-            && self.used_mib() * 100 < one_fewer_mib * LOW_BELOW_PERCENT
+            && Measure::ALL.into_iter().all(|measure| self.low_in(measure))
+    }
+
+    fn low_in(&self, measure: Measure) -> bool {
+        let one_fewer = self.serving_given(measure) - self.node_given(measure);
+        self.total(measure).1 * 100 < one_fewer * LOW_BELOW_PERCENT
     }
 
     /// Booting nodes count as capacity, so one burst doubles the nodes once.
     fn grown(&self, limits: Limits) -> Option<u32> {
-        let expected_mib = self.serving_mib() + self.node_mib() * u64::from(self.booting());
-        let full = expected_mib > 0 && self.used_mib() * 100 >= expected_mib * GROW_AT_PERCENT;
+        let full = Measure::ALL
+            .into_iter()
+            .any(|measure| self.full_in(measure));
         let wanted = match full {
             true => self.replicas + self.serving().count() as u32,
             false => self.replicas,
         }
         .clamp(limits.min_nodes, limits.max_nodes);
         (wanted > self.replicas).then_some(wanted)
+    }
+
+    fn full_in(&self, measure: Measure) -> bool {
+        let booting = self.node_given(measure) * u64::from(self.booting());
+        let expected = self.serving_given(measure) + booting;
+        expected > 0 && self.total(measure).1 * 100 >= expected * GROW_AT_PERCENT
     }
 
     fn removal(&self, sandboxd: &str, limits: Limits) -> Step {
@@ -211,32 +250,30 @@ impl Observed {
             .filter(|(sandboxd, _)| self.draining.as_ref() != Some(*sandboxd))
     }
 
-    fn serving_mib(&self) -> u64 {
+    fn serving_given(&self, measure: Measure) -> u64 {
         self.serving()
-            .map(|(_, sandboxd)| sandboxd.memory_mib)
+            .map(|(_, sandboxd)| measure.given(sandboxd))
             .sum()
     }
 
-    fn node_mib(&self) -> u64 {
-        self.serving_mib() / (self.serving().count() as u64).max(1)
+    fn node_given(&self, measure: Measure) -> u64 {
+        self.serving_given(measure) / (self.serving().count() as u64).max(1)
     }
 
     fn booting(&self) -> u32 {
         self.replicas.saturating_sub(self.daemons.len() as u32)
     }
 
-    fn memory_mib(&self) -> u64 {
-        self.daemons
+    fn total(&self, measure: Measure) -> (u64, u64) {
+        let given = self
+            .daemons
             .values()
-            .map(|sandboxd| sandboxd.memory_mib)
-            .sum()
-    }
-
-    fn used_mib(&self) -> u64 {
-        self.daemons
+            .map(|sandboxd| measure.given(sandboxd));
+        let taken = self
+            .daemons
             .values()
-            .map(|sandboxd| sandboxd.used_mib)
-            .sum()
+            .map(|sandboxd| measure.taken(sandboxd));
+        (given.sum(), taken.sum())
     }
 }
 

@@ -55,6 +55,7 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
         pod_ip: "10.0.0.7".into(),
         directory: directory.into(),
         memory_mib: 16384,
+        cpu_millis: 16000,
         cells: 4,
         restore_concurrency: 1,
         standby_vmms: 0,
@@ -94,6 +95,7 @@ fn request(name: &str) -> CreateVm {
             actor_id: name.into(),
         },
         resources: Default::default(),
+        reserve_cpu: false,
         code: None,
         secrets: Default::default(),
     }
@@ -149,6 +151,56 @@ async fn a_draining_sandboxd_starts_no_vm_and_has_no_free_memory() -> Result<()>
         Some("the node is draining")
     );
     assert_eq!(vms.inventory().free_mib(), 0);
+    Ok(())
+}
+
+async fn reserving(directory: &std::path::Path, cpu_millis: u64) -> Result<Arc<Vms>> {
+    let config = SandboxdConfig {
+        cpu_millis,
+        ..config(directory)
+    };
+    let telemetry = Telemetry::connect(None, "node-a").await?;
+    let bases = ParkedBases::connect(None, directory.join("bases")).await?;
+    Ok(Vms::new(Arc::new(config), telemetry, bases))
+}
+
+fn explicit(name: &str) -> CreateVm {
+    CreateVm {
+        reserve_cpu: true,
+        ..request(name)
+    }
+}
+
+#[tokio::test]
+async fn a_node_reserves_its_vms_cpu_requests_until_they_stop() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let vms = reserving(directory.path(), 500).await?;
+    let size = vms.size(&Default::default());
+    let first = vms
+        .reserve(&explicit("do-actor-one"), size)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    vms.reserve(&explicit("do-actor-two"), size)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let refused = vms.reserve(&explicit("do-actor-three"), size).err();
+    assert_eq!(
+        refused.map(|error| error.to_string()).as_deref(),
+        Some("the node's VM CPU is all reserved")
+    );
+    vms.abandon(first.id).await;
+    assert_eq!(vms.inventory().reserved_cpu_millis, 250);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_default_actor_reserves_no_cpu_on_a_node_whose_cpu_is_all_reserved() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let vms = reserving(directory.path(), 250).await?;
+    let size = vms.size(&Default::default());
+    vms.reserve(&explicit("do-actor-one"), size)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    vms.reserve(&request("do-actor-two"), size)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    assert_eq!(vms.inventory().reserved_cpu_millis, 250);
     Ok(())
 }
 

@@ -12,9 +12,9 @@ fn sandboxd(node: &str, used_mib: u64, vms: usize) -> (String, Inventory) {
             node: node.into(),
             memory_mib: 1000,
             used_mib,
+            cpu_millis: 16000,
             vms: (0..vms).map(|vm| format!("vm-{vm}")).collect(),
-            draining: false,
-            stopping: false,
+            ..Default::default()
         },
     )
 }
@@ -132,4 +132,27 @@ fn a_drain_is_read_back_from_its_sandboxd_but_a_rollout_is_not_one() {
 fn growing_wins_over_a_drain() {
     let fleet = draining_b([sandboxd("a", 900, 3), sandboxd("b", 0, 0)], 2);
     assert_eq!(fleet.step(LIMITS, LOW_PERIOD), Step::Grow(3));
+}
+
+#[test]
+fn reserved_cpu_grows_and_keeps_nodes_like_memory() {
+    let reserving = |node: &str, reserved_cpu_millis| {
+        let (address, inventory) = sandboxd(node, 100, 3);
+        let inventory = Inventory {
+            reserved_cpu_millis,
+            ..inventory
+        };
+        (address, inventory)
+    };
+    let busy = [reserving("a", 12000), reserving("b", 12000)];
+    assert_eq!(
+        observed(busy, 2).step(LIMITS, Duration::ZERO),
+        Step::Grow(4)
+    );
+    let quiet = [
+        reserving("a", 8000),
+        reserving("b", 8000),
+        reserving("c", 0),
+    ];
+    assert!(!observed(quiet, 3).low(LIMITS));
 }
