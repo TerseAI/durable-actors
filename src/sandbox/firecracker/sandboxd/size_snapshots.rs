@@ -85,7 +85,7 @@ async fn build(config: &SandboxdConfig, size: VmSize) -> Result<PathBuf> {
         tokio::fs::remove_dir_all(&directory).await?;
     }
     tokio::fs::create_dir_all(&directory).await?;
-    let jail = Jail::create(&config.jails(), &format!("size_snapshot-{}", size.key()), 0).await?;
+    let jail = Jail::create(&config.jails(), &format!("size-snapshot-{}", size.key()), 0).await?;
     let result = boot_and_snapshot(config, size, &jail).await;
     if result.is_ok() {
         for file in ["vmstate", "memory"] {

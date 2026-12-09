@@ -137,7 +137,7 @@ pub(super) async fn build(
     let files = files.await?;
     let jail = Jail::create(
         &config.jails(),
-        &format!("code-{}", size.key()),
+        &format!("deployment-snapshot-{}", size.key()),
         SNAPSHOT_CELL,
     )
     .await?;
