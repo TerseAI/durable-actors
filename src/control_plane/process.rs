@@ -592,12 +592,12 @@ async fn customer_secrets(
             (store, None)
         }
     };
-    use crate::sandbox::secrets::{CachedSecrets, ClearingWriter};
-    let resolver = Arc::new(CachedSecrets::new(store, secret_cache(redis)?, key));
+    use crate::sandbox::secrets::{AdvancingWriter, CachedSecrets};
+    let cache = secret_cache(redis)?;
     let writer = writer.map(|writer| {
-        Arc::new(ClearingWriter::new(writer, resolver.clone())) as Arc<dyn SecretWriter>
+        Arc::new(AdvancingWriter::new(writer, cache.clone())) as Arc<dyn SecretWriter>
     });
-    Ok((resolver, writer))
+    Ok((Arc::new(CachedSecrets::new(store, cache, key)), writer))
 }
 
 /// Resolved sets are cached in Redis, which every replica shares, or in memory without it.

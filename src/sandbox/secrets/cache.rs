@@ -1,6 +1,6 @@
-use std::time::Duration;
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::redis_client::Redis;
@@ -15,7 +15,9 @@ const MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) trait SecretCache: Send + Sync {
     async fn get(&self, entry: &str) -> Result<Option<Vec<u8>>>;
     async fn put(&self, entry: &str, sealed: Vec<u8>) -> Result<()>;
-    async fn forget(&self, project_id: &str) -> Result<()>;
+    /// Counts the writes to a project's secrets; a set is cached under the count it was read at.
+    async fn generation(&self, project_id: &str) -> Result<u64>;
+    async fn advance(&self, project_id: &str) -> Result<()>;
 }
 
 /// The cache every control-plane replica shares.
@@ -55,65 +57,66 @@ impl SecretCache for RedisSecretCache {
         self.redis.run(command).await
     }
 
-    async fn forget(&self, project_id: &str) -> Result<()> {
-        ensure!(
-            !project_id.contains(['*', '?', '[', ']', '\\']),
-            "project ID {project_id:?} is not a literal key pattern"
-        );
-        let pattern = self.key(&format!("{project_id}:*"));
-        let mut cursor = 0u64;
-        loop {
-            let mut scan = redis::cmd("SCAN");
-            scan.arg(cursor)
-                .arg("MATCH")
-                .arg(&pattern)
-                .arg("COUNT")
-                .arg(1000);
-            let (next, keys): (u64, Vec<String>) = self.redis.run(scan).await?;
-            if !keys.is_empty() {
-                let mut unlink = redis::cmd("UNLINK");
-                unlink.arg(keys);
-                self.redis.run::<()>(unlink).await?;
-            }
-            if next == 0 {
-                return Ok(());
-            }
-            cursor = next;
-        }
+    async fn generation(&self, project_id: &str) -> Result<u64> {
+        let mut command = redis::cmd("GET");
+        command.arg(self.key(&format!("gen:{project_id}")));
+        Ok(self.redis.run::<Option<u64>>(command).await?.unwrap_or(0))
+    }
+
+    async fn advance(&self, project_id: &str) -> Result<()> {
+        let mut command = redis::cmd("INCR");
+        command.arg(self.key(&format!("gen:{project_id}")));
+        self.redis.run::<u64>(command).await.map(drop)
     }
 }
 
 /// The cache of a control plane that runs without Redis.
-pub(crate) struct MemorySecretCache(moka::future::Cache<String, Vec<u8>>);
+pub(crate) struct MemorySecretCache {
+    sets: moka::future::Cache<String, Vec<u8>>,
+    generations: Mutex<HashMap<String, u64>>,
+}
 
 impl Default for MemorySecretCache {
     fn default() -> Self {
-        Self(
-            moka::future::Cache::builder()
+        Self {
+            sets: moka::future::Cache::builder()
                 .time_to_live(CACHE_TTL)
-                .support_invalidation_closures()
                 .max_capacity(MEMORY_BYTES)
                 .weigher(|entry: &String, sealed: &Vec<u8>| (entry.len() + sealed.len()) as u32)
                 .build(),
-        )
+            generations: Mutex::default(),
+        }
     }
 }
 
 #[async_trait]
 impl SecretCache for MemorySecretCache {
     async fn get(&self, entry: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self.0.get(entry).await)
+        Ok(self.sets.get(entry).await)
     }
 
     async fn put(&self, entry: &str, sealed: Vec<u8>) -> Result<()> {
-        self.0.insert(entry.to_owned(), sealed).await;
+        self.sets.insert(entry.to_owned(), sealed).await;
         Ok(())
     }
 
-    async fn forget(&self, project_id: &str) -> Result<()> {
-        let prefix = format!("{project_id}:");
-        self.0
-            .invalidate_entries_if(move |entry, _| entry.starts_with(&prefix))?;
+    async fn generation(&self, project_id: &str) -> Result<u64> {
+        Ok(self
+            .generations
+            .lock()
+            .unwrap()
+            .get(project_id)
+            .copied()
+            .unwrap_or(0))
+    }
+
+    async fn advance(&self, project_id: &str) -> Result<()> {
+        *self
+            .generations
+            .lock()
+            .unwrap()
+            .entry(project_id.to_owned())
+            .or_default() += 1;
         Ok(())
     }
 }

@@ -28,8 +28,6 @@ const MAX_PROJECT_BYTES: usize = 64 * 1024;
 const MAX_VALUE_BYTES: usize = 32 * 1024;
 /// How long a failed read keeps wakes from reading the store again.
 const FAILURE_TTL: Duration = Duration::from_secs(5);
-/// Longer than a read's cache write can take to land after the store answered.
-const LATE_CACHE_WRITE: Duration = Duration::from_secs(1);
 const RESERVED_PREFIXES: [&str; 5] = [
     "DURABLE_ACTORS_",
     "DURABLE_OBJECT_",
@@ -71,41 +69,29 @@ pub(crate) trait SecretWriter: Send + Sync {
     async fn delete(&self, project_id: &str) -> Result<()>;
 }
 
-/// Writes through `writer`, then drops the project's cached sets so its next wake reads them.
-pub(crate) struct ClearingWriter {
+/// Writes through `writer`, then moves the project's cached sets to a new generation, so its next
+/// wake reads the store and a read that began before the write caches under the old one.
+pub(crate) struct AdvancingWriter {
     writer: Arc<dyn SecretWriter>,
-    secrets: Arc<CachedSecrets>,
+    cache: Arc<dyn SecretCache>,
 }
 
-impl ClearingWriter {
-    pub(crate) fn new(writer: Arc<dyn SecretWriter>, secrets: Arc<CachedSecrets>) -> Self {
-        Self { writer, secrets }
-    }
-
-    /// A read that began before the write can still cache the old set, so it is dropped again.
-    async fn clear(&self, project_id: &str) -> Result<()> {
-        self.secrets.forget(project_id).await?;
-        let (secrets, project_id) = (self.secrets.clone(), project_id.to_owned());
-        tokio::spawn(async move {
-            tokio::time::sleep(LATE_CACHE_WRITE).await;
-            if let Err(error) = secrets.cache.forget(&project_id).await {
-                warn_unavailable(&error);
-            }
-        });
-        Ok(())
+impl AdvancingWriter {
+    pub(crate) fn new(writer: Arc<dyn SecretWriter>, cache: Arc<dyn SecretCache>) -> Self {
+        Self { writer, cache }
     }
 }
 
 #[async_trait]
-impl SecretWriter for ClearingWriter {
+impl SecretWriter for AdvancingWriter {
     async fn put(&self, project_id: &str, secrets: &CustomerSecrets) -> Result<()> {
         self.writer.put(project_id, secrets).await?;
-        self.clear(project_id).await
+        self.cache.advance(project_id).await
     }
 
     async fn delete(&self, project_id: &str) -> Result<()> {
         self.writer.delete(project_id).await?;
-        self.clear(project_id).await
+        self.cache.advance(project_id).await
     }
 }
 
@@ -145,15 +131,6 @@ impl CachedSecrets {
             failures: Mutex::default(),
             reads: Arc::default(),
         }
-    }
-
-    async fn forget(&self, project_id: &str) -> Result<()> {
-        let prefix = format!("{project_id}:");
-        self.reads
-            .lock()
-            .unwrap()
-            .retain(|entry, _| !entry.starts_with(&prefix));
-        self.cache.forget(project_id).await
     }
 
     fn available(&self, entry: &str) -> Result<()> {
@@ -238,7 +215,14 @@ fn remember(
 #[async_trait]
 impl SecretResolver for CachedSecrets {
     async fn resolve(&self, project_id: &str, revision: &[String]) -> Result<CustomerSecrets> {
-        let entry = cache_entry(project_id, revision);
+        let generation = match self.cache.generation(project_id).await {
+            Ok(generation) => generation,
+            Err(error) => {
+                warn_unavailable(&error);
+                return read(self.store.as_ref(), project_id).await;
+            }
+        };
+        let entry = cache_entry(project_id, revision, generation);
         self.available(&entry)?;
         if let Some(secrets) = self.cached(&entry).await {
             return Ok(secrets);
@@ -272,12 +256,16 @@ async fn read(store: &dyn SecretStore, project_id: &str) -> Result<CustomerSecre
         })
 }
 
-/// Names a project's secret set at `revision`, so a changed set is another entry.
-fn cache_entry(project_id: &str, revision: &[String]) -> String {
+/// Names a project's secret set at `revision` and write `generation`, so a changed set is another
+/// entry.
+fn cache_entry(project_id: &str, revision: &[String], generation: u64) -> String {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let revision = serde_json::to_vec(revision).expect("revision is serializable");
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &revision);
-    format!("{project_id}:{}", URL_SAFE_NO_PAD.encode(digest.as_ref()))
+    format!(
+        "{project_id}:{generation}:{}",
+        URL_SAFE_NO_PAD.encode(digest.as_ref())
+    )
 }
 
 fn warn_unavailable(error: &anyhow::Error) {
