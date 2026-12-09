@@ -1,5 +1,6 @@
-//! Secret delivery to actor hosts: the control plane resolves a project's secrets while the
-//! actor's sandbox starts and sends them with the host's assignment.
+//! Secret delivery to actor hosts: the control plane resolves a project's secrets and sends them
+//! with the host's assignment, and first to a Firecracker node, which imports the actor's code with
+//! them before the host is assigned.
 
 use std::{
     collections::{BTreeMap, HashMap},

@@ -172,6 +172,10 @@ fn completion_attributes(completion: &RequestCompletion) -> impl Iterator<Item =
     let timings = &completion.timings;
     [
         Some(KeyValue::new(otlp::OUTCOME, completion.outcome.as_str())),
+        completion
+            .error_code
+            .clone()
+            .map(|code| KeyValue::new(otlp::ERROR_CODE, code)),
         Some(KeyValue::new(otlp::HOST_STATE, timings.host_state.as_str())),
         Some(KeyValue::new(otlp::ROUTING_MS, timings.routing_ms)),
         timings

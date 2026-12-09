@@ -3,22 +3,21 @@ import { isAbsolute } from "node:path"
 import { z } from "zod"
 
 import { ActorSession, connectSocket, parseHostSettings } from "./actor-host.js"
+import { KernelRandom } from "./kernel-random.js"
 import { warmUp } from "./warmup.js"
 
 /** Starts before it is known whose code it will run, so that the runtime is already loaded when it is told. */
 async function runGenericHost(): Promise<never> {
     const settings = parseHostSettings(process.env)
     const socket = await connectSocket(settings.socketPath)
-    await prepareForAssignment()
     const warmupArtifact = process.env.DURABLE_ACTORS_EXECUTOR_WARMUP
-    if (warmupArtifact) {
-        await warmUp(warmupArtifact)
-        // VMs restored from one snapshot share the engine's Math.random state; each call now draws fresh entropy.
-        Math.random = randomFromCrypto
-    }
-    socket.write(warmLine)
-    const { entrypoint, environment } = await assignment(socket)
-    discardEntropy()
+    const random = warmupArtifact ? new KernelRandom().install() : undefined
+    await random?.verify()
+    await prepareForAssignment()
+    if (warmupArtifact) await warmUp(warmupArtifact)
+    socket.write(warmLine())
+    const { entrypoint, environment } = await importUntilAssigned(socket, random)
+    random?.drawAhead()
     Object.assign(process.env, environment)
     const session = new ActorSession({ ...settings, actorEntrypoint: entrypoint }, undefined, socket)
     await session.start().catch((error: unknown) => reportLoadFailure(socket, error))
@@ -34,13 +33,14 @@ async function reportLoadFailure(socket: Socket, error: unknown): Promise<never>
     throw error
 }
 
-/** The assignment, after importing any module the host asks for ahead of it. */
-async function assignment(socket: Socket): Promise<z.infer<typeof assignmentSchema>> {
+async function importUntilAssigned(socket: Socket, random?: KernelRandom): Promise<z.infer<typeof assignmentSchema>> {
     for (;;) {
         const message = messageSchema.parse(JSON.parse(await readLine(socket)))
         if (message.type === "load") return message
+        const drawn = random?.draws ?? 0
+        Object.assign(process.env, message.environment)
         await import(message.entrypoint)
-        socket.write(warmLine)
+        socket.write(warmLine((random?.draws ?? 0) - drawn))
     }
 }
 
@@ -75,25 +75,9 @@ async function prepareForAssignment(): Promise<void> {
     await import("durable-actors")
 }
 
-const entropy = new Uint32Array(1024)
-let drawn = entropy.length
-
-function randomFromCrypto(): number {
-    if (drawn + 2 > entropy.length) {
-        crypto.getRandomValues(entropy)
-        drawn = 0
-    }
-    const high = entropy[drawn++] ?? 0
-    const low = entropy[drawn++] ?? 0
-    return ((high >>> 5) * 67_108_864 + (low >>> 6)) / 9_007_199_254_740_992
+function warmLine(randomDraws = 0): string {
+    return `${JSON.stringify({ type: "warm", protocol: 34, random_draws: randomDraws })}\n`
 }
-
-/** Entropy drawn before the snapshot would repeat in every VM restored from it. */
-function discardEntropy(): void {
-    drawn = entropy.length
-}
-
-const warmLine = `${JSON.stringify({ type: "warm", protocol: 34 })}\n`
 
 const assignmentSchema = z.object({
     type: z.literal("load"),
@@ -103,7 +87,7 @@ const assignmentSchema = z.object({
 
 const messageSchema = z.discriminatedUnion("type", [
     assignmentSchema,
-    z.object({ type: z.literal("prepare"), entrypoint: z.string().refine(isAbsolute, "entrypoint must be absolute") })
+    assignmentSchema.extend({ type: z.literal("prepare") })
 ])
 
 export { runGenericHost }

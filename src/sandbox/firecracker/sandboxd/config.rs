@@ -19,6 +19,7 @@ pub(super) struct SandboxdConfig {
     pub huge_pages: bool,
     pub uncapped_vcpus: u32,
     pub ready_timeout: Duration,
+    pub drain_deadline: Duration,
     pub parked_retention: Duration,
     pub parked_disk_share: f64,
     pub default_resources: ResourceLimits,
@@ -72,6 +73,7 @@ impl SandboxdConfig {
                 Err(_) => node_vcpus()?,
             },
             ready_timeout: Duration::from_millis(or("SANDBOXD_READY_TIMEOUT_MS", "60000").parse()?),
+            drain_deadline: Duration::from_secs(or("SANDBOXD_DRAIN_SECONDS", "900").parse()?),
             parked_retention: Duration::from_secs(
                 or("SANDBOXD_PARKED_RETENTION_SECONDS", "259200").parse()?,
             ),

@@ -18,12 +18,13 @@ pub(crate) struct RemoteSandboxProvider {
     cluster: Arc<dyn SandboxCluster>,
     secrets: Arc<dyn SecretResolver>,
     assignment: Arc<dyn HostAssignment>,
-    prestarts: Mutex<HashMap<String, tokio::task::JoinHandle<Result<SpareHandle>>>>,
+    prestarts: Mutex<HashMap<String, Start>>,
 }
 
 /// A project's secrets, and the milliseconds resolving them took.
 type Secrets = (CustomerSecrets, u64);
 type SecretFetch = tokio::task::JoinHandle<Result<Secrets>>;
+type Start = tokio::task::JoinHandle<Result<(SpareHandle, Secrets)>>;
 
 fn joined<T>(task: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
     task.unwrap_or_else(|error| Err(error.into()))
@@ -46,12 +47,17 @@ impl RemoteSandboxProvider {
     }
 
     /// The host's sandbox, and the secrets its assignment carries unless they could not be
-    /// resolved. A new sandbox is created while they resolve; secrets that fail first fail the
-    /// start at once, and the sandbox is retired once it exists.
+    /// resolved. A sandbox that starts for its actor starts once they resolve. Any other is
+    /// created while they resolve; secrets that fail first fail the start at once, and the
+    /// sandbox is retired once it exists.
     async fn spare_and_secrets(
         &self,
         request: &EnsureHostRequest,
     ) -> Result<(SpareHandle, Result<Secrets>)> {
+        if request.spare.is_none() && self.cluster.starts_for_actors() {
+            let (spare, secrets) = joined(self.start_for(request)?.await)?;
+            return Ok((spare, Ok(secrets)));
+        }
         let secrets = self.secret_fetch(request)?;
         if let Some(spare) = &request.spare {
             self.abandon_prestart(&actor_sandbox_name(&request.session_id));
@@ -78,21 +84,40 @@ impl RemoteSandboxProvider {
         }
     }
 
-    /// The sandbox prestarted for `request`'s host, or a new one created in its own task, so it
-    /// can be retired if the start fails first.
+    /// A new sandbox created in its own task, so it can be retired if the start fails first.
     fn spare_creation(
         &self,
         request: &EnsureHostRequest,
     ) -> Result<tokio::task::JoinHandle<Result<SpareHandle>>> {
-        let name = actor_sandbox_name(&request.session_id);
-        if let Some(task) = self.prestarts.lock().unwrap().remove(&name) {
-            return Ok(task);
-        }
         validate_image(&request.image_ref)?;
         let (cluster, create) = (self.cluster.clone(), spare_request(request));
         Ok(tokio::spawn(
             async move { cluster.create_spare(&create).await },
         ))
+    }
+
+    fn start_for(&self, request: &EnsureHostRequest) -> Result<Start> {
+        let name = actor_sandbox_name(&request.session_id);
+        if let Some(start) = self.prestarts.lock().unwrap().remove(&name) {
+            return Ok(start);
+        }
+        Ok(self.start(spare_request(request), self.secret_fetch(request)?))
+    }
+
+    fn start(&self, mut request: CreateSpareRequest, secrets: SecretFetch) -> Start {
+        let cluster = self.cluster.clone();
+        tokio::spawn(async move {
+            validate_image(&request.image_ref)?;
+            let (secrets, secrets_ms) = joined(secrets.await)?;
+            let placement = request
+                .placement
+                .as_mut()
+                .context("actor placement required")?;
+            placement.secrets = secrets;
+            let spare = cluster.create_spare(&request).await?;
+            let secrets = request.placement.map(|placement| placement.secrets);
+            Ok((spare, (secrets.unwrap_or_default(), secrets_ms)))
+        })
     }
 
     fn secret_fetch(&self, request: &EnsureHostRequest) -> Result<SecretFetch> {
@@ -174,6 +199,10 @@ impl SandboxProvider for RemoteSandboxProvider {
         self.cluster.retire_spare(request).await
     }
 
+    fn retirement_proves_stop(&self) -> bool {
+        self.cluster.retirement_proves_stop()
+    }
+
     async fn stopped_spares(&self, spares: &[SpareHandle]) -> Result<Vec<String>> {
         self.cluster.stopped_spares(spares).await
     }
@@ -182,18 +211,17 @@ impl SandboxProvider for RemoteSandboxProvider {
         self.cluster.reap_finished().await
     }
 
-    fn prestart(&self, request: CreateSpareRequest) {
+    fn prestart(&self, request: CreateSpareRequest, secret_refs: &[String]) {
+        let Some(placement) = &request.placement else {
+            return;
+        };
         if !self.cluster.starts_for_actors() {
             return;
         }
-        if let Err(error) = validate_image(&request.image_ref) {
-            tracing::warn!(%error, "sandbox not prestarted");
-            return;
-        }
-        let cluster = self.cluster.clone();
+        let secrets = self.fetch_secrets(&placement.actor.project_id, secret_refs);
         let name = request.name.clone();
-        let task = tokio::spawn(async move { cluster.create_spare(&request).await });
-        self.prestarts.lock().unwrap().insert(name, task);
+        let start = self.start(request, secrets);
+        self.prestarts.lock().unwrap().insert(name, start);
     }
 
     fn abandon_prestart(&self, name: &str) {
@@ -202,7 +230,7 @@ impl SandboxProvider for RemoteSandboxProvider {
         };
         let cluster = self.cluster.clone();
         tokio::spawn(async move {
-            if let Ok(Ok(spare)) = task.await {
+            if let Ok(Ok((spare, _))) = task.await {
                 if let Err(error) = cluster.retire_spare(&spare).await {
                     tracing::warn!(%error, resource = %spare.resource_id, "failed to retire prestarted sandbox");
                 }
@@ -349,6 +377,7 @@ fn spare_request(request: &EnsureHostRequest) -> CreateSpareRequest {
             actor,
             node: request.preferred_node.clone(),
             code: request.code_snapshot.clone(),
+            secrets: CustomerSecrets::default(),
         }),
     }
 }
@@ -395,6 +424,9 @@ pub(super) trait SandboxCluster: Send + Sync {
         false
     }
     async fn retire_spare(&self, spare: &SpareHandle) -> Result<()>;
+    fn retirement_proves_stop(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]

@@ -1,12 +1,13 @@
 use std::{
     collections::{HashMap, VecDeque},
+    fs::File,
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use futures_util::future::join_all;
 use serde_json::json;
 use tokio::{
@@ -17,8 +18,9 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use super::{
+    code_disk,
     config::SandboxdConfig,
-    deployment_snapshots::{self, DeploymentSnapshots},
+    deployment_snapshots::{self, Code, DeploymentSnapshots},
     disks::BlankDisks,
     jail::{Jail, Limits},
     logs::{ExitNote, LogSource, relay_console, relay_host_logs},
@@ -34,7 +36,7 @@ use crate::{
         SpareHandle,
         firecracker::{
             api::{CreateVm, Inventory},
-            size::VmSize,
+            size::{VmSize, executor_memory_max_bytes},
         },
     },
 };
@@ -48,6 +50,10 @@ const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
 const IDLE_CELL_USEC: u64 = 2_000;
 const DEPLOYMENT_SNAPSHOT_UNUSED: Duration = Duration::from_secs(6 * 60 * 60);
 const CODE_INSTALL_CHECKS: u32 = 60;
+/// 28 s for the host to seal its actor and release its lease, then 10 s to park its database.
+const STOP_GRACE: Duration = Duration::from_secs(45);
+const KILL_WAIT: Duration = Duration::from_secs(5);
+const DRAIN_POLL: Duration = Duration::from_millis(250);
 
 pub(super) struct Vms {
     config: Arc<SandboxdConfig>,
@@ -71,6 +77,8 @@ struct State {
     free_cells: VecDeque<u32>,
     next_id: u64,
     vms: HashMap<String, Vm>,
+    draining: bool,
+    stopping: bool,
 }
 
 struct StandbyVmm {
@@ -98,8 +106,15 @@ struct Vm {
 
 /// The VMM process belongs to the task that waits for it to exit.
 struct Vmm {
-    stop: CancellationToken,
+    signals: Signals,
     exited: JoinHandle<()>,
+}
+
+#[derive(Clone, Default)]
+struct Signals {
+    kill: CancellationToken,
+    stopping: CancellationToken,
+    reaped: CancellationToken,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -143,6 +158,7 @@ impl Vms {
     pub async fn prepare(&self) -> Result<()> {
         tokio::fs::create_dir_all(self.config.parked()).await?;
         self.code.clear().await?;
+        code_disk::build_empty(&self.config).await?;
         tokio::spawn(super::jail::create_cell_cgroups(
             (1..=self.config.cells).collect(),
         ));
@@ -160,6 +176,8 @@ impl Vms {
             memory_mib: self.config.memory_mib,
             used_mib: self.memory.used_mib(),
             vms: state.vms.keys().cloned().collect(),
+            draining: state.draining,
+            stopping: state.stopping,
         }
     }
 
@@ -176,7 +194,7 @@ impl Vms {
             Ok(vm) => {
                 tracing::info!(event = "firecracker_vm_started", vm = %request.name, size = %size.key(),
                     duration_ms = started.elapsed().as_secs_f64() * 1000.0);
-                self.snapshot_code_once(&request, size);
+                self.snapshot_code_once(request, size);
                 Ok(vm)
             }
             Err(error) => {
@@ -186,16 +204,57 @@ impl Vms {
         }
     }
 
-    pub async fn retire(&self, name: &str) -> bool {
-        let mut state = self.state.lock().unwrap();
-        let Some(vm) = state.vms.get_mut(name) else {
-            return false;
+    pub async fn retire(&self, name: &str) -> Retired {
+        let (signals, ask) = match self.retiring(name) {
+            Retiring::Unknown => return Retired::Unknown,
+            Retiring::Starting => return Retired::Stopped,
+            Retiring::Running(signals, ask) => (signals, ask),
         };
-        vm.retiring = true;
-        if let Some(vmm) = &vm.vmm {
-            vmm.stop.cancel();
+        if let Some(jail) = ask
+            && !stop_host(name, &jail).await
+        {
+            signals.kill.cancel();
         }
-        true
+        match tokio::time::timeout(STOP_GRACE + KILL_WAIT, signals.reaped.cancelled()).await {
+            Ok(()) => Retired::Stopped,
+            Err(_) => Retired::Running,
+        }
+    }
+
+    pub fn start_drain(self: &Arc<Self>) {
+        if std::mem::replace(&mut self.state.lock().unwrap().draining, true) {
+            return;
+        }
+        let vms = self.clone();
+        tokio::spawn(async move { vms.drain().await });
+    }
+
+    pub async fn stop(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.draining = true;
+            state.stopping = true;
+        }
+        self.drain().await;
+    }
+
+    async fn drain(&self) {
+        let deadline = self.config.drain_deadline;
+        tracing::info!(event = "sandboxd_draining", deadline_s = deadline.as_secs());
+        if self.emptied(deadline).await {
+            return;
+        }
+        let names: Vec<String> = self.state.lock().unwrap().vms.keys().cloned().collect();
+        let retired = join_all(names.iter().map(|name| self.retire(name))).await;
+        if retired
+            .iter()
+            .any(|retired| matches!(retired, Retired::Running))
+        {
+            tracing::warn!(
+                event = "sandboxd_drain_incomplete",
+                "VMs outlived the drain"
+            );
+        }
     }
 
     pub async fn maintain(self: Arc<Self>) {
@@ -204,10 +263,41 @@ impl Vms {
         loop {
             collect.tick().await;
             self.code.collect(DEPLOYMENT_SNAPSHOT_UNUSED).await;
-            if let Err(error) = self.parked.collect().await {
-                tracing::warn!(error = %format!("{error:#}"), "parked actors not collected");
+            match self.parked.collect().await {
+                Ok(disk) => telemetry::node_capacity(&self.inventory(), self.config.cells, &disk),
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "parked actors not collected");
+                }
             }
         }
+    }
+
+    fn retiring(&self, name: &str) -> Retiring {
+        let mut state = self.state.lock().unwrap();
+        let Some(vm) = state.vms.get_mut(name) else {
+            return Retiring::Unknown;
+        };
+        let first = !std::mem::replace(&mut vm.retiring, true);
+        let Some(vmm) = &vm.vmm else {
+            return Retiring::Starting;
+        };
+        if first {
+            vmm.signals.stopping.cancel();
+        }
+        Retiring::Running(vmm.signals.clone(), first.then(|| vm.jail.clone()))
+    }
+
+    async fn emptied(&self, wait: Duration) -> bool {
+        let emptied = tokio::time::timeout(wait, async {
+            while self.memory.used_mib() > 0 {
+                tokio::time::sleep(DRAIN_POLL).await;
+            }
+        });
+        let emptied = emptied.await.is_ok();
+        if emptied {
+            tracing::info!(event = "sandboxd_drained");
+        }
+        emptied
     }
 
     fn size(&self, resources: &crate::sandbox::ResourceLimits) -> VmSize {
@@ -216,6 +306,9 @@ impl Vms {
 
     fn reserve(&self, request: &CreateVm, size: VmSize) -> Result<Reserved, CreateError> {
         let mut state = self.state.lock().unwrap();
+        if state.draining {
+            return Err(CreateError::Unavailable("the node is draining"));
+        }
         if let Some(existing) = state.vms.get(&request.name) {
             if !existing.retiring {
                 return Err(CreateError::Exists);
@@ -276,22 +369,29 @@ impl Vms {
         let _permit = self.restores.acquire().await?;
         let queued = marks.lap();
         let (jail, standby_vmm) = self.jail(cell, standby).await?;
-        let size_snapshot = self.furnish_for(request, id, &jail, size).await?;
+        let furnished = self.furnish_for(request, id, &jail, size).await?;
         let token = token();
         let prepared = marks.lap();
         let vmm = self.launch(request, &jail, standby_vmm, cell, size).await?;
         let spawned = marks.lap();
         self.wire(request, id, &jail, vmm)?;
         let wired = marks.lap();
-        load_snapshot(&jail, &self.config, Some(size_snapshot.hot)).await?;
+        load_snapshot(&jail, furnished.memory, Some(furnished.hot)).await?;
         let loaded = marks.lap();
-        let steps = resume(&jail, &token, self.config.ready_timeout, &request.name).await?;
+        let start = GuestStart {
+            token: &token,
+            memory_max_bytes: executor_memory_max_bytes(&request.resources),
+            mount_code: furnished.code_on_disk && !furnished.from_code,
+            timeout: self.config.ready_timeout,
+        };
+        let steps = resume(&jail, start, &request.name).await?;
         let guest = marks.lap();
         tracing::info!(event = "firecracker_vm_marks", vm = %request.name,
             queued_ms = queued, prepared_ms = prepared, spawned_ms = spawned, wired_ms = wired,
-            loaded_ms = loaded, guest_ms = guest, deployment_snapshot = size_snapshot.from_code,
-            guest_clock_ms = steps.clock_ms, guest_mount_ms = steps.mount_ms,
-            guest_ready_ms = steps.ready_ms);
+            loaded_ms = loaded, guest_ms = guest, deployment_snapshot = furnished.from_code,
+            code_disk = furnished.code_on_disk, guest_clock_ms = steps.clock_ms,
+            guest_limit_ms = steps.limit_ms, guest_code_ms = steps.code_ms,
+            guest_mount_ms = steps.mount_ms, guest_ready_ms = steps.ready_ms);
         Ok(self.handle(&request.name, cell, token))
     }
 
@@ -306,8 +406,7 @@ impl Vms {
         jail.link(
             &self.config.local_images().join("rootfs.ext4"),
             "rootfs.ext4",
-        )
-        .await?;
+        )?;
         Ok((jail, vmm))
     }
 
@@ -319,7 +418,7 @@ impl Vms {
         jail: &Jail,
         size: VmSize,
     ) -> Result<Furnished> {
-        let code = snapshot_key(request);
+        let code = self.code_key(request);
         self.exclusively(&request.actor, async {
             let parked = self.parked.take(&request.actor);
             let furnished = self.furnish(jail, size, parked, code.as_deref()).await;
@@ -411,77 +510,94 @@ impl Vms {
         parked: Option<PathBuf>,
         code: Option<&str>,
     ) -> Result<Furnished> {
-        let snapshot = code.and_then(|key| self.code.get(size, key));
-        let from_code = snapshot.is_some();
-        let size_snapshot = match snapshot {
-            Some(snapshot) => snapshot,
-            None => self.size_snapshots.get(&self.config, size).await?,
+        let deployment = match code {
+            Some(key) => self.code.link_into(&self.config, size, key, jail)?,
+            None => None,
         };
-        jail.link(&size_snapshot.vmstate, "vmstate").await?;
-        jail.link(&size_snapshot.memory, "memory").await?;
+        let code_on_disk = deployment.is_some();
+        if !code_on_disk {
+            jail.link(&code_disk::empty(&self.config), code_disk::NAME)?;
+        }
+        let deployment_snapshot = deployment.flatten();
+        let from_code = deployment_snapshot.is_some();
+        let snapshot = match deployment_snapshot {
+            Some(snapshot) => snapshot,
+            None => self
+                .size_snapshots
+                .get(&self.config, size)
+                .await?
+                .link(&self.config, jail)?,
+        };
         let disk = match parked {
             Some(disk) => disk,
             None => self.disks.take().await?,
         };
         jail.adopt(&disk, "slot.img").await?;
         Ok(Furnished {
-            hot: size_snapshot.hot,
+            memory: snapshot.memory,
+            hot: snapshot.hot,
             from_code,
+            code_on_disk,
         })
     }
 
-    fn snapshot_code_once(self: &Arc<Self>, request: &CreateVm, size: VmSize) {
-        let Some(code) = request.code.clone() else {
+    fn code_key(&self, request: &CreateVm) -> Option<String> {
+        let bundle = ActorBundle::decode(request.code.as_deref()?).ok()?;
+        let project = &request.actor.project_id;
+        Some(self.code.key(project, &bundle, &request.secrets))
+    }
+
+    fn snapshot_code_once(self: &Arc<Self>, request: CreateVm, size: VmSize) {
+        let Some(key) = self.code_key(&request) else {
             return;
         };
-        let Ok(bundle) = ActorBundle::decode(&code) else {
-            return;
-        };
-        let key = bundle.key();
         if !self.code.claim(size, &key) {
             return;
         }
-        let (vms, vm) = (self.clone(), request.name.clone());
+        let vms = self.clone();
         tokio::spawn(async move {
             let started = Instant::now();
-            match vms.snapshot_code(&vm, size, &key, &code, &bundle).await {
+            match vms.snapshot_code(&request, size, &key).await {
                 Ok(()) => {
-                    vms.code.built(size, &key);
                     tracing::info!(event = "firecracker_deployment_snapshot_built", size = %size.key(),
                         duration_ms = started.elapsed().as_secs_f64() * 1000.0);
                 }
                 Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), vm, "deployment snapshot not built");
+                    tracing::warn!(event = "firecracker_deployment_snapshot_failed",
+                        error = %format!("{error:#}"), vm = %request.name,
+                        project_id = %request.actor.project_id, "deployment snapshot not built");
                 }
             }
         });
     }
 
-    async fn snapshot_code(
-        &self,
-        vm: &str,
-        size: VmSize,
-        key: &str,
-        code: &str,
-        bundle: &ActorBundle,
-    ) -> Result<()> {
+    async fn snapshot_code(&self, request: &CreateVm, size: VmSize, key: &str) -> Result<()> {
+        let bundle = request.code.as_deref().context("the VM has no code")?;
         let directory = self.code.directory(size, key);
-        deployment_snapshots::build(
-            &self.config,
-            &self.size_snapshots,
-            size,
-            code,
-            self.installed_code(vm, bundle),
-            &directory,
-        )
-        .await
+        let disk = directory.join(code_disk::NAME);
+        self.code.supersede(size, key).await;
+        if self.code.get(size, key).is_none() {
+            deployment_snapshots::create_private(&directory).await?;
+            let files = tempfile::tempdir_in(&directory)?;
+            let decoded = ActorBundle::decode(bundle)?;
+            self.installed_code(&request.name, &decoded, files.path())
+                .await?;
+            code_disk::build(files.path(), &decoded, &disk).await?;
+            drop(files);
+            self.code.keep(size, key, false).await?;
+        }
+        let code = Code {
+            bundle,
+            disk: &disk,
+            secrets: &request.secrets,
+            memory_max_bytes: executor_memory_max_bytes(&request.resources),
+        };
+        deployment_snapshots::build(&self.config, &self.size_snapshots, size, code, &directory)
+            .await?;
+        self.code.keep(size, key, true).await
     }
 
-    async fn installed_code(
-        &self,
-        vm: &str,
-        bundle: &ActorBundle,
-    ) -> Result<serde_json::Map<String, serde_json::Value>> {
+    async fn installed_code(&self, vm: &str, bundle: &ActorBundle, root: &Path) -> Result<()> {
         for _ in 0..CODE_INSTALL_CHECKS {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let jail = self
@@ -492,11 +608,14 @@ impl Vms {
                 .get(vm)
                 .map(|vm| vm.jail.clone());
             let jail = jail.context("the VM stopped before its code was read")?;
-            if let Ok(files) = deployment_snapshots::read_code(&jail, bundle).await {
-                return Ok(files);
+            if deployment_snapshots::read_code(&jail, bundle, root)
+                .await
+                .is_ok()
+            {
+                return Ok(());
             }
         }
-        anyhow::bail!("the VM did not install its code")
+        bail!("the VM did not install its code")
     }
 
     fn attach(
@@ -509,7 +628,7 @@ impl Vms {
         let mut state = self.state.lock().unwrap();
         let vm = state.vm_mut(id).context("VM retired while starting")?;
         vm.vmm = Some(self.watch(id, vmm));
-        vm.oom_kills = telemetry::oom_kills(&vm.jail.cgroup());
+        vm.oom_kills = crate::host::executor_cgroup::oom_kills(&vm.jail.cgroup());
         vm.exit = exit;
         vm.tasks = tasks;
         ensure!(!vm.retiring, "VM retired while starting");
@@ -550,7 +669,7 @@ impl Vms {
         let vm = self.state.lock().unwrap().remove(id);
         if let Some((_, mut vm)) = vm {
             if let Some(vmm) = vm.vmm.take() {
-                vmm.stop.cancel();
+                vmm.signals.kill.cancel();
                 let _ = vmm.exited.await;
             }
             self.dispose(vm).await;
@@ -558,19 +677,26 @@ impl Vms {
     }
 
     fn watch(self: &Arc<Self>, id: u64, mut process: Child) -> Vmm {
-        let stop = CancellationToken::new();
-        let vms = self.clone();
-        let stopped = stop.clone();
+        let signals = Signals::default();
+        let (vms, watched) = (self.clone(), signals.clone());
         let exited = tokio::spawn(async move {
+            let overdue = async {
+                watched.stopping.cancelled().await;
+                tokio::time::sleep(STOP_GRACE).await;
+            };
             tokio::select! {
                 _ = process.wait() => {}
-                _ = stopped.cancelled() => {
+                () = watched.kill.cancelled() => {
+                    let _ = process.kill().await;
+                }
+                () = overdue => {
                     let _ = process.kill().await;
                 }
             }
             vms.reap(id).await;
+            watched.reaped.cancel();
         });
-        Vmm { stop, exited }
+        Vmm { signals, exited }
     }
 
     async fn reap(&self, id: u64) {
@@ -581,15 +707,14 @@ impl Vms {
     }
 
     async fn finish(&self, vm: Vm, sandbox: String) {
-        if !vm.retiring {
-            vm.exit.settle(EXIT_NOTE_GRACE).await;
-        }
+        vm.exit.settle(EXIT_NOTE_GRACE).await;
         let exit = classify(
             vm.retiring,
             vm.exit.reason().as_deref(),
-            telemetry::oom_kills(&vm.jail.cgroup()) > vm.oom_kills,
+            crate::host::executor_cgroup::oom_kills(&vm.jail.cgroup()) > vm.oom_kills,
         );
-        tracing::info!(event = "firecracker_vm_exited", vm = %sandbox, exit = ?exit);
+        tracing::info!(event = "firecracker_vm_exited", vm = %sandbox, exit = ?exit,
+            retired = vm.retiring);
         let kept = match &exit {
             Exit::Unmounted => self.park(&vm, &sandbox).await,
             Exit::Failed => {
@@ -785,6 +910,19 @@ impl Drop for MemoryLease {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Retired {
+    Stopped,
+    Running,
+    Unknown,
+}
+
+enum Retiring {
+    Unknown,
+    Starting,
+    Running(Signals, Option<Jail>),
+}
+
 pub(super) enum CreateError {
     Exists,
     Unavailable(&'static str),
@@ -793,18 +931,18 @@ pub(super) enum CreateError {
 
 pub(super) async fn load_snapshot(
     jail: &Jail,
-    config: &SandboxdConfig,
+    memory: Option<File>,
     hot: Option<PathBuf>,
 ) -> Result<()> {
-    let (memory, starts) = match config.huge_pages {
-        true => {
-            let starts = super::page_faults::serve(jail, hot)?;
+    let (memory, starts) = match memory {
+        Some(memory) => {
+            let starts = super::page_faults::serve(jail, memory, hot)?;
             (
                 json!({"backend_type": "Uffd", "backend_path": super::page_faults::SOCKET}),
                 Some(starts),
             )
         }
-        false => (
+        None => (
             json!({"backend_type": "File", "backend_path": "memory"}),
             None,
         ),
@@ -830,36 +968,46 @@ async fn load(jail: &Jail, memory: serde_json::Value) -> Result<()> {
 }
 
 struct Furnished {
+    memory: Option<File>,
     hot: PathBuf,
     from_code: bool,
+    code_on_disk: bool,
 }
 
-fn snapshot_key(request: &CreateVm) -> Option<String> {
-    let bundle = ActorBundle::decode(request.code.as_deref()?).ok()?;
-    Some(bundle.key())
+struct GuestStart<'a> {
+    token: &'a str,
+    memory_max_bytes: u64,
+    mount_code: bool,
+    timeout: Duration,
 }
 
 #[derive(Default)]
 struct GuestSteps {
     clock_ms: f64,
+    limit_ms: f64,
+    code_ms: f64,
     mount_ms: f64,
     ready_ms: f64,
 }
 
-async fn resume(jail: &Jail, token: &str, timeout: Duration, name: &str) -> Result<GuestSteps> {
+async fn resume(jail: &Jail, start: GuestStart<'_>, name: &str) -> Result<GuestSteps> {
     let reply = jail
         .guest(json!({
             "op": "resume",
             "realtime_ns": now_ns()?,
             "entropy": entropy()?,
-            "token": token,
-            "await_s": timeout.as_secs_f64(),
+            "memory_max_bytes": start.memory_max_bytes,
+            "mount_code": start.mount_code,
+            "token": start.token,
+            "await_s": start.timeout.as_secs_f64(),
         }))
         .await?;
     correct_clock(jail, &reply, name).await?;
     let step = |key: &str| reply[key].as_f64().unwrap_or(f64::NAN);
     Ok(GuestSteps {
         clock_ms: step("clock_ms"),
+        limit_ms: step("limit_ms"),
+        code_ms: step("code_ms"),
         mount_ms: step("mount_ms"),
         ready_ms: step("ready_ms"),
     })
@@ -888,9 +1036,21 @@ pub(super) fn entropy() -> Result<String> {
     Ok(entropy.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+async fn stop_host(vm: &str, jail: &Jail) -> bool {
+    let asked = tokio::time::timeout(USAGE_TIMEOUT, jail.guest(json!({"op": "stop"})));
+    let asked = matches!(asked.await, Ok(Ok(_)));
+    if !asked {
+        tracing::warn!(vm, "host not asked to stop");
+    }
+    asked
+}
+
 pub(super) fn classify(retiring: bool, note: Option<&str>, host_oom: bool) -> Exit {
     if retiring {
-        return Exit::Retired;
+        return match note.is_some_and(|note| note.contains("unmounted")) {
+            true => Exit::Unmounted,
+            false => Exit::Retired,
+        };
     }
     if host_oom {
         return Exit::Killed(KillReason::OutOfMemory);

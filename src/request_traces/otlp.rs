@@ -24,6 +24,7 @@ pub(crate) const LOG_ID: &str = "durable_actors.log_id";
 pub(crate) const KIND: &str = "durable_actors.kind";
 pub(crate) const CONNECTION_ID: &str = "durable_actors.connection_id";
 pub(crate) const OUTCOME: &str = "durable_actors.outcome";
+pub(crate) const ERROR_CODE: &str = "durable_actors.error_code";
 pub(crate) const QUEUE_WAIT_MS: &str = "durable_actors.queue_wait_ms";
 pub(crate) const ROUTING_MS: &str = "durable_actors.routing_ms";
 pub(crate) const HOST_STATE: &str = "durable_actors.host_state";
@@ -217,6 +218,7 @@ fn trace_event(resource: &[KeyValue], span: Span) -> Option<TraceEvent> {
                 .and_then(|value| parse(&value))
                 .unwrap_or_default(),
             outcome: parse(&string(attributes, OUTCOME)?)?,
+            error_code: string(attributes, ERROR_CODE),
             metadata: string(attributes, METADATA)
                 .and_then(|json| serde_json::from_str(&json).ok()),
         },

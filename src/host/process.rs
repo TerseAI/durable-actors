@@ -12,7 +12,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{error, info};
 
 use crate::{
-    actor::{ActorExecutorConnection, ActorExecutorListener},
+    actor::{ActorExecutor, ActorExecutorConnection, ActorExecutorListener},
     bundle::ActorRuntime,
     clock::SystemClock,
     control_plane::{ActorJwtVerifier, ActorTokenPurpose, ControlPlaneClient},
@@ -23,6 +23,8 @@ use super::{
     ActorHost, HostEndpoint, HostId, HostLeaseMaintainer, LeaseRenewalTask,
     actor_host::{ActorPhase, ActorStatus},
     config::{ActorHostConfig, ExecutorConfig, HostNetwork, InvocationAuth, LeaseTiming},
+    executor_cgroup::ExecutorCgroup,
+    out_of_memory::MemoryWatchedExecutor,
     telemetry::HostTelemetry,
 };
 
@@ -413,10 +415,19 @@ async fn prepare_actor_host(
         control_plane.clone(),
     ));
     let telemetry = HostTelemetry::from_env(control_plane.authorization())?;
+    let executor = executor_connection.executor();
+    let executor: Arc<dyn ActorExecutor> = match ExecutorCgroup::from_env() {
+        Some(cgroup) => Arc::new(MemoryWatchedExecutor::new(
+            executor,
+            cgroup,
+            config.resources.memory_limit_mib,
+        )),
+        None => executor,
+    };
     let mut host = ActorHost::new(
         endpoint,
         assignment.actor.clone(),
-        executor_connection.executor(),
+        executor,
         database.clone(),
         sockets.clone(),
     );

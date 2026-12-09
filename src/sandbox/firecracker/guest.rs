@@ -3,6 +3,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     os::{fd::AsRawFd, unix::process::CommandExt},
+    path::Path,
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -21,6 +22,7 @@ use nix::{
     sys::{
         inotify::{AddWatchFlags, InitFlags, Inotify},
         reboot::{RebootMode, reboot},
+        signal::{Signal, kill},
         socket::{AddressFamily, SockFlag, SockType, socket},
         time::TimeSpec,
         wait::{WaitStatus, waitpid},
@@ -36,6 +38,13 @@ const READY: &str = "/tmp/spare-ready";
 const RESUME: &str = "/tmp/spare-resume";
 const PREPARE: &str = "/tmp/spare-prepare";
 const SLOT_MOUNTED: &str = "/tmp/slot-mounted";
+const CGROUPS: &str = "/sys/fs/cgroup";
+const VM_CGROUP: &str = "/sys/fs/cgroup/vm";
+const HOST_CGROUP: &str = "/sys/fs/cgroup/vm/host";
+const ACTOR_CGROUP: &str = "/sys/fs/cgroup/vm/actor";
+/// Size snapshots attach the drives in this order.
+const SLOT_DISK: &str = "/dev/vdb";
+const CODE_DISK: &str = "/dev/vdc";
 const HOST_CID: u32 = 2;
 const INIT_PORT: u32 = 9000;
 const LOG_PORT: u32 = 9001;
@@ -50,6 +59,7 @@ const LOG_BATCH_BYTES: usize = 64 << 10;
 pub fn run() -> Result<()> {
     mount_filesystems()?;
     open_missing_stdio();
+    create_cgroups()?;
     let options = boot_options(&fs::read_to_string("/proc/cmdline")?);
     let dns = options.get("fc_dns").context("fc_dns missing")?;
     // The metadata server at times drops one of the two answers glibc asks for at once, and the
@@ -67,7 +77,7 @@ pub fn run() -> Result<()> {
     while read_state().as_deref() != Some("parked") {
         thread::sleep(Duration::from_millis(5));
     }
-    serve_sandboxd()
+    serve_sandboxd(host)
 }
 
 /// Without a console the kernel starts init with no standard streams; point them at /dev/null so
@@ -91,6 +101,7 @@ fn mount_filesystems() -> Result<()> {
         ("proc", "/proc", "proc", None),
         ("sysfs", "/sys", "sysfs", None),
         ("devtmpfs", "/dev", "devtmpfs", None),
+        ("cgroup2", CGROUPS, "cgroup2", None),
         ("tmpfs", "/tmp", "tmpfs", Some("mode=1777")),
         ("tmpfs", "/customer", "tmpfs", Some(owned.as_str())),
         ("tmpfs", "/run", "tmpfs", Some(owned.as_str())),
@@ -101,6 +112,24 @@ fn mount_filesystems() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The host's user may only move processes into `vm/actor`. Root keeps the limit, so the actor
+/// can't leave the cgroup or raise it.
+fn create_cgroups() -> Result<()> {
+    let enable_memory = |cgroup: &str| {
+        fs::write(format!("{cgroup}/cgroup.subtree_control"), "+memory")
+            .with_context(|| format!("enable the memory controller below {cgroup}"))
+    };
+    enable_memory(CGROUPS)?;
+    for cgroup in [VM_CGROUP, HOST_CGROUP, ACTOR_CGROUP] {
+        fs::create_dir(cgroup).with_context(|| format!("create {cgroup}"))?;
+    }
+    enable_memory(VM_CGROUP)?;
+    give(&format!("{VM_CGROUP}/cgroup.procs"))?;
+    give(&format!("{ACTOR_CGROUP}/cgroup.procs"))?;
+    fs::write(format!("{ACTOR_CGROUP}/memory.oom.group"), "1").context("group memory kills")?;
+    fs::write(format!("{HOST_CGROUP}/cgroup.procs"), "0").context("join the host cgroup")
 }
 
 pub(crate) fn boot_options(cmdline: &str) -> HashMap<String, String> {
@@ -140,6 +169,7 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
         ("DURABLE_ACTORS_SPARE_READY_FILE", READY),
         ("DURABLE_ACTORS_GUEST_SLOT_MOUNTED", SLOT_MOUNTED),
         ("DURABLE_ACTORS_EXECUTOR_SOCKET", "/tmp/executor.sock"),
+        ("DURABLE_ACTORS_EXECUTOR_CGROUP", ACTOR_CGROUP),
         ("DURABLE_ACTORS_EXECUTOR_RUNTIME", "typescript"),
         ("DURABLE_ACTORS_BUN", "/usr/local/bin/bun"),
         (
@@ -213,11 +243,7 @@ pub(crate) fn exit_reason(code: i32, oom_killed: bool) -> String {
 }
 
 fn oom_killed() -> bool {
-    fs::read_to_string("/proc/vmstat")
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| line.strip_prefix("oom_kill "))
-        .any(|count| count.trim().parse::<u64>().is_ok_and(|count| count > 0))
+    crate::host::executor_cgroup::oom_kills(Path::new(ACTOR_CGROUP)) > 0
 }
 
 /// Customer code writes these lines, so each and the queue are capped rather than growing guest
@@ -295,15 +321,15 @@ fn connect_node(port: u32) -> Result<VsockStream> {
     Ok(VsockStream::connect_with_cid_port(HOST_CID, port)?)
 }
 
-fn serve_sandboxd() -> Result<()> {
+fn serve_sandboxd(host: Pid) -> Result<()> {
     let listener = VsockListener::bind_with_cid_port(VMADDR_CID_ANY, INIT_PORT)?;
     loop {
         let (connection, _) = listener.accept()?;
-        thread::spawn(move || serve(connection));
+        thread::spawn(move || serve(connection, host));
     }
 }
 
-fn serve(mut connection: VsockStream) {
+fn serve(mut connection: VsockStream, host: Pid) {
     let mut line = String::new();
     let reply = match BufReader::new(&connection).read_line(&mut line) {
         Err(error) => Err(error.into()),
@@ -313,7 +339,7 @@ fn serve(mut connection: VsockStream) {
                 Err(error) => Err(error),
             },
             Ok(op) if op == "prepare" => prepare(line),
-            Ok(_) => handle(&line),
+            Ok(_) => handle(&line, host),
             Err(error) => Err(error),
         },
     };
@@ -338,7 +364,7 @@ fn op(line: &str) -> Result<String> {
     Ok(serde_json::from_str::<Op>(line)?.op)
 }
 
-fn handle(line: &str) -> Result<Value> {
+fn handle(line: &str, host: Pid) -> Result<Value> {
     let request: Value = serde_json::from_str(line)?;
     match request["op"].as_str() {
         Some("resume") => resume(&request),
@@ -347,6 +373,10 @@ fn handle(line: &str) -> Result<Value> {
             Ok(json!({}))
         }
         Some("usage") => usage(),
+        Some("stop") => {
+            kill(host, Signal::SIGTERM).context("stop the host")?;
+            Ok(json!({}))
+        }
         Some("status") => Ok(json!({"ready": read_state().as_deref() == Some("ready")})),
         op => bail!("unknown op {op:?}"),
     }
@@ -357,11 +387,17 @@ fn resume(request: &Value) -> Result<Value> {
     let entropy = set_clock_and_entropy(request)?;
     randomize_ports(&entropy)?;
     let clock_ms = elapsed_ms(started);
+    limit_memory(request["memory_max_bytes"].as_u64())?;
+    let limited_ms = elapsed_ms(started);
     let token = request["token"].as_str().context("token missing")?;
     let pending = format!("{RESUME}.pending");
     fs::write(&pending, token)?;
     give(&pending)?;
     fs::rename(&pending, RESUME)?;
+    if request["mount_code"] == true {
+        mount_code()?;
+    }
+    let code_ms = elapsed_ms(started);
     mount_slot()?;
     fs::write(SLOT_MOUNTED, "")?;
     let mounted_ms = elapsed_ms(started);
@@ -369,7 +405,9 @@ fn resume(request: &Value) -> Result<Value> {
     await_state(&["ready"], Duration::from_secs_f64(timeout))?;
     Ok(json!({
         "clock_ms": clock_ms,
-        "mount_ms": mounted_ms - clock_ms,
+        "limit_ms": limited_ms - clock_ms,
+        "code_ms": code_ms - limited_ms,
+        "mount_ms": mounted_ms - code_ms,
         "ready_ms": elapsed_ms(started) - mounted_ms,
         "realtime_ns": now_ns()?,
     }))
@@ -383,12 +421,15 @@ fn prepare(line: String) -> Result<Value> {
         code: &'a serde_json::value::RawValue,
         realtime_ns: u64,
         entropy: &'a str,
+        memory_max_bytes: u64,
         await_s: f64,
     }
     let request: Prepare = serde_json::from_str(&line)?;
     set_clock_and_entropy(
         &json!({"realtime_ns": request.realtime_ns, "entropy": request.entropy}),
     )?;
+    limit_memory(Some(request.memory_max_bytes))?;
+    mount_code()?;
     let pending = format!("{PREPARE}.pending");
     fs::write(&pending, request.code.get())?;
     let timeout = Duration::from_secs_f64(request.await_s);
@@ -399,6 +440,24 @@ fn prepare(line: String) -> Result<Value> {
     Ok(json!({}))
 }
 
+fn limit_memory(max_bytes: Option<u64>) -> Result<()> {
+    let max_bytes = max_bytes.context("memory_max_bytes missing")?;
+    fs::write(format!("{ACTOR_CGROUP}/memory.max"), max_bytes.to_string())
+        .context("limit the actor's memory")
+}
+
+fn mount_code() -> Result<()> {
+    flush(CODE_DISK)?;
+    mount(
+        Some(CODE_DISK),
+        "/customer",
+        Some("squashfs"),
+        MsFlags::MS_RDONLY | MsFlags::MS_NODEV | MsFlags::MS_NOSUID,
+        None::<&str>,
+    )
+    .context("mount /customer")
+}
+
 fn send_code(connection: &mut VsockStream, line: &str) -> Result<()> {
     use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
     #[derive(serde::Deserialize)]
@@ -407,7 +466,7 @@ fn send_code(connection: &mut VsockStream, line: &str) -> Result<()> {
     }
     let request: Read = serde_json::from_str(line)?;
     crate::bundle::validate_path(request.path)?;
-    let mut file = File::open(std::path::Path::new("/customer").join(request.path))?;
+    let mut file = File::open(Path::new("/customer").join(request.path))?;
     let mut out = std::io::BufWriter::new(connection);
     out.write_all(br#"{"ok":true,"data":""#)?;
     let mut encoder = EncoderWriter::new(&mut out, &STANDARD);
@@ -419,23 +478,13 @@ fn send_code(connection: &mut VsockStream, line: &str) -> Result<()> {
     Ok(())
 }
 
-/// Measured in the guest, so the kernel's file cache and the VM's own overhead stay out of it.
 fn usage() -> Result<Value> {
+    let memory = fs::read_to_string(format!("{ACTOR_CGROUP}/memory.current"))
+        .context("read the actor's memory")?;
     Ok(json!({
-        "memory_bytes": memory_bytes(&fs::read_to_string("/proc/meminfo")?),
+        "memory_bytes": memory.trim().parse::<u64>()?,
         "cpu_usec": cpu_usec(&fs::read_to_string("/proc/stat")?),
     }))
-}
-
-pub(crate) fn memory_bytes(meminfo: &str) -> u64 {
-    let kib = |field: &str| {
-        meminfo
-            .lines()
-            .find_map(|line| line.strip_prefix(field))
-            .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
-            .unwrap_or(0)
-    };
-    (kib("AnonPages:") + kib("Shmem:")) * 1024
 }
 
 pub(crate) fn cpu_usec(stat: &str) -> u64 {
@@ -522,14 +571,10 @@ pub(crate) fn decode_hex(hex: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-/// Mounts the disk the node attached, dropping whatever the kernel cached of the size snapshot's.
 fn mount_slot() -> Result<()> {
-    let device = File::open("/dev/vdb")?;
-    Errno::result(unsafe { libc::ioctl(device.as_raw_fd(), BLKFLSBUF as _) })
-        .context("flush /dev/vdb")?;
-    drop(device);
+    flush(SLOT_DISK)?;
     mount(
-        Some("/dev/vdb"),
+        Some(SLOT_DISK),
         "/slot",
         Some("ext4"),
         MsFlags::MS_NOATIME,
@@ -541,12 +586,23 @@ fn mount_slot() -> Result<()> {
     give("/slot")
 }
 
+fn flush(device: &str) -> Result<()> {
+    let disk = File::open(device)?;
+    Errno::result(unsafe { libc::ioctl(disk.as_raw_fd(), BLKFLSBUF as _) })
+        .with_context(|| format!("flush {device}"))?;
+    Ok(())
+}
+
 fn await_state(states: &[&str], timeout: Duration) -> Result<String> {
     let changes = ready_file_changes()?;
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(state) = read_state().filter(|state| states.contains(&state.as_str())) {
+        let state = read_state().unwrap_or_default();
+        if states.contains(&state.as_str()) {
             return Ok(state);
+        }
+        if let Some(reason) = state.strip_prefix("failed: ") {
+            bail!("the host failed: {reason}");
         }
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             bail!("the host did not reach {states:?}");

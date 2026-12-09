@@ -36,3 +36,123 @@ fn running_out_of_memory_in_the_guest_or_on_the_node_is_a_kill() {
 fn a_retired_vm_is_no_kill_even_if_it_ran_out_of_memory() {
     assert_eq!(classify(true, None, true), Exit::Retired);
 }
+
+#[test]
+fn a_retired_vm_whose_host_stopped_parks_its_database() {
+    assert_eq!(
+        classify(true, Some("failed:-15 unmounted"), false),
+        Exit::Unmounted
+    );
+    assert_eq!(classify(true, Some("failed:1"), false), Exit::Retired);
+}
+
+fn config(directory: &std::path::Path) -> SandboxdConfig {
+    use super::super::config::{GuestSettings, Images};
+    SandboxdConfig {
+        bind: "0.0.0.0:7200".into(),
+        token: "token".into(),
+        node: "node-a".into(),
+        pod_ip: "10.0.0.7".into(),
+        directory: directory.into(),
+        memory_mib: 16384,
+        cells: 4,
+        restore_concurrency: 1,
+        standby_vmms: 0,
+        huge_pages: false,
+        uncapped_vcpus: 1,
+        ready_timeout: Duration::from_secs(1),
+        drain_deadline: Duration::from_secs(900),
+        parked_retention: Duration::from_secs(1),
+        parked_disk_share: 0.8,
+        default_resources: Default::default(),
+        images: Images {
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            kernel: "vmlinux".into(),
+            rootfs: "rootfs.ext4".into(),
+            slot: "slot.ext4".into(),
+            netns_script: "netns.sh".into(),
+        },
+        guest: GuestSettings {
+            dns: "169.254.169.254".into(),
+            control_plane_url: "http://10.0.0.2:7100".into(),
+            otlp_endpoint: None,
+            code_cache_url: None,
+            boot_args_extra: None,
+        },
+        telemetry: None,
+    }
+}
+
+fn request(name: &str) -> CreateVm {
+    CreateVm {
+        name: name.into(),
+        actor: ActorKey {
+            project_id: "project".into(),
+            actor_name: "Counter".into(),
+            actor_id: name.into(),
+        },
+        resources: Default::default(),
+        code: None,
+        secrets: Default::default(),
+    }
+}
+
+async fn vms(directory: &std::path::Path) -> Result<Arc<Vms>> {
+    let telemetry = Telemetry::connect(None, "node-a").await?;
+    Ok(Vms::new(Arc::new(config(directory)), telemetry))
+}
+
+fn running(vms: &Arc<Vms>, name: &str) -> Result<()> {
+    let reserved = vms
+        .reserve(&request(name), vms.size(&Default::default()))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let process = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()?;
+    vms.attach(reserved.id, process, ExitNote::default(), Vec::new())
+}
+
+#[tokio::test]
+async fn a_draining_sandboxd_starts_no_vm_and_has_no_free_memory() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let vms = vms(directory.path()).await?;
+    let size = vms.size(&Default::default());
+
+    vms.start_drain();
+
+    let refused = vms.reserve(&request("do-actor-one"), size).err();
+    assert_eq!(
+        refused.map(|error| error.to_string()).as_deref(),
+        Some("the node is draining")
+    );
+    assert_eq!(vms.inventory().free_mib(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retired_vm_whose_host_cannot_be_asked_to_stop_is_killed_at_once() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let vms = vms(directory.path()).await?;
+    running(&vms, "do-actor-one")?;
+    let retired = tokio::time::timeout(Duration::from_secs(5), vms.retire("do-actor-one"));
+    assert_eq!(retired.await?, Retired::Stopped);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_vm_whose_host_was_asked_to_stop_is_killed_once_its_grace_is_over() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let vms = vms(directory.path()).await?;
+    running(&vms, "do-actor-one")?;
+    let started = tokio::time::Instant::now();
+    let Retiring::Running(signals, Some(_)) = vms.retiring("do-actor-one") else {
+        anyhow::bail!("the VM was not asked to stop");
+    };
+
+    signals.reaped.cancelled().await;
+
+    assert!(started.elapsed() >= STOP_GRACE);
+    Ok(())
+}

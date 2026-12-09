@@ -1,10 +1,14 @@
 use std::{
+    fs::File,
+    io,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use nix::libc;
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
 use tokio::{
@@ -61,9 +65,8 @@ impl Jail {
         Ok(jail)
     }
 
-    pub async fn link(&self, from: &Path, name: &str) -> Result<()> {
-        tokio::fs::hard_link(from, self.root.join(name))
-            .await
+    pub fn link(&self, from: &Path, name: &str) -> Result<()> {
+        std::fs::hard_link(from, self.root.join(name))
             .with_context(|| format!("link {} into jail {}", from.display(), self.id))
     }
 
@@ -74,6 +77,12 @@ impl Jail {
         std::os::unix::fs::chown(&to, Some(self.uid), Some(self.uid))?;
         tokio::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .await?;
+        Ok(())
+    }
+
+    pub async fn seclude(&self) -> Result<()> {
+        let directory = self.root.parent().context("a jail root has a parent")?;
+        tokio::fs::set_permissions(directory, PermissionsExt::from_mode(0o700)).await?;
         Ok(())
     }
 
@@ -227,6 +236,28 @@ impl Jail {
             .ancestors()
             .nth(3)
             .expect("a jail root is <base>/firecracker/<id>/root")
+    }
+}
+
+pub(super) async fn publish(from: PathBuf, to: PathBuf, mode: u32) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let file = open_guest_file(&from)?;
+        std::os::unix::fs::fchown(&file, Some(0), Some(0))?;
+        file.set_permissions(PermissionsExt::from_mode(mode))?;
+        Ok(std::fs::rename(from, to)?)
+    })
+    .await?
+}
+
+/// The VM's user owns the jail and may have left a link or a pipe under this name.
+fn open_guest_file(path: &Path) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    match file.metadata()?.is_file() {
+        true => Ok(file),
+        false => Err(io::Error::other("not a regular file")),
     }
 }
 

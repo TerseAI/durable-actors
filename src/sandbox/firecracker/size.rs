@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sandbox::ResourceLimits;
 
-/// Guest kernel and init memory on top of what the actor may use.
+/// Guest kernel, init, the host and the executor's runtime on top of what the actor may use.
 const GUEST_OVERHEAD_MIB: u32 = 128;
 const MEMORY_STEP_MIB: u32 = 128;
 
@@ -17,10 +17,7 @@ pub(crate) struct VmSize {
 impl VmSize {
     pub fn of(resources: &ResourceLimits) -> Self {
         let cpu = resources.cpu_limit_millis.unwrap_or(resources.cpu_millis);
-        let memory = resources
-            .memory_limit_mib
-            .unwrap_or(resources.memory_mib)
-            .max(resources.memory_mib);
+        let memory = memory_limit_mib(resources);
         Self {
             vcpus: cpu.div_ceil(1000).max(1),
             memory_mib: (memory + GUEST_OVERHEAD_MIB).div_ceil(MEMORY_STEP_MIB) * MEMORY_STEP_MIB,
@@ -37,6 +34,17 @@ impl VmSize {
     pub fn key(self) -> String {
         format!("v{}-m{}", self.vcpus, self.memory_mib)
     }
+}
+
+pub(crate) fn executor_memory_max_bytes(resources: &ResourceLimits) -> u64 {
+    u64::from(memory_limit_mib(resources)) << 20
+}
+
+fn memory_limit_mib(resources: &ResourceLimits) -> u32 {
+    resources
+        .memory_limit_mib
+        .unwrap_or(resources.memory_mib)
+        .max(resources.memory_mib)
 }
 
 #[cfg(test)]

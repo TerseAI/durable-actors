@@ -68,6 +68,7 @@ const STATUS_INTERVAL_MS: u64 = 60_000;
 
 /// How often an assignment in flight extends its sandbox's claim, which lasts 120 seconds.
 const CLAIM_EXTENSION_INTERVAL: Duration = Duration::from_secs(30);
+const RETIRE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How often a request waiting for a claimed host looks at it: soon at first, as most
 /// assignments take milliseconds, then rarely, as one running a long first call may take minutes.
@@ -596,14 +597,31 @@ impl SparePool {
     }
 
     async fn retire(&self, handle: SpareHandle) -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(30), self.provider.retire_spare(&handle))
+        tokio::time::timeout(RETIRE_TIMEOUT, self.provider.retire_spare(&handle))
             .await
             .context("spare retirement timed out")??;
+        let retired = match self.provider.retirement_proves_stop() {
+            true => {
+                let stopped = self
+                    .store
+                    .0
+                    .connection()
+                    .await?
+                    .query(
+                        "SELECT name, host_id, project_id, actor_name, actor_id \
+                         FROM durable_actors_spares WHERE name = $1 AND status = 'retiring'",
+                        &[&handle.name],
+                    )
+                    .await?;
+                self.release_leases(&stopped).await
+            }
+            false => vec![handle.name],
+        };
         self.store
             .0
             .execute(
-                "DELETE FROM durable_actors_spares WHERE name = $1 AND status = 'retiring'",
-                &[&handle.name],
+                "DELETE FROM durable_actors_spares WHERE name = ANY($1) AND status = 'retiring'",
+                &[&retired],
             )
             .await?;
         Ok(())

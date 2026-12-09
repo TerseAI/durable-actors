@@ -18,6 +18,7 @@ use tokio::io::AsyncWriteExt;
 use crate::node_cache::NodeCacheClient;
 
 const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+pub(crate) const MARKER: &str = ".durable-actors-bundle";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActorRuntime {
@@ -81,6 +82,9 @@ impl ActorBundle {
         cache: Option<&NodeCacheClient>,
     ) -> Result<usize> {
         self.validate()?;
+        if self.installed_in(root).await {
+            return Ok(0);
+        }
         let bucket = format!("projects/_/buckets/{}", self.bucket);
         let hits = AtomicUsize::new(0);
         futures_util::stream::iter(self.files.iter().map(Ok))
@@ -117,17 +121,16 @@ impl ActorBundle {
         URL_SAFE_NO_PAD.encode(hash.finish().as_ref())
     }
 
-    pub async fn install_from(
-        &self,
-        root: &Path,
-        mut contents: impl FnMut(&BundleFile) -> Result<Vec<u8>>,
-    ) -> Result<()> {
-        self.validate()?;
-        for file in &self.files {
-            let bytes = Bytes::from(contents(file)?);
-            install_file(root, file, futures_util::stream::once(async { Ok(bytes) })).await?;
-        }
-        Ok(())
+    pub fn key_in(&self, project_id: &str) -> String {
+        let mut hash = Digest::new(&SHA256);
+        hash.update(format!("{project_id}\0{}", self.key()).as_bytes());
+        URL_SAFE_NO_PAD.encode(hash.finish().as_ref())
+    }
+
+    pub async fn installed_in(&self, root: &Path) -> bool {
+        tokio::fs::read_to_string(root.join(MARKER))
+            .await
+            .is_ok_and(|marked| marked == self.key())
     }
 
     pub fn entrypoint(&self) -> Result<&str> {
@@ -247,5 +250,6 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
                 .all(|part| matches!(part, Component::Normal(_))),
         "artifact path must stay inside the customer directory"
     );
+    ensure!(path != MARKER, "artifact path {MARKER} is reserved");
     Ok(())
 }

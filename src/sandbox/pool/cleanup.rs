@@ -34,7 +34,7 @@ impl SparePool {
 
     /// A stopped host can't give up its lease; a failed release keeps the record for the next
     /// sweep.
-    async fn release_leases(&self, stopped: &[tokio_postgres::Row]) -> Vec<String> {
+    pub(super) async fn release_leases(&self, stopped: &[tokio_postgres::Row]) -> Vec<String> {
         let mut released = Vec::new();
         for row in stopped {
             if let (Some(leases), Some((actor, host, session))) =

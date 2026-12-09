@@ -110,6 +110,7 @@ pub struct SparePlacement {
     pub actor: crate::actor::ActorKey,
     pub node: Option<String>,
     pub code: Option<String>,
+    pub(crate) secrets: secrets::CustomerSecrets,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -214,7 +215,7 @@ pub struct ActorHostProvisioning {
     pub host_ready_observed_at_ms: Option<u64>,
     pub route_read_at_ms: Option<u64>,
     pub completed_at_ms: u64,
-    /// How long resolving the project's secrets took, beside the sandbox's start.
+    /// How long resolving the project's secrets took, beside or ahead of the sandbox's start.
     #[serde(default)]
     pub secrets_ms: Option<u64>,
     #[serde(default)]
@@ -278,13 +279,16 @@ pub trait SandboxProvider: Send + Sync {
     async fn retire_spare(&self, _request: &SpareHandle) -> Result<()> {
         anyhow::bail!("provider does not support generic spares")
     }
+    fn retirement_proves_stop(&self) -> bool {
+        false
+    }
     async fn stopped_spares(&self, spares: &[SpareHandle]) -> Result<Vec<String>>;
     /// Deletes finished sandboxes; providers whose sandboxes disappear on exit need nothing.
     async fn reap_finished(&self) -> Result<()> {
         Ok(())
     }
 
-    fn prestart(&self, _request: CreateSpareRequest) {}
+    fn prestart(&self, _request: CreateSpareRequest, _secret_refs: &[String]) {}
     fn abandon_prestart(&self, _name: &str) {}
 
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle>;

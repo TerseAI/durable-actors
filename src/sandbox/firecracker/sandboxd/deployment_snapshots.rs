@@ -1,45 +1,86 @@
+//! A deployment snapshot's memory holds the project's secrets: one snapshot per set of secret
+//! values, readable only by sandboxd.
+
 use std::{
     collections::HashMap,
-    future::Future,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, ensure};
-use aws_lc_rs::digest::{SHA256, digest};
+use anyhow::{Context, Result, bail, ensure};
+use aws_lc_rs::digest::{Context as Digest, SHA256, digest};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{
+    code_disk,
     config::SandboxdConfig,
     jail::{Jail, Limits},
-    size_snapshots::{SNAPSHOT_CELL, SizeSnapshot, SizeSnapshots, link_images},
+    size_snapshots::{
+        Linked, SNAPSHOT_CELL, SizeSnapshot, SizeSnapshots, link_images, publish_snapshot,
+    },
 };
-use crate::{bundle::ActorBundle, sandbox::firecracker::size::VmSize};
+use crate::{
+    bundle::ActorBundle,
+    sandbox::{firecracker::size::VmSize, secrets::CustomerSecrets},
+};
 
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
+const SECRETS_MARK: char = '.';
+const RETRY_AFTER: Duration = Duration::from_secs(600);
+const BUDGET_BYTES: u64 = 20 << 30;
+
+type Snapshots = HashMap<(VmSize, String), Snapshot>;
 
 pub(super) struct DeploymentSnapshots {
     root: PathBuf,
-    snapshots: Mutex<HashMap<(VmSize, String), Snapshot>>,
+    /// Directory names must not reveal anything about secret values.
+    salt: [u8; 16],
+    snapshots: Mutex<Snapshots>,
 }
 
 enum Snapshot {
-    Unavailable,
-    Built { directory: PathBuf, used: Instant },
+    Unavailable {
+        since: Instant,
+    },
+    Built {
+        directory: PathBuf,
+        used: Instant,
+        bytes: u64,
+        disk_only_since: Option<Instant>,
+    },
+}
+
+pub(super) struct BuiltCode {
+    pub disk: PathBuf,
+    pub snapshot: Option<SizeSnapshot>,
 }
 
 impl DeploymentSnapshots {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
+            salt: uuid::Uuid::new_v4().into_bytes(),
             snapshots: Mutex::default(),
         }
+    }
+
+    pub fn key(&self, project_id: &str, bundle: &ActorBundle, secrets: &CustomerSecrets) -> String {
+        let code = bundle.key_in(project_id);
+        if secrets.is_empty() {
+            return code;
+        }
+        let mut hash = Digest::new(&SHA256);
+        hash.update(&self.salt);
+        hash.update(&secrets.to_json());
+        let secrets = URL_SAFE_NO_PAD.encode(hash.finish());
+        format!("{code}{SECRETS_MARK}{secrets}")
     }
 
     /// Snapshots hold the image's guest, so a sandboxd that starts keeps none from before.
@@ -50,22 +91,50 @@ impl DeploymentSnapshots {
         Ok(())
     }
 
-    pub fn get(&self, size: VmSize, key: &str) -> Option<SizeSnapshot> {
+    pub fn get(&self, size: VmSize, key: &str) -> Option<BuiltCode> {
+        lookup(&mut self.snapshots.lock().unwrap(), size, key)
+    }
+
+    /// Links under the lock: supersede and eviction delete a directory only after removing its
+    /// entry.
+    pub fn link_into(
+        &self,
+        config: &SandboxdConfig,
+        size: VmSize,
+        key: &str,
+        jail: &Jail,
+    ) -> Result<Option<Option<Linked>>> {
         let mut snapshots = self.snapshots.lock().unwrap();
-        match snapshots.get_mut(&(size, key.to_owned()))? {
-            Snapshot::Unavailable => None,
-            Snapshot::Built { directory, used } => {
-                *used = Instant::now();
-                Some(SizeSnapshot::at(directory))
-            }
-        }
+        let Some(code) = lookup(&mut snapshots, size, key) else {
+            return Ok(None);
+        };
+        jail.link(&code.disk, code_disk::NAME)?;
+        let snapshot = code.snapshot.map(|snapshot| snapshot.link(config, jail));
+        Ok(Some(snapshot.transpose()?))
     }
 
     pub fn claim(&self, size: VmSize, key: &str) -> bool {
+        self.claim_at(size, key, Instant::now())
+    }
+
+    fn claim_at(&self, size: VmSize, key: &str, now: Instant) -> bool {
         let mut snapshots = self.snapshots.lock().unwrap();
-        let unclaimed = !snapshots.contains_key(&(size, key.to_owned()));
+        let claimed = match snapshots.get_mut(&(size, key.to_owned())) {
+            None => {
+                let claimed = Snapshot::Unavailable { since: now };
+                snapshots.insert((size, key.to_owned()), claimed);
+                return true;
+            }
+            Some(Snapshot::Unavailable { since }) => since,
+            Some(Snapshot::Built {
+                disk_only_since: Some(since),
+                ..
+            }) => since,
+            Some(Snapshot::Built { .. }) => return false,
+        };
+        let unclaimed = now.duration_since(*claimed) >= RETRY_AFTER;
         if unclaimed {
-            snapshots.insert((size, key.to_owned()), Snapshot::Unavailable);
+            *claimed = now;
         }
         unclaimed
     }
@@ -74,86 +143,188 @@ impl DeploymentSnapshots {
         self.root.join(size.key()).join(key)
     }
 
-    pub fn built(&self, size: VmSize, key: &str) {
-        let built = Snapshot::Built {
-            directory: self.directory(size, key),
-            used: Instant::now(),
+    pub async fn supersede(&self, size: VmSize, key: &str) {
+        let superseded = superseded(&mut self.snapshots.lock().unwrap(), size, key);
+        for other in superseded {
+            let _ = tokio::fs::remove_dir_all(self.directory(size, &other)).await;
+        }
+    }
+
+    pub async fn keep(&self, size: VmSize, key: &str, snapshot: bool) -> Result<()> {
+        let directory = self.directory(size, key);
+        let bytes = tokio::task::spawn_blocking({
+            let directory = directory.clone();
+            move || disk_bytes(&directory)
+        })
+        .await?;
+        if self.built(size, key, directory, bytes, snapshot) {
+            return Ok(());
+        }
+        let _ = tokio::fs::remove_dir_all(self.directory(size, key)).await;
+        bail!("the code's build was superseded")
+    }
+
+    fn built(
+        &self,
+        size: VmSize,
+        key: &str,
+        directory: PathBuf,
+        bytes: u64,
+        snapshot: bool,
+    ) -> bool {
+        let mut snapshots = self.snapshots.lock().unwrap();
+        let claimed = match snapshots.get(&(size, key.to_owned())) {
+            Some(Snapshot::Unavailable { since }) => *since,
+            Some(Snapshot::Built { .. }) => Instant::now(),
+            None => return false,
         };
-        self.snapshots
-            .lock()
-            .unwrap()
-            .insert((size, key.to_owned()), built);
+        let built = Snapshot::Built {
+            directory,
+            used: Instant::now(),
+            bytes,
+            disk_only_since: (!snapshot).then_some(claimed),
+        };
+        snapshots.insert((size, key.to_owned()), built);
+        true
     }
 
     pub async fn collect(&self, unused: Duration) {
-        let stale: Vec<PathBuf> = {
+        let now = Instant::now();
+        let evicted = {
             let mut snapshots = self.snapshots.lock().unwrap();
-            let mut stale = Vec::new();
-            snapshots.retain(|_, snapshot| match snapshot {
-                Snapshot::Built { directory, used } if used.elapsed() > unused => {
-                    stale.push(directory.clone());
-                    false
-                }
-                _ => true,
-            });
-            stale
+            let failed: Vec<PathBuf> = snapshots
+                .extract_if(|_, snapshot| {
+                    matches!(snapshot, Snapshot::Unavailable { since } if now.duration_since(*since) > unused)
+                })
+                .map(|((size, key), _)| self.directory(size, &key))
+                .collect();
+            let mut evicted = evict(&mut snapshots, now, unused, BUDGET_BYTES);
+            evicted.extend(failed);
+            evicted
         };
-        for directory in stale {
+        for directory in evicted {
             let _ = tokio::fs::remove_dir_all(directory).await;
         }
     }
 }
 
-/// Each file is checked against the bundle's digest: the guest that hands them over is not
-/// trusted.
-pub(super) async fn read_code(jail: &Jail, bundle: &ActorBundle) -> Result<Map<String, Value>> {
-    let mut files = Map::new();
+fn lookup(snapshots: &mut Snapshots, size: VmSize, key: &str) -> Option<BuiltCode> {
+    match snapshots.get_mut(&(size, key.to_owned()))? {
+        Snapshot::Unavailable { .. } => None,
+        Snapshot::Built {
+            directory,
+            used,
+            disk_only_since,
+            ..
+        } => {
+            *used = Instant::now();
+            Some(BuiltCode {
+                disk: directory.join(code_disk::NAME),
+                snapshot: disk_only_since
+                    .is_none()
+                    .then(|| SizeSnapshot::at(directory)),
+            })
+        }
+    }
+}
+
+fn superseded(snapshots: &mut Snapshots, size: VmSize, key: &str) -> Vec<String> {
+    let code = code_of(key);
+    snapshots
+        .extract_if(|(of, other), _| *of == size && other != key && code_of(other) == code)
+        .map(|((_, other), _)| other)
+        .collect()
+}
+
+fn code_of(key: &str) -> &str {
+    key.split_once(SECRETS_MARK).map_or(key, |(code, _)| code)
+}
+
+fn evict(snapshots: &mut Snapshots, now: Instant, unused: Duration, budget: u64) -> Vec<PathBuf> {
+    let mut built: Vec<_> = snapshots
+        .iter()
+        .filter_map(|(key, snapshot)| match snapshot {
+            Snapshot::Built { used, bytes, .. } => Some((*used, *bytes, key.clone())),
+            Snapshot::Unavailable { .. } => None,
+        })
+        .collect();
+    built.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
+    let mut kept_bytes = 0;
+    let mut evicted = Vec::new();
+    for (used, bytes, key) in built {
+        kept_bytes += bytes;
+        if now.duration_since(used) <= unused && kept_bytes <= budget {
+            continue;
+        }
+        if let Some(Snapshot::Built { directory, .. }) = snapshots.remove(&key) {
+            evicted.push(directory);
+        }
+    }
+    evicted
+}
+
+fn disk_bytes(directory: &Path) -> u64 {
+    let Ok(files) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    files
+        .flatten()
+        .filter_map(|file| file.metadata().ok())
+        .map(|file| std::os::unix::fs::MetadataExt::blocks(&file) * 512)
+        .sum()
+}
+
+pub(super) async fn create_private(directory: &Path) -> Result<()> {
+    tokio::fs::create_dir_all(directory).await?;
+    tokio::fs::set_permissions(directory, PermissionsExt::from_mode(0o700)).await?;
+    Ok(())
+}
+
+/// The guest isn't trusted: every file is checked against the bundle's digest.
+pub(super) async fn read_code(jail: &Jail, bundle: &ActorBundle, root: &Path) -> Result<()> {
     for file in &bundle.files {
         let mut reply = jail.guest(json!({"op": "read", "path": file.path})).await?;
         let Value::String(data) = reply["data"].take() else {
-            anyhow::bail!("guest sent no code");
+            bail!("guest sent no code");
         };
-        let sha256 = URL_SAFE_NO_PAD.encode(digest(&SHA256, &STANDARD.decode(&data)?));
+        let bytes = STANDARD.decode(data)?;
         ensure!(
-            sha256 == file.sha256,
+            URL_SAFE_NO_PAD.encode(digest(&SHA256, &bytes)) == file.sha256,
             "installed code does not match its bundle"
         );
-        files.insert(file.path.clone(), Value::String(data));
+        let path = root.join(&file.path);
+        tokio::fs::create_dir_all(path.parent().context("code file has no directory")?).await?;
+        tokio::fs::write(path, bytes).await?;
     }
-    Ok(files)
+    Ok(())
+}
+
+pub(super) struct Code<'a> {
+    pub bundle: &'a str,
+    pub disk: &'a Path,
+    pub secrets: &'a CustomerSecrets,
+    pub memory_max_bytes: u64,
 }
 
 pub(super) async fn build(
     config: &SandboxdConfig,
     size_snapshots: &SizeSnapshots,
     size: VmSize,
-    bundle: &str,
-    files: impl Future<Output = Result<Map<String, Value>>>,
+    code: Code<'_>,
     directory: &Path,
 ) -> Result<()> {
     let size_snapshot = size_snapshots.get(config, size).await?;
     let _building = size_snapshots.building().await;
     let _memory = size_snapshots.build_memory(size)?;
-    let files = files.await?;
     let jail = Jail::create(
         &config.jails(),
         &format!("deployment-snapshot-{}", size.key()),
         SNAPSHOT_CELL,
     )
     .await?;
-    let code = Map::from_iter([
-        ("bundle".to_owned(), Value::from(bundle)),
-        ("files".to_owned(), Value::Object(files)),
-    ]);
     let result = restore_and_snapshot(config, size, &size_snapshot, &jail, code).await;
     if result.is_ok() {
-        tokio::fs::create_dir_all(directory).await?;
-        for (from, to) in [("code.vmstate", "vmstate"), ("code.memory", "memory")] {
-            let to = directory.join(to);
-            tokio::fs::rename(jail.path(from), &to).await?;
-            tokio::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o444))
-                .await?;
-        }
+        publish_snapshot(config, &jail, "code.", directory).await?;
     }
     jail.remove().await;
     result
@@ -164,11 +335,11 @@ async fn restore_and_snapshot(
     size: VmSize,
     size_snapshot: &SizeSnapshot,
     jail: &Jail,
-    code: Map<String, Value>,
+    code: Code<'_>,
 ) -> Result<()> {
-    link_images(config, jail).await?;
-    jail.link(&size_snapshot.vmstate, "vmstate").await?;
-    jail.link(&size_snapshot.memory, "memory").await?;
+    jail.seclude().await?;
+    link_images(config, jail, code.disk).await?;
+    let linked = size_snapshot.link(config, jail)?;
     let limits = Limits {
         cpu_millis: None,
         memory_mib: size.memory_mib + 256,
@@ -176,18 +347,16 @@ async fn restore_and_snapshot(
     let mut vmm = jail.spawn(&config.images, SNAPSHOT_CELL, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
     let _logs = AbortOnDropHandle::new(super::logs::relay_host_logs(jail, exit, None)?);
-    super::vms::load_snapshot(jail, config, None).await?;
-    let mut prepare = Map::from_iter([
-        ("op".to_owned(), Value::from("prepare")),
-        ("realtime_ns".to_owned(), Value::from(super::vms::now_ns()?)),
-        ("entropy".to_owned(), Value::from(super::vms::entropy()?)),
-        (
-            "await_s".to_owned(),
-            Value::from(PREPARE_TIMEOUT.as_secs_f64()),
-        ),
-    ]);
-    prepare.insert("code".to_owned(), Value::Object(code));
-    jail.guest(Value::Object(prepare)).await?;
+    super::vms::load_snapshot(jail, linked.memory, None).await?;
+    jail.guest(json!({
+        "op": "prepare",
+        "realtime_ns": super::vms::now_ns()?,
+        "entropy": super::vms::entropy()?,
+        "memory_max_bytes": code.memory_max_bytes,
+        "code": {"bundle": code.bundle, "secrets": code.secrets},
+        "await_s": PREPARE_TIMEOUT.as_secs_f64(),
+    }))
+    .await?;
     jail.api("PATCH", "/vm", json!({"state": "Paused"})).await?;
     jail.api(
         "PUT",
@@ -198,3 +367,7 @@ async fn restore_and_snapshot(
     vmm.kill().await?;
     super::disks::dig_holes(&jail.path("code.memory")).await
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/deployment_snapshots.rs"]
+mod tests;

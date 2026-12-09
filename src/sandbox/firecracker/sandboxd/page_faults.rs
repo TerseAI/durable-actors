@@ -1,7 +1,7 @@
 //! Firecracker can't map a snapshot's file onto 2 MiB guest pages, so it hands over a userfaultfd
 //! and the file is copied in.
 
-use std::path::PathBuf;
+use std::{fs::File, path::PathBuf};
 
 use anyhow::Result;
 use tokio::sync::oneshot;
@@ -9,14 +9,36 @@ use tokio::sync::oneshot;
 use super::jail::Jail;
 
 pub(super) const SOCKET: &str = "uffd.sock";
+/// Every later restore loads the recorded pages before it resumes.
+#[cfg(any(target_os = "linux", test))]
+const MAX_HOT_BYTES: u64 = 256 << 20;
 
-/// `hot` lists the pages a restore of this snapshot touches first: they are loaded before the
-/// guest resumes, or recorded there on the snapshot's first restore.
-pub(super) fn serve(jail: &Jail, hot: Option<PathBuf>) -> Result<oneshot::Receiver<()>> {
+pub(super) fn serve(
+    jail: &Jail,
+    memory: File,
+    hot: Option<PathBuf>,
+) -> Result<oneshot::Receiver<()>> {
     #[cfg(target_os = "linux")]
-    return linux::serve(jail, hot);
+    return linux::serve(jail, memory, hot);
     #[cfg(not(target_os = "linux"))]
-    anyhow::bail!("{} needs userfaultfd (hot {:?})", jail.id, hot)
+    anyhow::bail!("{} needs userfaultfd ({memory:?} {hot:?})", jail.id)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct HotPages {
+    offsets: Vec<u64>,
+    bytes: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl HotPages {
+    fn add(&mut self, offset: u64, page_bytes: u64) {
+        if self.bytes + page_bytes <= MAX_HOT_BYTES {
+            self.offsets.push(offset);
+            self.bytes += page_bytes;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -53,7 +75,7 @@ mod linux {
 
     use tokio::sync::oneshot;
 
-    use super::{Jail, SOCKET};
+    use super::{HotPages, Jail, SOCKET};
 
     const CONNECT_TIMEOUT_MS: u16 = 30_000;
     const UFFDIO_COPY: libc::c_ulong = 0xC028_AA03;
@@ -65,12 +87,15 @@ mod linux {
     /// Every loader takes CPU from the node's actors; staging measured 4 faster than 16 in bursts.
     const HOT_LOADERS: usize = 4;
 
-    pub(super) fn serve(jail: &Jail, hot: Option<PathBuf>) -> Result<oneshot::Receiver<()>> {
+    pub(super) fn serve(
+        jail: &Jail,
+        memory: File,
+        hot: Option<PathBuf>,
+    ) -> Result<oneshot::Receiver<()>> {
         let path = jail.path(SOCKET);
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
         jail.give(SOCKET)?;
-        let memory = File::open(jail.path("memory"))?;
         let vm = jail.id.clone();
         let (started, starts) = oneshot::channel();
         std::thread::spawn(move || {
@@ -156,7 +181,7 @@ mod linux {
         regions: Vec<Region>,
         mapped: Mapping,
         loaded: Vec<AtomicU64>,
-        waited_on: Mutex<Option<Vec<u64>>>,
+        waited_on: Mutex<Option<HotPages>>,
     }
 
     impl Guest {
@@ -186,7 +211,7 @@ mod linux {
                 mapped,
                 regions,
                 loaded: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-                waited_on: Mutex::new(recording.then(Vec::new)),
+                waited_on: Mutex::new(recording.then(HotPages::default)),
             })
         }
 
@@ -227,7 +252,7 @@ mod linux {
                 return;
             };
             let pending = PathBuf::from(format!("{}.{vm}.pending", path.display()));
-            let written = serde_json::to_vec(&waited_on)
+            let written = serde_json::to_vec(&waited_on.offsets)
                 .map_err(anyhow::Error::from)
                 .and_then(|list| Ok(std::fs::write(&pending, list)?))
                 .and_then(|()| Ok(std::fs::rename(&pending, path)?));
@@ -264,7 +289,7 @@ mod linux {
                     (address - region.base_host_virt_addr) / region.page_size * region.page_size;
                 self.copy(index, region, at)?;
                 if let Some(waited_on) = self.waited_on.lock().unwrap().as_mut() {
-                    waited_on.push(region.offset + at);
+                    waited_on.add(region.offset + at, region.page_size);
                 }
             }
         }
@@ -402,3 +427,7 @@ mod linux {
         copied: i64,
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/page_faults.rs"]
+mod tests;

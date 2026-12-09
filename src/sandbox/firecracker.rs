@@ -14,8 +14,10 @@ use super::{
 };
 
 mod api;
+pub(crate) mod capacity;
 #[cfg(target_os = "linux")]
 pub mod guest;
+mod placeholders;
 pub mod sandboxd;
 mod sandboxd_pods;
 mod size;
@@ -29,6 +31,7 @@ pub(crate) struct FirecrackerConfig {
     pub sandboxd_selector: String,
     pub sandboxd_port: u16,
     pub sandboxd_token: String,
+    pub capacity: Option<capacity::CapacityConfig>,
 }
 
 pub(crate) async fn provider(
@@ -230,6 +233,7 @@ impl SandboxCluster for Arc<Fleet> {
             actor: placement.actor.clone(),
             resources: request.resources.clone(),
             code: placement.code.clone(),
+            secrets: placement.secrets.clone(),
         };
         let mut last = anyhow::anyhow!("no sandboxd has room for the VM");
         for sandboxd in self
@@ -257,6 +261,10 @@ impl SandboxCluster for Arc<Fleet> {
     }
 
     fn starts_for_actors(&self) -> bool {
+        true
+    }
+
+    fn retirement_proves_stop(&self) -> bool {
         true
     }
 
@@ -337,6 +345,18 @@ impl Fleet {
         if response.status() != reqwest::StatusCode::NOT_FOUND {
             response.error_for_status()?;
         }
+        Ok(())
+    }
+}
+
+impl Fleet {
+    pub async fn drain(&self, sandboxd: &str) -> Result<()> {
+        self.http
+            .post(format!("http://{sandboxd}/drain"))
+            .bearer_auth(&self.config.sandboxd_token)
+            .send()
+            .await?
+            .error_for_status()?;
         Ok(())
     }
 }

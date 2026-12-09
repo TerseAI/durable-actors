@@ -516,8 +516,10 @@ fn span_rows_map_to_request_traces() {
         outcome: "completed".into(),
         state_version: Some(7),
         metadata: r#"{"userId":"alice"}"#.into(),
+        error_code: String::new(),
     };
     let event = row.into_event().unwrap();
+    assert_eq!(event.trace.error_code, None);
     assert_eq!(event.event_id, "00f067aa0ba902b7");
     assert_eq!(event.trace.kind, RequestKind::Websocket);
     assert_eq!(event.trace.outcome, RequestOutcome::Completed);

@@ -29,8 +29,7 @@ impl SandboxdPods {
 pub(super) fn address(pod: &Pod) -> Option<String> {
     let status = pod.status.as_ref()?;
     let running = status.phase.as_deref() == Some("Running");
-    let leaving = pod.metadata.deletion_timestamp.is_some();
-    (running && !leaving).then(|| status.pod_ip.clone())?
+    running.then(|| status.pod_ip.clone())?
 }
 
 #[cfg(test)]

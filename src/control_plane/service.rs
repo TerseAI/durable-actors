@@ -1544,7 +1544,7 @@ impl HostProvisioner for SandboxHostProvisioner {
         node: Option<&str>,
     ) {
         match self.spare_request(spec, region, actor, session, node) {
-            Ok(request) => self.provider.prestart(request),
+            Ok(request) => self.provider.prestart(request, &spec.secret_refs),
             Err(error) => warn!(error = %format!("{error:#}"), "sandbox not prestarted"),
         }
     }
@@ -1946,6 +1946,7 @@ impl SandboxHostProvisioner {
                 actor: actor.clone(),
                 node: node.map(str::to_owned),
                 code: spec.code_snapshot.clone(),
+                secrets: Default::default(),
             }),
         })
     }

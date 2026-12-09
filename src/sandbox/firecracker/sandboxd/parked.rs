@@ -46,24 +46,35 @@ impl ParkedDatabases {
         touch(&directory.join(DISK))
     }
 
-    pub async fn collect(&self) -> Result<()> {
+    pub async fn collect(&self) -> Result<DiskUse> {
         let directory = self.directory.clone();
-        let (entries, total, used) = tokio::task::spawn_blocking(move || {
+        let (entries, disk) = tokio::task::spawn_blocking(move || {
             let entries = actors(&directory)?;
-            let disk = nix::sys::statvfs::statvfs(&directory)?;
-            let block = disk.fragment_size();
-            let total = u64::from(disk.blocks()) * block;
-            let used = total.saturating_sub(u64::from(disk.blocks_available()) * block);
-            anyhow::Ok((entries, total, used))
+            let stat = nix::sys::statvfs::statvfs(&directory)?;
+            let block = stat.fragment_size();
+            let total_bytes = u64::from(stat.blocks()) * block;
+            let disk = DiskUse {
+                total_bytes,
+                used_bytes: total_bytes.saturating_sub(u64::from(stat.blocks_available()) * block),
+                parked_bytes: entries.iter().map(|entry| entry.bytes).sum(),
+            };
+            anyhow::Ok((entries, disk))
         })
         .await??;
-        let limit = (total as f64 * self.disk_share) as u64;
-        for path in evictions(entries, SystemTime::now(), self.retention, used, limit) {
+        let limit = (disk.total_bytes as f64 * self.disk_share) as u64;
+        let evicted = evictions(
+            entries,
+            SystemTime::now(),
+            self.retention,
+            disk.used_bytes,
+            limit,
+        );
+        for path in evicted {
             if let Err(error) = tokio::fs::remove_dir_all(&path).await {
                 tracing::warn!(%error, path = %path.display(), "parked actor not deleted");
             }
         }
-        Ok(())
+        Ok(disk)
     }
 
     async fn fresh(&self, actor: &ActorKey) -> Result<PathBuf> {
@@ -87,6 +98,12 @@ fn touch(path: &Path) -> Result<()> {
         .open(path)?
         .set_modified(SystemTime::now())?;
     Ok(())
+}
+
+pub(super) struct DiskUse {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub parked_bytes: u64,
 }
 
 pub(super) struct ParkedImage {

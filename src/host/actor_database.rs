@@ -632,6 +632,11 @@ impl DatabaseService {
     }
 }
 
+/// SQLite seeds its generator once, so VMs restored from one snapshot would share it.
+pub(crate) fn reseed_sqlite() {
+    unsafe { rusqlite::ffi::sqlite3_randomness(0, std::ptr::null_mut()) }
+}
+
 /// Runs a scratch database at `path` through the actor database engine, so a VM restored from a
 /// snapshot has met SQLite's code before it reopens an actor's database.
 pub(crate) async fn warm_sqlite(path: std::path::PathBuf) -> Result<()> {

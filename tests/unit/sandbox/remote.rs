@@ -418,3 +418,97 @@ async fn declined_assignment_operation_has_a_known_outcome() -> Result<()> {
     server.abort();
     Ok(())
 }
+
+struct NoAssignment;
+#[async_trait]
+impl HostAssignment for NoAssignment {
+    async fn assign(
+        &self,
+        _: &SpareHandle,
+        _: HashMap<String, String>,
+        _: CustomerSecrets,
+        _: Option<assignment::InitialOperation>,
+    ) -> Result<ActorHostHandle> {
+        panic!("a host without its secrets is not assigned")
+    }
+}
+
+#[derive(Default)]
+struct ActorCluster {
+    started_with: Mutex<Vec<CustomerSecrets>>,
+}
+#[async_trait]
+impl SandboxCluster for ActorCluster {
+    async fn stopped_spares(&self, _: &[SpareHandle]) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    async fn create_spare(&self, request: &CreateSpareRequest) -> Result<SpareHandle> {
+        let placement = request.placement.as_ref().context("placement missing")?;
+        let mut started_with = self.started_with.lock().unwrap();
+        started_with.push(placement.secrets.clone());
+        Ok(SpareHandle {
+            name: request.name.clone(),
+            ..actor_request()?.spare.unwrap()
+        })
+    }
+    fn starts_for_actors(&self) -> bool {
+        true
+    }
+    async fn retire_spare(&self, _: &SpareHandle) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn actor_request() -> Result<EnsureHostRequest> {
+    Ok(EnsureHostRequest {
+        image_ref: format!("registry/runtime@sha256:{}", "a".repeat(64)),
+        ..request()?
+    })
+}
+
+#[tokio::test]
+async fn a_sandbox_that_starts_for_its_actor_starts_with_the_secrets_its_host_is_assigned()
+-> Result<()> {
+    let cluster = Arc::new(ActorCluster::default());
+    let secrets = Arc::new(Secrets::default());
+    let provider = RemoteSandboxProvider {
+        prestarts: Default::default(),
+        name: "firecracker",
+        cluster: cluster.clone(),
+        secrets: secrets.clone(),
+        assignment: Arc::new(Assign),
+    };
+    let mut request = actor_request()?;
+    request.spare = None;
+
+    provider.prestart(spare_request(&request), &request.secret_refs);
+    provider.ensure_host(&request).await?;
+
+    assert_eq!(*cluster.started_with.lock().unwrap(), [customer_secrets()]);
+    assert_eq!(secrets.resolved.load(Ordering::SeqCst), 1);
+
+    request.session_id = uuid::Uuid::new_v4().to_string();
+    provider.ensure_host(&request).await?;
+    assert_eq!(cluster.started_with.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sandbox_that_starts_for_its_actor_does_not_start_without_its_secrets() -> Result<()> {
+    let cluster = Arc::new(ActorCluster::default());
+    let provider = RemoteSandboxProvider {
+        prestarts: Default::default(),
+        name: "firecracker",
+        cluster: cluster.clone(),
+        secrets: Arc::new(UnavailableSecrets),
+        assignment: Arc::new(NoAssignment),
+    };
+    let mut request = actor_request()?;
+    request.spare = None;
+
+    let error = provider.ensure_host(&request).await.unwrap_err();
+
+    assert_eq!(error.to_string(), "secret unavailable");
+    assert!(cluster.started_with.lock().unwrap().is_empty());
+    Ok(())
+}
