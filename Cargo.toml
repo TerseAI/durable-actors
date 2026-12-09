@@ -81,7 +81,7 @@ tower = { version = "0.5", features = ["util"] }
 serde_urlencoded = "0.7"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 command-fds = { version = "0.3.3", features = ["tokio"] }
-nix = { version = "0.31", features = ["fs", "inotify", "mount", "poll", "process", "reboot", "resource", "signal", "socket", "time", "uio", "user"] }
+nix = { version = "0.31", features = ["fs", "inotify", "mman", "mount", "poll", "process", "reboot", "resource", "signal", "socket", "time", "uio", "user"] }
 
 [build-dependencies]
 protoc-bin-vendored = "3"
