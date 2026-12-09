@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    future::Future,
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
@@ -11,7 +12,8 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use serde_json::json;
+use serde_json::{Map, Value, json};
+use tokio_util::task::AbortOnDropHandle;
 
 use super::{
     config::SandboxdConfig,
@@ -104,20 +106,19 @@ impl DeploymentSnapshots {
 
 /// Each file is checked against the bundle's digest: the guest that hands them over is not
 /// trusted.
-pub(super) async fn read_code(
-    jail: &Jail,
-    bundle: &ActorBundle,
-) -> Result<HashMap<String, String>> {
-    let mut files = HashMap::new();
+pub(super) async fn read_code(jail: &Jail, bundle: &ActorBundle) -> Result<Map<String, Value>> {
+    let mut files = Map::new();
     for file in &bundle.files {
-        let reply = jail.guest(json!({"op": "read", "path": file.path})).await?;
-        let data = reply["data"].as_str().unwrap_or_default();
-        let sha256 = URL_SAFE_NO_PAD.encode(digest(&SHA256, &STANDARD.decode(data)?));
+        let mut reply = jail.guest(json!({"op": "read", "path": file.path})).await?;
+        let Value::String(data) = reply["data"].take() else {
+            anyhow::bail!("guest sent no code");
+        };
+        let sha256 = URL_SAFE_NO_PAD.encode(digest(&SHA256, &STANDARD.decode(&data)?));
         ensure!(
             sha256 == file.sha256,
             "installed code does not match its bundle"
         );
-        files.insert(file.path.clone(), data.to_owned());
+        files.insert(file.path.clone(), Value::String(data));
     }
     Ok(files)
 }
@@ -127,18 +128,23 @@ pub(super) async fn build(
     size_snapshots: &SizeSnapshots,
     size: VmSize,
     bundle: &str,
-    files: HashMap<String, String>,
+    files: impl Future<Output = Result<Map<String, Value>>>,
     directory: &Path,
 ) -> Result<()> {
     let size_snapshot = size_snapshots.get(config, size).await?;
     let _building = size_snapshots.building().await;
+    let _memory = size_snapshots.build_memory(size)?;
+    let files = files.await?;
     let jail = Jail::create(
         &config.jails(),
         &format!("code-{}", size.key()),
         SNAPSHOT_CELL,
     )
     .await?;
-    let code = json!({"bundle": bundle, "files": files});
+    let code = Map::from_iter([
+        ("bundle".to_owned(), Value::from(bundle)),
+        ("files".to_owned(), Value::Object(files)),
+    ]);
     let result = restore_and_snapshot(config, size, &size_snapshot, &jail, code).await;
     if result.is_ok() {
         tokio::fs::create_dir_all(directory).await?;
@@ -158,7 +164,7 @@ async fn restore_and_snapshot(
     size: VmSize,
     size_snapshot: &SizeSnapshot,
     jail: &Jail,
-    code: serde_json::Value,
+    code: Map<String, Value>,
 ) -> Result<()> {
     link_images(config, jail).await?;
     jail.link(&size_snapshot.vmstate, "vmstate").await?;
@@ -169,16 +175,19 @@ async fn restore_and_snapshot(
     };
     let mut vmm = jail.spawn(&config.images, SNAPSHOT_CELL, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
-    let logs = super::logs::relay_host_logs(jail, exit, None)?;
+    let _logs = AbortOnDropHandle::new(super::logs::relay_host_logs(jail, exit, None)?);
     super::vms::load_snapshot(jail, config, None).await?;
-    jail.guest(json!({
-        "op": "prepare",
-        "realtime_ns": super::vms::now_ns()?,
-        "entropy": super::vms::entropy()?,
-        "code": code,
-        "await_s": PREPARE_TIMEOUT.as_secs_f64(),
-    }))
-    .await?;
+    let mut prepare = Map::from_iter([
+        ("op".to_owned(), Value::from("prepare")),
+        ("realtime_ns".to_owned(), Value::from(super::vms::now_ns()?)),
+        ("entropy".to_owned(), Value::from(super::vms::entropy()?)),
+        (
+            "await_s".to_owned(),
+            Value::from(PREPARE_TIMEOUT.as_secs_f64()),
+        ),
+    ]);
+    prepare.insert("code".to_owned(), Value::Object(code));
+    jail.guest(Value::Object(prepare)).await?;
     jail.api("PATCH", "/vm", json!({"state": "Paused"})).await?;
     jail.api(
         "PUT",
@@ -187,6 +196,5 @@ async fn restore_and_snapshot(
     )
     .await?;
     vmm.kill().await?;
-    logs.abort();
     super::memory::drop_zero_pages(jail.path("code.memory")).await
 }

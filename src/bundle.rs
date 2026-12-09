@@ -120,13 +120,12 @@ impl ActorBundle {
     pub async fn install_from(
         &self,
         root: &Path,
-        contents: &std::collections::HashMap<String, Vec<u8>>,
+        mut contents: impl FnMut(&BundleFile) -> Result<Vec<u8>>,
     ) -> Result<()> {
         self.validate()?;
         for file in &self.files {
-            let bytes = contents.get(&file.path).context("bundle file missing")?;
-            let chunks = futures_util::stream::once(async { Ok(Bytes::copy_from_slice(bytes)) });
-            install_file(root, file, chunks).await?;
+            let bytes = Bytes::from(contents(file)?);
+            install_file(root, file, futures_util::stream::once(async { Ok(bytes) })).await?;
         }
         Ok(())
     }

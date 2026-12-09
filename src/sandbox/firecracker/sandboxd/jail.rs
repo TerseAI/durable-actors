@@ -22,6 +22,8 @@ const FIRST_UID: u32 = 100_000;
 const INIT_PORT: u32 = 9000;
 /// Bounds a whole exchange with the guest's init, so a guest that stops answering can be abandoned.
 const GUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+/// The guest runs customer code; a code file read back from it is the largest reply.
+const MAX_GUEST_REPLY: u64 = 64 << 20;
 pub(super) const LOG_PORT: u32 = 9001;
 
 #[derive(Clone)]
@@ -188,12 +190,16 @@ impl Jail {
             "guest port closed: {}",
             line.trim()
         );
-        reader
-            .get_mut()
-            .write_all(format!("{message}\n").as_bytes())
-            .await?;
+        let mut request = serde_json::to_vec(&message)?;
+        drop(message);
+        request.push(b'\n');
+        reader.get_mut().write_all(&request).await?;
+        drop(request);
         line.clear();
-        reader.read_line(&mut line).await?;
+        (&mut reader)
+            .take(MAX_GUEST_REPLY)
+            .read_line(&mut line)
+            .await?;
         let reply: Value = serde_json::from_str(&line).context("guest reply")?;
         ensure!(reply["ok"] == true, "guest request failed: {reply}");
         Ok(reply)

@@ -7,7 +7,11 @@ use std::{
         unix::process::CommandExt,
     },
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -44,6 +48,8 @@ const MTU: i32 = 1460;
 const BLKFLSBUF: libc::c_ulong = 0x1261;
 const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
 const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
+const MAX_LOG_LINE: u64 = 1 << 20;
+const MAX_QUEUED_LOGS: usize = 8 << 20;
 
 pub fn run() -> Result<()> {
     mount_filesystems()?;
@@ -218,22 +224,28 @@ fn oom_killed() -> bool {
         .any(|count| count.trim().parse::<u64>().is_ok_and(|count| count > 0))
 }
 
+/// Customer code writes these lines, so each and the queue are capped rather than growing guest
+/// memory while sandboxd is slow to read.
 fn forward_logs(output: impl Read + Send + 'static) {
+    let queued = Arc::new(AtomicUsize::new(0));
     let (lines, pending) = mpsc::sync_channel::<Vec<u8>>(10_000);
+    let counted = queued.clone();
     thread::spawn(move || {
         let mut output = BufReader::new(output);
         loop {
             let mut line = Vec::new();
-            match output.read_until(b'\n', &mut line) {
+            match (&mut output)
+                .take(MAX_LOG_LINE)
+                .read_until(b'\n', &mut line)
+            {
                 Ok(0) | Err(_) => return,
-                Ok(_) => {
-                    let _ = lines.try_send(line);
-                }
+                Ok(_) => queue_line(&lines, &counted, line),
             }
         }
     });
     let mut connection: Option<File> = None;
     for line in pending {
+        queued.fetch_sub(line.len(), Ordering::Relaxed);
         loop {
             if connection.is_none() {
                 connection = connect_node(LOG_PORT).ok();
@@ -249,6 +261,18 @@ fn forward_logs(output: impl Read + Send + 'static) {
                 }
             }
         }
+    }
+}
+
+fn queue_line(lines: &mpsc::SyncSender<Vec<u8>>, queued: &AtomicUsize, mut line: Vec<u8>) {
+    if !line.ends_with(b"\n") {
+        line.push(b'\n');
+    }
+    let len = line.len();
+    if queued.fetch_add(len, Ordering::Relaxed) + len > MAX_QUEUED_LOGS
+        || lines.try_send(line).is_err()
+    {
+        queued.fetch_sub(len, Ordering::Relaxed);
     }
 }
 
@@ -298,10 +322,18 @@ fn serve_sandboxd() -> Result<()> {
 
 fn serve(mut connection: File) {
     let mut line = String::new();
-    let reply = BufReader::new(&connection)
-        .read_line(&mut line)
-        .map_err(anyhow::Error::from)
-        .and_then(|_| handle(&line));
+    let reply = match BufReader::new(&connection).read_line(&mut line) {
+        Err(error) => Err(error.into()),
+        Ok(_) => match op(&line) {
+            Ok(op) if op == "read" => match send_code(&mut connection, &line) {
+                Ok(()) => return,
+                Err(error) => Err(error),
+            },
+            Ok(op) if op == "prepare" => prepare(line),
+            Ok(_) => handle(&line),
+            Err(error) => Err(error),
+        },
+    };
     let reply = match reply {
         Ok(mut reply) => {
             reply["ok"] = true.into();
@@ -309,15 +341,24 @@ fn serve(mut connection: File) {
         }
         Err(error) => json!({"ok": false, "error": format!("{error:#}")}),
     };
-    let _ = connection.write_all(format!("{reply}\n").as_bytes());
+    if let Ok(mut bytes) = serde_json::to_vec(&reply) {
+        bytes.push(b'\n');
+        let _ = connection.write_all(&bytes);
+    }
+}
+
+fn op(line: &str) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Op {
+        op: String,
+    }
+    Ok(serde_json::from_str::<Op>(line)?.op)
 }
 
 fn handle(line: &str) -> Result<Value> {
     let request: Value = serde_json::from_str(line)?;
     match request["op"].as_str() {
         Some("resume") => resume(&request),
-        Some("prepare") => prepare(&request),
-        Some("read") => read_code(&request),
         Some("clock") => {
             set_clock(&request)?;
             Ok(json!({}))
@@ -351,23 +392,48 @@ fn resume(request: &Value) -> Result<Value> {
     }))
 }
 
-fn prepare(request: &Value) -> Result<Value> {
-    set_clock_and_entropy(request)?;
+/// The request line goes before the host imports the code, the build's memory peak.
+fn prepare(line: String) -> Result<Value> {
+    #[derive(serde::Deserialize)]
+    struct Prepare<'a> {
+        #[serde(borrow)]
+        code: &'a serde_json::value::RawValue,
+        realtime_ns: u64,
+        entropy: &'a str,
+        await_s: f64,
+    }
+    let request: Prepare = serde_json::from_str(&line)?;
+    set_clock_and_entropy(
+        &json!({"realtime_ns": request.realtime_ns, "entropy": request.entropy}),
+    )?;
     let pending = format!("{PREPARE}.pending");
-    fs::write(&pending, request["code"].to_string())?;
+    fs::write(&pending, request.code.get())?;
+    let timeout = Duration::from_secs_f64(request.await_s);
+    drop(line);
     give(&pending)?;
     fs::rename(&pending, PREPARE)?;
-    let timeout = request["await_s"].as_f64().context("await_s missing")?;
-    await_state(&["prepared"], Duration::from_secs_f64(timeout))?;
+    await_state(&["prepared"], timeout)?;
     Ok(json!({}))
 }
 
-fn read_code(request: &Value) -> Result<Value> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let path = request["path"].as_str().context("path missing")?;
-    crate::bundle::validate_path(path)?;
-    let bytes = fs::read(std::path::Path::new("/customer").join(path))?;
-    Ok(json!({"data": STANDARD.encode(bytes)}))
+fn send_code(connection: &mut File, line: &str) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
+    #[derive(serde::Deserialize)]
+    struct Read<'a> {
+        path: &'a str,
+    }
+    let request: Read = serde_json::from_str(line)?;
+    crate::bundle::validate_path(request.path)?;
+    let mut file = File::open(std::path::Path::new("/customer").join(request.path))?;
+    let mut out = std::io::BufWriter::new(connection);
+    out.write_all(br#"{"ok":true,"data":""#)?;
+    let mut encoder = EncoderWriter::new(&mut out, &STANDARD);
+    std::io::copy(&mut file, &mut encoder)?;
+    encoder.finish()?;
+    drop(encoder);
+    out.write_all(b"\"}\n")?;
+    out.flush()?;
+    Ok(())
 }
 
 /// Measured in the guest, so the kernel's file cache and the VM's own overhead stay out of it.

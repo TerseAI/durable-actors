@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -60,14 +60,20 @@ impl BlankDisks {
             "slot-{}.img",
             self.next.fetch_add(1, Ordering::Relaxed)
         ));
-        let status = tokio::process::Command::new("cp")
-            .arg("--sparse=always")
-            .arg(&self.image)
-            .arg(&disk)
-            .status()
-            .await
-            .context("copy a blank disk")?;
-        ensure!(status.success(), "copy of a blank disk failed");
+        copy_sparse(&self.image, &disk).await?;
         Ok(disk)
     }
+}
+
+/// The disk image is mostly holes; a plain copy would write them all out.
+pub(super) async fn copy_sparse(from: &Path, to: &Path) -> Result<()> {
+    let status = tokio::process::Command::new("cp")
+        .arg("--sparse=always")
+        .arg(from)
+        .arg(to)
+        .status()
+        .await
+        .context("copy a disk image")?;
+    ensure!(status.success(), "copy of {} failed", from.display());
+    Ok(())
 }

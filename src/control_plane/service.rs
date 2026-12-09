@@ -972,12 +972,6 @@ impl ControlPlaneService {
         let session = uuid::Uuid::new_v4().to_string();
         let node = owner_hint.and_then(OwnershipHint::node);
         let started = Instant::now();
-        self.provisioner
-            .prestart(spec, &region, actor, &session, node);
-        let prestarted = Prestarted {
-            provisioner: &*self.provisioner,
-            session: &session,
-        };
         let claimed = self
             .ownerships
             .claim(actor, &host, &session, &region, owner_hint.cloned())
@@ -988,6 +982,12 @@ impl ControlPlaneService {
             Err(error) => return Err(error),
         };
         let claim_ms = elapsed_ms(started);
+        self.provisioner
+            .prestart(spec, &region, actor, &session, node);
+        let prestarted = Prestarted {
+            provisioner: &*self.provisioner,
+            session: &session,
+        };
         let provisioned = self
             .provisioner
             .ensure_actor_host(spec, &region, actor, &claim, node, operation)

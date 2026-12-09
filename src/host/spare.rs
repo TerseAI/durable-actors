@@ -259,38 +259,51 @@ async fn wait_for_token(
             return Ok((token.trim().to_owned(), prepared));
         }
         if let (None, Some(path)) = (&prepared, &prepare)
-            && let Some(code) = read_if_present(Path::new(path)).await?
+            && tokio::fs::try_exists(path).await?
         {
-            prepared = Some(install_prepared(&code, executor).await?);
-            tokio::fs::remove_file(path).await?;
+            prepared = Some(install_prepared(Path::new(path), executor).await?);
             tokio::fs::write(ready, b"prepared\n").await?;
         }
         arrivals.next().await;
     }
 }
 
-#[derive(serde::Deserialize)]
-struct PreparedCode {
-    bundle: String,
-    files: std::collections::HashMap<String, String>,
-}
-
-async fn install_prepared(code: &str, executor: &mut WarmExecutor) -> Result<String> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let code: PreparedCode = serde_json::from_str(code)?;
-    let bundle = crate::bundle::ActorBundle::decode(&code.bundle)?;
-    let contents = code
-        .files
-        .into_iter()
-        .map(|(path, bytes)| Ok((path, STANDARD.decode(bytes)?)))
-        .collect::<Result<_>>()?;
-    bundle
-        .install_from(Path::new("/customer"), &contents)
-        .await?;
+/// Everything read for the install is dropped before the executor imports the code, the build's
+/// memory peak.
+async fn install_prepared(path: &Path, executor: &mut WarmExecutor) -> Result<String> {
+    let code = tokio::fs::read(path).await?;
+    tokio::fs::remove_file(path).await?;
+    let bundle = install_code(&code).await;
+    drop(code);
+    let bundle = bundle?;
     executor
         .prepare(&format!("/customer/{}", bundle.entrypoint()?))
         .await?;
     Ok(bundle.key())
+}
+
+async fn install_code(code: &[u8]) -> Result<crate::bundle::ActorBundle> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::borrow::Cow;
+    #[derive(serde::Deserialize)]
+    struct PreparedCode<'a> {
+        #[serde(borrow)]
+        bundle: Cow<'a, str>,
+        #[serde(borrow)]
+        files: std::collections::HashMap<Cow<'a, str>, Cow<'a, str>>,
+    }
+    let code: PreparedCode = serde_json::from_slice(code)?;
+    let bundle = crate::bundle::ActorBundle::decode(&code.bundle)?;
+    bundle
+        .install_from(Path::new("/customer"), |file| {
+            let data = code
+                .files
+                .get(file.path.as_str())
+                .context("bundle file missing")?;
+            Ok(STANDARD.decode(data.as_bytes())?)
+        })
+        .await?;
+    Ok(bundle)
 }
 
 struct FileArrivals(tokio::sync::mpsc::UnboundedReceiver<()>);

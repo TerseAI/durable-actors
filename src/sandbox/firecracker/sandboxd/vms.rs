@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use futures_util::future::join_all;
 use serde_json::json;
 use tokio::{process::Child, sync::Semaphore};
+use tokio_util::task::AbortOnDropHandle;
 
 use super::{
     config::SandboxdConfig,
@@ -44,6 +45,7 @@ const CODE_INSTALL_CHECKS: u32 = 60;
 
 pub(super) struct Vms {
     config: Arc<SandboxdConfig>,
+    memory: Arc<MemoryBudget>,
     size_snapshots: Arc<SizeSnapshots>,
     code: DeploymentSnapshots,
     parked: ParkedDatabases,
@@ -60,7 +62,7 @@ struct State {
     /// Used oldest first: a VM restored right after its actor's previous VM stopped gets other
     /// ports, so the control plane never reuses a connection pooled to the stopped one.
     free_cells: VecDeque<u32>,
-    used_mib: u64,
+    next_id: u64,
     vms: HashMap<String, Vm>,
 }
 
@@ -71,13 +73,14 @@ struct StandbyVmm {
 }
 
 struct Vm {
+    id: u64,
     cell: u32,
-    size: VmSize,
+    _memory: MemoryLease,
     actor: ActorKey,
     jail: Jail,
     vmm: Option<Child>,
     exit: ExitNote,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: Vec<AbortOnDropHandle<()>>,
     retiring: bool,
     cpu_usec: Option<(u64, Instant)>,
     oom_kills: u64,
@@ -99,8 +102,10 @@ impl Vms {
             config.blank_disks(),
             config.standby_vmms,
         );
+        let memory = MemoryBudget::new(config.memory_mib);
         Arc::new(Self {
-            size_snapshots: Arc::new(SizeSnapshots::new()),
+            size_snapshots: Arc::new(SizeSnapshots::new(memory.clone())),
+            memory,
             code: DeploymentSnapshots::new(config.size_snapshots().join("code")),
             parked: ParkedDatabases::new(
                 config.parked(),
@@ -145,16 +150,16 @@ impl Vms {
         Inventory {
             node: self.config.node.clone(),
             memory_mib: self.config.memory_mib,
-            used_mib: state.used_mib,
+            used_mib: self.memory.used_mib(),
             vms: state.vms.keys().cloned().collect(),
         }
     }
 
     pub async fn create(self: &Arc<Self>, request: CreateVm) -> Result<SpareHandle, CreateError> {
         let size = self.size(&request.resources);
-        let (cell, standby) = self.reserve(&request, size)?;
-        let started = Instant::now();
-        match self.start(&request, size, cell, standby).await {
+        let reserved = self.reserve(&request, size)?;
+        let (id, started) = (reserved.id, Instant::now());
+        match self.start(&request, size, reserved).await {
             Ok(vm) => {
                 tracing::info!(event = "firecracker_vm_started", vm = %request.name, size = %size.key(),
                     duration_ms = started.elapsed().as_secs_f64() * 1000.0);
@@ -162,7 +167,7 @@ impl Vms {
                 Ok(vm)
             }
             Err(error) => {
-                self.abandon(&request.name).await;
+                self.abandon(id).await;
                 Err(CreateError::Failed(error))
             }
         }
@@ -202,11 +207,7 @@ impl Vms {
         VmSize::of(resources).uncapped(resources, self.config.uncapped_vcpus)
     }
 
-    fn reserve(
-        &self,
-        request: &CreateVm,
-        size: VmSize,
-    ) -> Result<(u32, Option<StandbyVmm>), CreateError> {
+    fn reserve(&self, request: &CreateVm, size: VmSize) -> Result<Reserved, CreateError> {
         let mut state = self.state.lock().unwrap();
         if let Some(existing) = state.vms.get(&request.name) {
             if !existing.retiring {
@@ -219,9 +220,10 @@ impl Vms {
                 .vms
                 .insert(format!("{}~retired-{}", request.name, old.cell), old);
         }
-        if state.used_mib + u64::from(size.memory_mib) > self.config.memory_mib {
-            return Err(CreateError::Unavailable("the node's VM memory is full"));
-        }
+        let memory = self
+            .memory
+            .take(size.memory_mib)
+            .ok_or(CreateError::Unavailable("the node's VM memory is full"))?;
         let standby = state.standby.pop_front();
         let cell = match &standby {
             Some(standby) => standby.cell,
@@ -230,12 +232,14 @@ impl Vms {
                 .pop_front()
                 .ok_or(CreateError::Unavailable("the node has no free VM cell"))?,
         };
-        state.used_mib += u64::from(size.memory_mib);
+        state.next_id += 1;
+        let id = state.next_id;
         state.vms.insert(
             request.name.clone(),
             Vm {
+                id,
                 cell,
-                size,
+                _memory: memory,
                 actor: request.actor.clone(),
                 jail: Jail::placeholder(&self.config.jails(), &jail_id(cell), cell),
                 vmm: None,
@@ -247,15 +251,14 @@ impl Vms {
                 furnished: false,
             },
         );
-        Ok((cell, standby))
+        Ok(Reserved { id, cell, standby })
     }
 
     async fn start(
         self: &Arc<Self>,
         request: &CreateVm,
         size: VmSize,
-        cell: u32,
-        standby: Option<StandbyVmm>,
+        Reserved { id, cell, standby }: Reserved,
     ) -> Result<SpareHandle> {
         let marks = Marks::start();
         let _permit = self.restores.acquire().await?;
@@ -278,7 +281,7 @@ impl Vms {
                 let parked = self.parked.take(&request.actor);
                 let furnished = self.furnish(&jail, size, parked, code.as_deref()).await;
                 self.parked.discard(&request.actor).await;
-                if let Some(vm) = self.state.lock().unwrap().vms.get_mut(&request.name) {
+                if let Some(vm) = self.state.lock().unwrap().vm_mut(id) {
                     vm.furnished = true;
                 }
                 furnished
@@ -303,8 +306,12 @@ impl Vms {
             sandbox: request.name.clone(),
             actor: request.actor.clone(),
         };
-        let tasks = vec![relay_host_logs(&jail, exit.clone(), Some(source))?];
-        self.attach(&request.name, vmm, exit, tasks)?;
+        let tasks = vec![AbortOnDropHandle::new(relay_host_logs(
+            &jail,
+            exit.clone(),
+            Some(source),
+        )?)];
+        self.attach(id, vmm, exit, tasks)?;
         let wired = marks.lap();
         let from_code = size_snapshot.from_code;
         load_snapshot(&jail, &self.config, Some(size_snapshot.hot)).await?;
@@ -413,14 +420,13 @@ impl Vms {
         code: &str,
         bundle: &ActorBundle,
     ) -> Result<()> {
-        let files = self.installed_code(vm, bundle).await?;
         let directory = self.code.directory(size, key);
         deployment_snapshots::build(
             &self.config,
             &self.size_snapshots,
             size,
             code,
-            files,
+            self.installed_code(vm, bundle),
             &directory,
         )
         .await
@@ -430,7 +436,7 @@ impl Vms {
         &self,
         vm: &str,
         bundle: &ActorBundle,
-    ) -> Result<HashMap<String, String>> {
+    ) -> Result<serde_json::Map<String, serde_json::Value>> {
         for _ in 0..CODE_INSTALL_CHECKS {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let jail = self
@@ -450,16 +456,13 @@ impl Vms {
 
     fn attach(
         &self,
-        name: &str,
+        id: u64,
         vmm: Child,
         exit: ExitNote,
-        tasks: Vec<tokio::task::JoinHandle<()>>,
+        tasks: Vec<AbortOnDropHandle<()>>,
     ) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        let vm = state
-            .vms
-            .get_mut(name)
-            .context("VM retired while starting")?;
+        let vm = state.vm_mut(id).context("VM retired while starting")?;
         vm.vmm = Some(vmm);
         vm.oom_kills = telemetry::oom_kills(&vm.jail.cgroup());
         vm.exit = exit;
@@ -498,8 +501,8 @@ impl Vms {
     }
 
     /// The actor's parked files went into the jail and go with it; its next wake restores from GCS.
-    async fn abandon(&self, name: &str) {
-        let vm = self.state.lock().unwrap().vms.remove(name);
+    async fn abandon(&self, id: u64) {
+        let vm = self.state.lock().unwrap().remove(id);
         if let Some(vm) = vm {
             self.dispose(vm).await;
         }
@@ -569,13 +572,9 @@ impl Vms {
         if let Some(vmm) = vm.vmm.as_mut() {
             let _ = vmm.kill().await;
         }
-        for task in vm.tasks.drain(..) {
-            task.abort();
-        }
+        vm.tasks.clear();
         vm.jail.remove().await;
-        let mut state = self.state.lock().unwrap();
-        state.used_mib = state.used_mib.saturating_sub(u64::from(vm.size.memory_mib));
-        state.free_cells.push_back(vm.cell);
+        self.state.lock().unwrap().free_cells.push_back(vm.cell);
     }
 
     async fn report_usage(&self) {
@@ -635,6 +634,67 @@ impl Vms {
             canonical_region: String::new(),
             node: self.config.node.clone(),
         }
+    }
+}
+
+struct Reserved {
+    id: u64,
+    cell: u32,
+    standby: Option<StandbyVmm>,
+}
+
+impl State {
+    fn vm_mut(&mut self, id: u64) -> Option<&mut Vm> {
+        self.vms.values_mut().find(|vm| vm.id == id)
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Vm> {
+        let name = self.vms.iter().find(|(_, vm)| vm.id == id)?.0.clone();
+        self.vms.remove(&name)
+    }
+}
+
+/// The node's guest memory: VMs and snapshot builds hold a lease on their size until they end, so
+/// huge pages are never promised twice.
+pub(super) struct MemoryBudget {
+    limit_mib: u64,
+    used_mib: Mutex<u64>,
+}
+
+pub(super) struct MemoryLease {
+    budget: Arc<MemoryBudget>,
+    mib: u64,
+}
+
+impl MemoryBudget {
+    pub fn new(limit_mib: u64) -> Arc<Self> {
+        Arc::new(Self {
+            limit_mib,
+            used_mib: Mutex::new(0),
+        })
+    }
+
+    pub fn take(self: &Arc<Self>, mib: u32) -> Option<MemoryLease> {
+        let mib = u64::from(mib);
+        let mut used = self.used_mib.lock().unwrap();
+        if *used + mib > self.limit_mib {
+            return None;
+        }
+        *used += mib;
+        Some(MemoryLease {
+            budget: self.clone(),
+            mib,
+        })
+    }
+
+    pub fn used_mib(&self) -> u64 {
+        *self.used_mib.lock().unwrap()
+    }
+}
+
+impl Drop for MemoryLease {
+    fn drop(&mut self) {
+        *self.budget.used_mib.lock().unwrap() -= self.mib;
     }
 }
 

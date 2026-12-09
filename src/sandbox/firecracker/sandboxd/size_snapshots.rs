@@ -7,13 +7,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use tokio::sync::OnceCell;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::{
     config::SandboxdConfig,
     jail::{Jail, Limits},
+    vms::{MemoryBudget, MemoryLease},
 };
 use crate::sandbox::firecracker::size::VmSize;
 
@@ -25,6 +27,7 @@ pub(super) struct SizeSnapshots {
     built: Mutex<HashMap<VmSize, Arc<OnceCell<PathBuf>>>>,
     /// Builds share network namespace 0, so they run one at a time.
     building: tokio::sync::Mutex<()>,
+    memory: Arc<MemoryBudget>,
 }
 
 pub(super) struct SizeSnapshot {
@@ -44,10 +47,11 @@ impl SizeSnapshot {
 }
 
 impl SizeSnapshots {
-    pub fn new() -> Self {
+    pub fn new(memory: Arc<MemoryBudget>) -> Self {
         Self {
             built: Mutex::default(),
             building: tokio::sync::Mutex::new(()),
+            memory,
         }
     }
 
@@ -56,6 +60,7 @@ impl SizeSnapshots {
         let directory = cell
             .get_or_try_init(|| async {
                 let _building = self.building.lock().await;
+                let _memory = self.build_memory(size)?;
                 build(config, size).await
             })
             .await?;
@@ -64,6 +69,12 @@ impl SizeSnapshots {
 
     pub async fn building(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.building.lock().await
+    }
+
+    pub fn build_memory(&self, size: VmSize) -> Result<MemoryLease> {
+        self.memory
+            .take(size.memory_mib)
+            .context("the node's VM memory is full")
     }
 }
 
@@ -99,7 +110,7 @@ async fn boot_and_snapshot(config: &SandboxdConfig, size: VmSize, jail: &Jail) -
     };
     let mut vmm = jail.spawn(&config.images, SNAPSHOT_CELL, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
-    let logs = super::logs::relay_host_logs(jail, exit, None)?;
+    let _logs = AbortOnDropHandle::new(super::logs::relay_host_logs(jail, exit, None)?);
     configure(jail, size, config.huge_pages, &boot_args(config).await?).await?;
     let started = Instant::now();
     while jail.guest(json!({"op": "status"})).await.is_err() {
@@ -120,7 +131,6 @@ async fn boot_and_snapshot(config: &SandboxdConfig, size: VmSize, jail: &Jail) -
     )
     .await?;
     vmm.kill().await?;
-    logs.abort();
     super::memory::drop_zero_pages(jail.path("memory")).await
 }
 
@@ -130,7 +140,7 @@ pub(super) async fn link_images(config: &SandboxdConfig, jail: &Jail) -> Result<
     jail.link(&local.join("vmlinux"), "vmlinux").await?;
     jail.link(&local.join("rootfs.ext4"), "rootfs.ext4").await?;
     let slot = jail.path("slot.pending");
-    tokio::fs::copy(local.join("slot.ext4"), &slot).await?;
+    super::disks::copy_sparse(&local.join("slot.ext4"), &slot).await?;
     jail.adopt(&slot, "slot.img").await
 }
 

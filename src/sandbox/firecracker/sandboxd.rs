@@ -126,7 +126,9 @@ async fn create(
     Json(request): Json<CreateVm>,
 ) -> Result<Json<SpareHandle>, (StatusCode, String)> {
     valid_name(&request.name).map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
-    match vms.create(request).await {
+    // A caller that gives up must not cancel a start halfway: its cell and memory would be lost.
+    let created = tokio::spawn(async move { vms.create(request).await }).await;
+    match created.unwrap_or_else(|error| Err(CreateError::Failed(error.into()))) {
         Ok(spare) => Ok(Json(spare)),
         Err(error) => {
             let status = match &error {
