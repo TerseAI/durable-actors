@@ -1,7 +1,3 @@
-//! sandboxd: one per Firecracker node, it runs every VM on the node for the control plane.
-//! VM `n` lives in network namespace `fc<n>`, reached on the sandboxd's pod IP at ports `20000 + 2n`
-//! (host) and `20001 + 2n` (assignment).
-
 use std::{future::Future, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
@@ -54,9 +50,7 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
     Ok(())
 }
 
-/// Readies the node for VMs: KVM, a network namespace per VM cell, the VMs' parent cgroup, and
-/// copies of the images on the local SSD. VMs of an earlier sandboxd outlive it in their cgroups, so
-/// they are killed and their jails go.
+/// VMs of an earlier sandboxd outlive it in their cgroups, so they are killed and their jails go.
 async fn prepare_node(config: &SandboxdConfig) -> Result<()> {
     ensure!(
         tokio::fs::try_exists("/dev/kvm").await?,
@@ -81,7 +75,6 @@ async fn prepare_node(config: &SandboxdConfig) -> Result<()> {
     copy_images(config).await
 }
 
-/// Copies the kernel and disk images to the node, read-only, so every VM shares one copy.
 async fn copy_images(config: &SandboxdConfig) -> Result<()> {
     let local = config.local_images();
     tokio::fs::create_dir_all(&local).await?;

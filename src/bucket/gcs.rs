@@ -108,8 +108,6 @@ impl WarmStorage {
         tokio::join!(self.ownership.preconnect(), self.state.preconnect());
     }
 
-    /// Connects without holding the spare up: an assignment that arrives first finds the
-    /// connections already opening.
     pub fn preconnect_in_background(&self) {
         for warm in [&self.ownership, &self.state] {
             let storage = warm.clients.storage.clone();

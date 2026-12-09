@@ -64,10 +64,9 @@ async fn wait_for_parent_stdin_close() {
     let _ = receiver.await;
 }
 
-/// How servers treat each accepted connection. Replies go out in pieces as they are produced, which
-/// Nagle would hold for the peer's delayed ACK, 40 ms later. And a sandbox or VM that is killed
-/// never closes its connections: idle ones are probed, and ones with data the peer never
-/// acknowledges are dropped after 30 s rather than retransmitting for many minutes.
+/// Replies go out in pieces, which Nagle would hold 40 ms for the peer's delayed ACK. A killed
+/// sandbox or VM never closes its connections: idle ones are probed, and ones with
+/// unacknowledged data are dropped after 30 s.
 pub fn accept_options(
     listener: tokio::net::TcpListener,
 ) -> impl axum::serve::Listener<Addr = std::net::SocketAddr> {

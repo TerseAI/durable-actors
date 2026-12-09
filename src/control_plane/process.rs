@@ -719,7 +719,6 @@ async fn abandoned_leases(
         return Ok(None);
     }
     let authority = Arc::new(GcsBucket::new(&config.storage.bucket).await?);
-    // Ending a lease reads no snapshot, so the Rapid snapshot store is not built here.
     let storage =
         RuntimeStorageReader::new(authority.clone(), Arc::new(crate::clock::SystemClock))?
             .with_persistence(

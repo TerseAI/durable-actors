@@ -1,6 +1,5 @@
-//! What the platform learns about VMs from their node: kills, and the CPU and memory each VM's
-//! guest reports, in the shape the collector already joins with sandbox claims (`k8s.pod.name` =
-//! the sandbox).
+//! Reported with `k8s.pod.name` = the sandbox, which the collector already joins with sandbox
+//! claims.
 
 use std::{
     path::{Path, PathBuf},
@@ -29,7 +28,6 @@ pub(super) struct Telemetry {
     http: reqwest::Client,
 }
 
-/// One VM's usage: its memory now, and the cores it used since its last sample.
 pub(super) struct Sample {
     pub sandbox: String,
     pub memory_bytes: u64,

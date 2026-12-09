@@ -1,5 +1,3 @@
-//! A size snapshot's memory file, kept sparse.
-
 use std::{fs::File, io, os::unix::fs::FileExt, path::PathBuf};
 
 use anyhow::{Context, Result};
@@ -7,8 +5,8 @@ use anyhow::{Context, Result};
 const CHUNK_BYTES: usize = 1 << 20;
 const PAGE_BYTES: usize = 4096;
 
-/// Rewrites `memory` without its pages of zeros: Firecracker writes every page of a full snapshot,
-/// and a hole reads back the same without taking disk or being copied.
+/// Firecracker writes every page of a full snapshot; a hole reads back the same without taking
+/// disk.
 pub(super) async fn drop_zero_pages(memory: PathBuf) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         let sparse = memory.with_extension("sparse");

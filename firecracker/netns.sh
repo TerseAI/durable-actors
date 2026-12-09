@@ -1,15 +1,11 @@
 #!/bin/sh
-# One network namespace per VM cell, 32 set up at a time. Every guest keeps its snapshot's address,
-# 172.16.0.2 behind tap0; its namespace NATs it to 10.200.<n/64>.<n%64*4+2>. The host's ports
-# 20000+2n and 20001+2n forward to the guest's host and assignment ports. Cell 0 builds
-# snapshots. Every tap0 has one MAC, so the gateway a snapshot's guest knows is right in any cell.
-#
-# Guests get the sandbox egress policy of the GKE sandboxes: DNS, the addresses in
-# SANDBOXD_EGRESS_ALLOW (ip:port, space-separated) and the public internet; no private, link-local
-# or metadata addresses, no other guest, and nothing on the host itself but DNS and those addresses.
+# Every guest keeps its snapshot's address (172.16.0.2) and every tap0 one MAC, so a restored
+# guest's address and gateway are right in any cell.
+# Guests may reach DNS, SANDBOXD_EGRESS_ALLOW and the internet: no private, link-local or
+# metadata addresses, no other guest, nothing else on the host.
 set -eu
-# tap0 belongs to the cell's jailer uid (FIRST_UID + cell in jail.rs); Linux 7.x refuses an
-# unprivileged attach to a tap without an owner.
+# Linux 7.x refuses an unprivileged attach to a tap without an owner, so tap0 belongs to the
+# cell's jail uid (FIRST_UID + cell in jail.rs).
 if [ "${1:-}" = cell ]; then
     n=$2
     ns=fc$n
@@ -51,7 +47,6 @@ sysctl -qw net.ipv4.ip_forward=1
 # default cap of 1024 stops new VMs from reaching anything at ~340.
 sysctl -qw net.ipv4.neigh.default.gc_thresh1=16384 net.ipv4.neigh.default.gc_thresh2=32768 \
     net.ipv4.neigh.default.gc_thresh3=65536
-# A restarted sandboxd replaces its rules instead of stacking them.
 iptables -t nat -D PREROUTING -j FC-INGRESS 2>/dev/null || true
 iptables -t nat -D OUTPUT -m addrtype --dst-type LOCAL -j FC-INGRESS 2>/dev/null || true
 iptables -t nat -D POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -j MASQUERADE 2>/dev/null || true
@@ -63,7 +58,6 @@ iptables -D INPUT -i fcv+ -j FC-HOST 2>/dev/null || true
     echo ':FC-INGRESS - [0:0]'
     echo '-A POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -j MASQUERADE'
     echo '-A PREROUTING -j FC-INGRESS'
-    # Clients on the host itself reach guests through the same ports.
     echo '-A OUTPUT -m addrtype --dst-type LOCAL -j FC-INGRESS'
     n=0
     while [ "$n" -le "$count" ]; do

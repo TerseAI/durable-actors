@@ -1,7 +1,3 @@
-//! Actor hosts in Firecracker VMs on the cluster's Firecracker nodes. The control plane asks a
-//! node's sandboxd for each actor's VM, preferring the node that ran the actor last, whose disk may
-//! still hold its database.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -27,8 +23,6 @@ mod size;
 use api::{CreateVm, Inventory};
 use size::VmSize;
 
-/// Where the control plane finds the daemons: the pods `sandboxd_selector` matches in `namespace`,
-/// on `sandboxd_port`, and the token they accept.
 #[derive(Clone)]
 pub(crate) struct FirecrackerConfig {
     pub namespace: String,
@@ -51,14 +45,10 @@ pub(crate) struct Fleet {
     pods: sandboxd_pods::SandboxdPods,
     config: FirecrackerConfig,
     view: Mutex<FleetView>,
-    /// Held by the one survey running, which a burst's other placements wait for.
     surveying: tokio::sync::Mutex<()>,
-    /// The daemons found by the last listing, which changes only as nodes come and go.
     hosts: tokio::sync::Mutex<Option<(Instant, HashSet<String>)>>,
 }
 
-/// Each sandboxd's free memory from the last survey, less the VMs placed since, so a burst costs one
-/// survey of the fleet rather than one per VM.
 #[derive(Default)]
 struct FleetView {
     surveyed: Option<Instant>,
@@ -66,7 +56,6 @@ struct FleetView {
 }
 
 const SURVEY_INTERVAL: Duration = Duration::from_secs(1);
-/// A wake's path doesn't wait for the Kubernetes API each time.
 const HOST_LISTING_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Fleet {
@@ -88,9 +77,6 @@ impl Fleet {
         })
     }
 
-    /// Daemons that can fit `memory_mib`: the one on `node` first, then the emptiest. A stale view
-    /// is used while it is surveyed again in the background; a placement waits for the survey only
-    /// when there is no view yet or the stale one has no room.
     async fn candidates(
         self: &Arc<Self>,
         node: Option<&str>,
@@ -119,7 +105,6 @@ impl Fleet {
         order(&self.view.lock().unwrap().daemons, node, memory_mib)
     }
 
-    /// Surveys the fleet unless another survey replaced the view `seen` since.
     async fn refresh(&self, seen: Option<Instant>) -> Result<()> {
         let _surveying = self.surveying.lock().await;
         if self.view.lock().unwrap().surveyed != seen {
@@ -133,7 +118,6 @@ impl Fleet {
         Ok(())
     }
 
-    /// Every sandboxd's inventory; one that doesn't answer is left out.
     async fn survey(&self) -> Result<HashMap<String, Inventory>> {
         let daemons = self.daemons().await?;
         let surveyed = futures_util::future::join_all(
@@ -229,7 +213,6 @@ impl Fleet {
 }
 
 enum Placement {
-    /// The sandboxd had no room, didn't answer or failed to start the VM: another may.
     Unavailable(anyhow::Error),
     Failed(anyhow::Error),
 }
@@ -315,8 +298,8 @@ impl SandboxCluster for Arc<Fleet> {
     }
 }
 
-/// The spares their sandboxd no longer runs. VMs outlive a sandboxd that is gone or doesn't answer, so
-/// only a sandboxd's own inventory says one of its VMs stopped.
+/// VMs outlive a sandboxd that is gone or doesn't answer, so only its own inventory says a VM
+/// stopped.
 fn stopped(
     spares: &[SpareHandle],
     running: &HashMap<&str, HashSet<String>>,
@@ -358,7 +341,6 @@ impl Fleet {
     }
 }
 
-/// Daemons with room for `memory_mib`, the one on `node` first, then by most free memory.
 fn order(daemons: &HashMap<String, Inventory>, node: Option<&str>, memory_mib: u64) -> Vec<String> {
     let mut fits: Vec<(&String, &Inventory)> = daemons
         .iter()
@@ -376,7 +358,6 @@ fn order(daemons: &HashMap<String, Inventory>, node: Option<&str>, memory_mib: u
         .collect()
 }
 
-/// A VM's resource ID is `<sandboxd address>/<VM name>`.
 fn sandboxd_of(resource_id: &str) -> Result<&str> {
     resource_id
         .split_once('/')

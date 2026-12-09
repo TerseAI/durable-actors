@@ -32,9 +32,8 @@ impl SparePool {
         Ok(())
     }
 
-    /// A stopped host cannot give up its lease, which keeps its actor from starting elsewhere
-    /// until the lease expires. Returns the sandboxes to forget: a failed release keeps its
-    /// sandbox's record, so the next sweep tries again.
+    /// A stopped host can't give up its lease; a failed release keeps the record for the next
+    /// sweep.
     async fn release_leases(&self, stopped: &[tokio_postgres::Row]) -> Vec<String> {
         let mut released = Vec::new();
         for row in stopped {
@@ -51,7 +50,6 @@ impl SparePool {
     }
 }
 
-/// The actor, host and session of a sandbox that was started for an actor.
 fn assigned_host(row: &tokio_postgres::Row) -> Option<(ActorKey, HostId, String)> {
     let session = crate::sandbox::actor_sandbox_session(row.get("name"))?;
     let actor = ActorKey {

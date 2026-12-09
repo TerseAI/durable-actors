@@ -1,6 +1,3 @@
-//! One Firecracker process under the jailer: its chroot, cgroup and network namespace, its API
-//! socket and the guest init's vsock port.
-
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -22,29 +19,24 @@ use super::config::Images;
 pub(super) const CGROUP_PARENT: &str = "firecracker";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const FIRST_UID: u32 = 100_000;
-/// The port the guest's init answers on.
 const INIT_PORT: u32 = 9000;
 /// Bounds a whole exchange with the guest's init, so a guest that stops answering can be abandoned.
 const GUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
-/// The port the guest's init streams the host's log lines to.
 pub(super) const LOG_PORT: u32 = 9001;
 
 #[derive(Clone)]
 pub(super) struct Jail {
     pub id: String,
-    /// The chroot: every path the VM opens is relative to it.
     pub root: PathBuf,
     uid: u32,
 }
 
-/// CPU and memory caps of the VM's process, beside the guest's own.
 pub(super) struct Limits {
     pub cpu_millis: Option<u32>,
     pub memory_mib: u32,
 }
 
 impl Jail {
-    /// The jail's paths, before anything exists on disk.
     pub fn placeholder(base: &Path, id: &str, cell: u32) -> Self {
         Self {
             id: id.into(),
@@ -59,22 +51,19 @@ impl Jail {
             tokio::fs::remove_dir_all(&jail.root).await?;
         }
         tokio::fs::create_dir_all(jail.root.join("run")).await?;
-        // Firecracker, running as the VM's user, creates its API and vsock sockets here.
         for directory in [jail.root.join("run"), jail.root.clone()] {
             std::os::unix::fs::chown(&directory, Some(jail.uid), Some(jail.uid))?;
         }
         Ok(jail)
     }
 
-    /// Hard-links a shared, read-only file into the chroot.
     pub async fn link(&self, from: &Path, name: &str) -> Result<()> {
         tokio::fs::hard_link(from, self.root.join(name))
             .await
             .with_context(|| format!("link {} into jail {}", from.display(), self.id))
     }
 
-    /// Moves a file the VM writes into the chroot and hands it to the VM's user. Copies of the
-    /// read-only images keep their mode, so it is set here.
+    /// Copies of the read-only images keep their mode, so it is set here.
     pub async fn adopt(&self, from: &Path, name: &str) -> Result<()> {
         let to = self.root.join(name);
         tokio::fs::rename(from, &to).await?;
@@ -88,13 +77,11 @@ impl Jail {
         self.root.join(name)
     }
 
-    /// Hands a file the sandboxd made in the chroot, such as a socket, to the VM's user.
     pub fn give(&self, name: &str) -> Result<()> {
         std::os::unix::fs::chown(self.path(name), Some(self.uid), Some(self.uid))?;
         Ok(())
     }
 
-    /// Starts Firecracker in the jail, in network namespace `fc<cell>`, and waits for its API.
     pub async fn spawn(&self, images: &Images, cell: u32, limits: &Limits) -> Result<Child> {
         let mut command = Command::new(&images.jailer);
         command
@@ -143,7 +130,6 @@ impl Jail {
         Ok(child)
     }
 
-    /// One request on the Firecracker API.
     pub async fn api(&self, method: &str, path: &str, body: Value) -> Result<()> {
         let mut stream = UnixStream::connect(self.path("run/firecracker.socket")).await?;
         let body = body.to_string();
@@ -183,7 +169,6 @@ impl Jail {
         )
     }
 
-    /// One request to the guest's init.
     pub async fn guest(&self, message: Value) -> Result<Value> {
         tokio::time::timeout(GUEST_REPLY_TIMEOUT, self.ask_guest(message))
             .await
@@ -214,12 +199,10 @@ impl Jail {
         Ok(reply)
     }
 
-    /// The cgroup of the VM's cell under [`CGROUP_PARENT`], which every VM of the cell reuses.
     pub fn cgroup(&self) -> PathBuf {
         cell_cgroup(&self.id)
     }
 
-    /// Caps the cell's cgroup to this VM's size.
     pub async fn limit(&self, limits: &Limits) -> Result<()> {
         let cgroup = self.cgroup();
         tokio::fs::create_dir_all(&cgroup).await?;
@@ -233,7 +216,6 @@ impl Jail {
         Ok(())
     }
 
-    /// Deletes the chroot once the VM's process is gone; the cell keeps its cgroup.
     pub async fn remove(&self) {
         if let Some(jail) = self.root.parent() {
             let _ = tokio::fs::remove_dir_all(jail).await;
@@ -282,7 +264,6 @@ pub(super) async fn enable_cgroups(numa_pin: bool) -> Result<()> {
         .context("enable VM cgroup controllers")
 }
 
-/// Kills every process in the VMs' cgroups.
 pub(super) async fn kill_vms() -> Result<()> {
     let mut cgroups = tokio::fs::read_dir(Path::new(CGROUP_ROOT).join(CGROUP_PARENT)).await?;
     while let Some(cgroup) = cgroups.next_entry().await? {
@@ -320,7 +301,6 @@ pub(super) async fn create_cell_cgroups(cells: Vec<u32>, numa_pin: bool) {
         .await;
 }
 
-/// The host's NUMA nodes with their CPU lists, as `(node, cpulist)`.
 async fn numa_nodes() -> Vec<(String, String)> {
     let mut nodes = Vec::new();
     let Ok(mut entries) = tokio::fs::read_dir("/sys/devices/system/node").await else {

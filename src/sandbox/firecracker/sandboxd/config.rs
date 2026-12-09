@@ -12,25 +12,16 @@ pub(super) struct SandboxdConfig {
     /// Local SSD: size snapshots, jails and parked databases, which must share one filesystem for
     /// hard links and renames.
     pub directory: PathBuf,
-    /// Memory VMs may hold in all, counted at each VM's full size.
     pub memory_mib: u64,
-    /// VM cells, each with its own network namespace, jail user and ports.
     pub cells: u32,
     pub restore_concurrency: usize,
-    /// Firecracker processes kept started, jailed and waiting, each in a free cell, so a VM start
-    /// only moves files in and loads a snapshot.
     pub standby_vmms: usize,
-    /// Pins each cell's VMs to one NUMA node, alternating, so a VM's memory is local to its vCPU.
     pub numa_pin: bool,
-    /// Backs guest memory with 2 MiB pages from the node's pool, loaded by the sandboxd on restore.
     pub huge_pages: bool,
-    /// With huge pages, loads all of a restored VM's memory behind it, not only what it asks for.
     pub preload_memory: bool,
-    /// The vCPUs of a VM whose actor has no CPU limit.
     pub uncapped_vcpus: u32,
     pub ready_timeout: Duration,
     pub parked_retention: Duration,
-    /// Parked databases are evicted, oldest first, above this share of the disk.
     pub parked_disk_share: f64,
     pub default_resources: ResourceLimits,
     pub images: Images,
@@ -38,34 +29,27 @@ pub(super) struct SandboxdConfig {
     pub telemetry: Option<TelemetryConfig>,
 }
 
-/// The files every VM on the node starts from.
 pub(super) struct Images {
     pub firecracker: PathBuf,
     pub jailer: PathBuf,
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
-    /// An empty, journaled ext4 image for an actor's database.
     pub slot: PathBuf,
     pub netns_script: PathBuf,
 }
 
-/// What a VM's init learns from its kernel command line.
 pub(super) struct GuestSettings {
     /// The resolver VMs use: Compute Engine's, the one metadata-server port they may reach.
     pub dns: String,
     pub control_plane_url: String,
     pub otlp_endpoint: Option<String>,
-    /// The node's code cache, shared by its VMs; each VM's own cache holds only its database.
     pub code_cache_url: Option<String>,
-    /// Appended to every VM's kernel command line, e.g. `8250.nr_uarts=0` to drop the serial port.
     pub boot_args_extra: Option<String>,
 }
 
 pub(super) struct TelemetryConfig {
-    /// The collector's internal OTLP endpoints: gRPC for platform events, HTTP for usage.
     pub events_endpoint: String,
     pub metrics_endpoint: String,
-    /// The service account token the sandboxd shows the collector.
     pub token_file: PathBuf,
 }
 
@@ -139,8 +123,6 @@ impl SandboxdConfig {
         self.directory.join("parked")
     }
 
-    /// Copies of the kernel, root filesystem and empty database disk on the local SSD, where jails can
-    /// hard-link them.
     pub fn local_images(&self) -> PathBuf {
         self.directory.join("images")
     }

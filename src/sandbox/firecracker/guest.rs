@@ -1,12 +1,3 @@
-//! PID 1 of a Firecracker guest. It starts the Rust host as a spare, streams the host's logs to the
-//! node over vsock and answers the node's sandboxd on vsock 9000. The VM is snapshotted with the spare
-//! parked at its resume gate; each VM restored from the snapshot is resumed with its own clock,
-//! entropy and token. When the host goes idle it exits, and init unmounts the actor's disk and
-//! powers the VM off.
-//!
-//! The kernel configures the guest's address and route from its `ip=` argument; init only mounts,
-//! starts the host and relays.
-
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -45,7 +36,6 @@ const UID: u32 = 10000;
 const READY: &str = "/tmp/spare-ready";
 const RESUME: &str = "/tmp/spare-resume";
 const PREPARE: &str = "/tmp/spare-prepare";
-/// Written once the actor's disk is mounted, which init does after handing over the token.
 const SLOT_MOUNTED: &str = "/tmp/slot-mounted";
 const HOST_CID: u32 = 2;
 const INIT_PORT: u32 = 9000;
@@ -95,8 +85,6 @@ fn open_missing_stdio() {
 
 fn mount_filesystems() -> Result<()> {
     let owned = format!("mode=0755,uid={UID},gid={UID}");
-    // /tmp lives in memory, like gVisor's overlay, so a restored VM needs no disk of its own but
-    // the actor's database.
     for (source, target, kind, data) in [
         ("proc", "/proc", "proc", None),
         ("sysfs", "/sys", "sysfs", None),
@@ -138,7 +126,6 @@ fn set_mtu(interface: &str, mtu: i32) -> Result<()> {
     Ok(())
 }
 
-/// The host runs as the actor's user, its output on a pipe init relays to the node.
 fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + 'static, Pid)> {
     let control_plane = options.get("fc_cp").context("fc_cp missing")?;
     let mut environment = vec![
@@ -187,7 +174,6 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
     Ok((output, Pid::from_raw(i32::try_from(host.id())?)))
 }
 
-/// Reaps every orphan, and powers off when the host exits.
 fn reap(host: Pid) {
     loop {
         match waitpid(None::<Pid>, None) {
@@ -199,8 +185,6 @@ fn reap(host: Pid) {
     }
 }
 
-/// The host is done or failed: unmount the actor's disk so the node can park it, say why in the
-/// exit line the sandboxd reads from the console, and power off.
 fn stop(code: i32) -> ! {
     let mut reason = exit_reason(code, oom_killed());
     nix::unistd::sync();
@@ -234,8 +218,6 @@ fn oom_killed() -> bool {
         .any(|count| count.trim().parse::<u64>().is_ok_and(|count| count > 0))
 }
 
-/// Sends the host's log lines to the node. A restore breaks the connection, so it reconnects and
-/// keeps the latest lines while it can't.
 fn forward_logs(output: impl Read + Send + 'static) {
     let (lines, pending) = mpsc::sync_channel::<Vec<u8>>(10_000);
     thread::spawn(move || {
@@ -346,9 +328,6 @@ fn handle(line: &str) -> Result<Value> {
     }
 }
 
-/// Gives a restored VM its own clock, kernel randomness and source ports, lets the host go with its
-/// token, then mounts the actor's disk while the host connects. Replies once the host is ready, with
-/// the guest's clock so the sandboxd can correct what this request's own delay put behind.
 fn resume(request: &Value) -> Result<Value> {
     let started = Instant::now();
     let entropy = set_clock_and_entropy(request)?;
@@ -372,8 +351,6 @@ fn resume(request: &Value) -> Result<Value> {
     }))
 }
 
-/// Hands a VM its deployment's code before a snapshot of it is taken, with its own clock and
-/// randomness for whatever the code draws while it loads. Replies once the executor imported it.
 fn prepare(request: &Value) -> Result<Value> {
     set_clock_and_entropy(request)?;
     let pending = format!("{PREPARE}.pending");
@@ -385,7 +362,6 @@ fn prepare(request: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
-/// One file of the code the host installed, for the sandboxd to check and build a snapshot from.
 fn read_code(request: &Value) -> Result<Value> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let path = request["path"].as_str().context("path missing")?;
@@ -394,8 +370,7 @@ fn read_code(request: &Value) -> Result<Value> {
     Ok(json!({"data": STANDARD.encode(bytes)}))
 }
 
-/// What the actor's processes hold and have used, measured in the guest so the kernel's file cache
-/// and the VM's own overhead stay out of it.
+/// Measured in the guest, so the kernel's file cache and the VM's own overhead stay out of it.
 fn usage() -> Result<Value> {
     Ok(json!({
         "memory_bytes": memory_bytes(&fs::read_to_string("/proc/meminfo")?),
@@ -403,7 +378,6 @@ fn usage() -> Result<Value> {
     }))
 }
 
-/// Process memory plus the in-memory filesystems, which hold the actor's code and scratch files.
 pub(crate) fn memory_bytes(meminfo: &str) -> u64 {
     let kib = |field: &str| {
         meminfo
@@ -415,7 +389,6 @@ pub(crate) fn memory_bytes(meminfo: &str) -> u64 {
     (kib("AnonPages:") + kib("Shmem:")) * 1024
 }
 
-/// CPU time the guest spent busy since it booted: `/proc/stat` counts hundredths of a second.
 pub(crate) fn cpu_usec(stat: &str) -> u64 {
     const BUSY: [usize; 5] = [0, 1, 2, 5, 6];
     let ticks: Vec<u64> = stat
@@ -519,7 +492,6 @@ fn mount_slot() -> Result<()> {
     give("/slot")
 }
 
-/// Waits for the host to write one of `states` to its ready file, woken by each write in /tmp.
 fn await_state(states: &[&str], timeout: Duration) -> Result<String> {
     let changes = ready_file_changes()?;
     let deadline = Instant::now() + timeout;

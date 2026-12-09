@@ -1,6 +1,5 @@
-//! Idle actors' database disks kept on the node's local SSD, one directory each. They are a cache:
-//! the host reuses one only when the actor's claim still matches, and GCS holds the truth, so
-//! evicting one costs a slower wake and nothing else.
+//! A cache: the host reuses a parked disk only while the actor's claim still matches, and GCS
+//! holds the truth, so evicting one only slows a wake.
 
 use std::{
     path::{Path, PathBuf},
@@ -28,8 +27,6 @@ impl ParkedDatabases {
         }
     }
 
-    /// The disk this node holds for the actor, if it is young enough to keep. The caller moves
-    /// it; [`Self::discard`] deletes what is left.
     pub fn take(&self, actor: &ActorKey) -> Option<PathBuf> {
         let disk = self.path(actor).join(DISK);
         let modified = std::fs::metadata(&disk).ok()?.modified().ok()?;
@@ -43,14 +40,12 @@ impl ParkedDatabases {
         let _ = tokio::fs::remove_dir_all(self.path(actor)).await;
     }
 
-    /// Keeps `disk`, which a VM unmounted cleanly, as the actor's parked database.
     pub async fn park(&self, actor: &ActorKey, disk: &Path) -> Result<()> {
         let directory = self.fresh(actor).await?;
         tokio::fs::rename(disk, directory.join(DISK)).await?;
         touch(&directory.join(DISK))
     }
 
-    /// Deletes actors past the retention, then the oldest until the disk is below its share.
     pub async fn collect(&self) -> Result<()> {
         let entries = actors(&self.directory)?;
         let disk = nix::sys::statvfs::statvfs(&self.directory)?;
@@ -95,7 +90,6 @@ pub(super) struct ParkedImage {
     pub bytes: u64,
 }
 
-/// Each parked actor's directory, its last park time and the bytes its files hold on disk.
 fn actors(directory: &Path) -> Result<Vec<ParkedImage>> {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return Ok(Vec::new());
@@ -120,8 +114,6 @@ fn actors(directory: &Path) -> Result<Vec<ParkedImage>> {
     Ok(actors)
 }
 
-/// Which actors to delete: every one older than `retention`, then the oldest until `used` bytes
-/// of the disk fit under `limit`.
 pub(super) fn evictions(
     mut images: Vec<ParkedImage>,
     now: SystemTime,

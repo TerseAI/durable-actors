@@ -256,7 +256,6 @@ impl Session {
     }
 }
 
-/// The newest base of `head`'s actor, if any; `None` when there was no need or no way to look.
 async fn find_base(
     storage: &LogStorage,
     head: Option<SnapshotRef>,

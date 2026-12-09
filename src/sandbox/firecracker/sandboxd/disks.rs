@@ -1,5 +1,3 @@
-//! Blank database disks copied ahead of time, so a new actor's VM doesn't wait on one.
-
 use std::{
     path::PathBuf,
     sync::{

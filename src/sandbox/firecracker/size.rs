@@ -6,8 +6,7 @@ use crate::sandbox::ResourceLimits;
 const GUEST_OVERHEAD_MIB: u32 = 128;
 const MEMORY_STEP_MIB: u32 = 128;
 
-/// The vCPUs and memory a VM boots with. A snapshot keeps both, so each size has its own
-/// size snapshot; the actor's exact CPU limit is a cgroup on the VM's process.
+/// A snapshot keeps both, so each size has its own size snapshot; an exact CPU limit is a cgroup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct VmSize {
@@ -28,8 +27,6 @@ impl VmSize {
         }
     }
 
-    /// An actor with no CPU limit uses what the node has free, so its VM gets `vcpus` of the
-    /// node's.
     pub fn uncapped(mut self, resources: &ResourceLimits, vcpus: u32) -> Self {
         if resources.cpu_limit_millis.is_none() {
             self.vcpus = self.vcpus.max(vcpus);
@@ -37,7 +34,6 @@ impl VmSize {
         self
     }
 
-    /// Names the size snapshot directory.
     pub fn key(self) -> String {
         format!("v{}-m{}", self.vcpus, self.memory_mib)
     }

@@ -18,7 +18,6 @@ pub(crate) struct RemoteSandboxProvider {
     cluster: Arc<dyn SandboxCluster>,
     secrets: Arc<dyn SecretResolver>,
     assignment: Arc<dyn HostAssignment>,
-    /// Sandboxes started while their host's claim was made, by name.
     prestarts: Mutex<HashMap<String, tokio::task::JoinHandle<Result<SpareHandle>>>>,
 }
 
@@ -337,7 +336,6 @@ fn assignment_environment(
     Ok(environment)
 }
 
-/// A sandbox started for this host, on the node that ran its actor last when it has room.
 fn spare_request(request: &EnsureHostRequest) -> CreateSpareRequest {
     CreateSpareRequest {
         control_plane_url: Some(request.control_plane_url.clone()),
@@ -393,7 +391,6 @@ pub(super) trait SandboxCluster: Send + Sync {
     async fn create_spare(&self, request: &CreateSpareRequest) -> Result<SpareHandle>;
     /// Runs as `spare` is handed to an actor, without delaying the assignment.
     fn claimed(&self, _spare: &SpareHandle) {}
-    /// Whether every sandbox starts for its actor, so one can start before the actor is claimed.
     fn starts_for_actors(&self) -> bool {
         false
     }

@@ -103,7 +103,6 @@ impl ActorBundle {
         Ok(hits.into_inner())
     }
 
-    /// Names the bundle's contents, whichever objects hold them.
     pub fn key(&self) -> String {
         let mut files: Vec<_> = self
             .files
@@ -118,7 +117,6 @@ impl ActorBundle {
         URL_SAFE_NO_PAD.encode(hash.finish().as_ref())
     }
 
-    /// Installs files whose bytes are at hand, each checked against the bundle's digest.
     pub async fn install_from(
         &self,
         root: &Path,

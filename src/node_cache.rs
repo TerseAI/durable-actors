@@ -87,8 +87,8 @@ pub(crate) async fn local_router(
     ))
 }
 
-/// The control plane's keys as the guest slot's cache checks host tokens with. Every assignment and
-/// resume of the VM's host brings the current ones, so a VM suspended across a rotation keeps up.
+/// Every assignment and resume brings the current keys, so a VM suspended across a rotation
+/// keeps up.
 #[derive(Clone)]
 pub(crate) struct GuestSlotKeys(Arc<keys::HostTokens>);
 
@@ -117,8 +117,6 @@ impl GuestSlotKeys {
     }
 }
 
-/// The node cache of a host inside its own VM. The VM's slot disk at `root` holds this cache and
-/// the host's one slot, so a database parked on it moves with the disk to the actor's next VM.
 pub(crate) async fn serve_guest_slot(root: PathBuf) -> Result<GuestSlotKeys> {
     let directory = root.join("cache");
     let store = Arc::new(

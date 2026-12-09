@@ -1,7 +1,3 @@
-//! The node's VMs, one actor each, restored from the size snapshot for the actor's size with the actor's
-//! parked disk, or an empty one, attached. A VM whose host goes idle stops, and its disk is parked
-//! on the node's SSD for the actor's next wake here.
-
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
@@ -39,13 +35,11 @@ use crate::{
     },
 };
 
-/// Memory the VM's process may use beyond the guest's, for Firecracker itself.
 const VMM_OVERHEAD_MIB: u32 = 64;
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
 /// A guest too busy to answer in time misses one usage sample.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEPLOYMENT_SNAPSHOT_UNUSED: Duration = Duration::from_secs(6 * 60 * 60);
-/// How long a deployment's first VM is given to install its code before a snapshot is built.
 const CODE_INSTALL_CHECKS: u32 = 60;
 
 pub(super) struct Vms {
@@ -57,13 +51,11 @@ pub(super) struct Vms {
     restores: Semaphore,
     telemetry: Telemetry,
     state: Mutex<State>,
-    /// Held while a VM takes the actor's parked files or parks new ones.
     actors: Mutex<HashMap<ActorKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Default)]
 struct State {
-    /// Started Firecracker processes waiting for a VM, oldest cell first.
     standby: VecDeque<StandbyVmm>,
     /// Used oldest first: a VM restored right after its actor's previous VM stopped gets other
     /// ports, so the control plane never reuses a connection pooled to the stopped one.
@@ -72,7 +64,6 @@ struct State {
     vms: HashMap<String, Vm>,
 }
 
-/// A jailed Firecracker process with its API up and no VM yet.
 struct StandbyVmm {
     cell: u32,
     jail: Jail,
@@ -84,25 +75,18 @@ struct Vm {
     size: VmSize,
     actor: ActorKey,
     jail: Jail,
-    /// `None` while the VM is still starting.
     vmm: Option<Child>,
     exit: ExitNote,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    /// The platform asked for it to stop, so its exit is no kill.
     retiring: bool,
     cpu_usec: Option<(u64, Instant)>,
-    /// The cell cgroup's out-of-memory kills before this VM started.
     oom_kills: u64,
-    /// It took what the node held for its actor, so its state is newer than older VMs'.
     furnished: bool,
 }
 
-/// Why a VM stopped, read from its init's last line and its cgroup.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Exit {
-    /// The host stopped; init unmounted the database, which can be parked.
     Unmounted,
-    /// The host failed; init still unmounted the database, which can be parked.
     Failed,
     Retired,
     Killed(KillReason),
@@ -110,7 +94,6 @@ pub(super) enum Exit {
 
 impl Vms {
     pub fn new(config: Arc<SandboxdConfig>, telemetry: Telemetry) -> Arc<Self> {
-        // As many blank disks as standby Firecracker processes, so a burst the pool covers copies none.
         let disks = BlankDisks::new(
             config.local_images().join("slot.ext4"),
             config.blank_disks(),
@@ -136,7 +119,6 @@ impl Vms {
         })
     }
 
-    /// Builds the default size's snapshot and copies the blank disks.
     pub async fn prepare(&self) -> Result<()> {
         tokio::fs::create_dir_all(self.config.parked()).await?;
         self.code.clear().await?;
@@ -186,7 +168,6 @@ impl Vms {
         }
     }
 
-    /// Stops a VM the platform no longer wants; the reaper cleans it up.
     pub async fn retire(&self, name: &str) -> bool {
         let mut state = self.state.lock().unwrap();
         let Some(vm) = state.vms.get_mut(name) else {
@@ -199,7 +180,6 @@ impl Vms {
         true
     }
 
-    /// Cleans up exited VMs, collects parked actors and reports usage, until the sandboxd stops.
     pub async fn maintain(self: Arc<Self>) {
         let mut reap = tokio::time::interval(REAP_INTERVAL);
         let mut usage = tokio::time::interval(telemetry::USAGE_INTERVAL);
@@ -338,7 +318,6 @@ impl Vms {
         Ok(self.handle(&request.name, cell, token))
     }
 
-    /// Keeps [`SandboxdConfig::standby_vmms`] Firecracker processes started in free cells.
     pub async fn keep_vmms_warm(self: Arc<Self>) {
         loop {
             let cell = {
@@ -373,9 +352,6 @@ impl Vms {
         Ok(StandbyVmm { cell, jail, vmm })
     }
 
-    /// Puts the files the VM restores from in its jail: the snapshot of its deployment's code when
-    /// the node built one, otherwise its size snapshot, with the actor's parked disk or an empty
-    /// one.
     async fn furnish(
         &self,
         jail: &Jail,
@@ -402,7 +378,6 @@ impl Vms {
         })
     }
 
-    /// After a deployment's first VM here, builds the snapshot its next VMs start from.
     fn snapshot_code_once(self: &Arc<Self>, request: &CreateVm, size: VmSize) {
         let Some(code) = request.code.clone() else {
             return;
@@ -451,7 +426,6 @@ impl Vms {
         .await
     }
 
-    /// The code `vm`'s host installs once it is assigned its actor.
     async fn installed_code(
         &self,
         vm: &str,
@@ -474,7 +448,6 @@ impl Vms {
         anyhow::bail!("the VM did not install its code")
     }
 
-    /// Hands the running process to the VM's entry, so a failed start or a retirement kills it.
     fn attach(
         &self,
         name: &str,
@@ -495,7 +468,6 @@ impl Vms {
         Ok(())
     }
 
-    /// Whether another VM of `actor` took what the node held for it after `name` did.
     fn superseded(&self, name: &str, actor: &ActorKey) -> bool {
         self.state
             .lock()
@@ -505,7 +477,6 @@ impl Vms {
             .any(|(other, vm)| other != name && vm.actor == *actor && vm.furnished && !vm.retiring)
     }
 
-    /// Runs `work` while no other VM of `actor` takes or parks its files on this node.
     async fn exclusively<T>(&self, actor: &ActorKey, work: impl Future<Output = T>) -> T {
         let lock = self
             .actors
@@ -526,8 +497,7 @@ impl Vms {
         result
     }
 
-    /// Undoes a start that failed. Whatever the node held for the actor went into the jail and is
-    /// deleted with it: the next wake restores from GCS.
+    /// The actor's parked files went into the jail and go with it; its next wake restores from GCS.
     async fn abandon(&self, name: &str) {
         let vm = self.state.lock().unwrap().vms.remove(name);
         if let Some(vm) = vm {
@@ -627,7 +597,6 @@ impl Vms {
         }
     }
 
-    /// Each guest's answer as a sample, its CPU time turned into cores since the VM's last one.
     fn samples(&self, measured: Vec<(String, serde_json::Value)>) -> Vec<Sample> {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
@@ -675,8 +644,6 @@ pub(super) enum CreateError {
     Failed(anyhow::Error),
 }
 
-/// Loads the jail's snapshot and returns once the pages its VMs start with are in. `hot` is where
-/// the snapshot keeps that list; without one the VM only gets its memory in the background.
 pub(super) async fn load_snapshot(
     jail: &Jail,
     config: &SandboxdConfig,
@@ -719,19 +686,16 @@ async fn load(jail: &Jail, memory: serde_json::Value) -> Result<()> {
     .await
 }
 
-/// What a VM's jail was given to restore from.
 struct Furnished {
     hot: PathBuf,
     from_code: bool,
 }
 
-/// The snapshot a VM's code is in: one per bundle.
 fn snapshot_key(request: &CreateVm) -> Option<String> {
     let bundle = ActorBundle::decode(request.code.as_deref()?).ok()?;
     Some(bundle.key())
 }
 
-/// How long each step of a size snapshot VM's start took inside the guest.
 #[derive(Default)]
 struct GuestSteps {
     clock_ms: f64,
@@ -739,9 +703,6 @@ struct GuestSteps {
     ready_ms: f64,
 }
 
-/// Starts a VM restored from a size snapshot: init sets the clock, re-seeds the kernel's random pool,
-/// hands the spare its token and mounts the actor's disk while the spare opens its connections,
-/// then replies once the host is ready.
 async fn resume(jail: &Jail, token: &str, timeout: Duration, name: &str) -> Result<GuestSteps> {
     let reply = jail
         .guest(json!({
@@ -802,13 +763,11 @@ pub(super) fn classify(retiring: bool, note: Option<&str>, host_oom: bool) -> Ex
 }
 
 impl StandbyVmm {
-    /// The process, if it is still running.
     fn alive(mut self) -> Option<Self> {
         matches!(self.vmm.try_wait(), Ok(None)).then_some(self)
     }
 }
 
-/// Milliseconds spent in each phase of a VM start, for its timing event.
 struct Marks(std::sync::Mutex<Instant>);
 
 impl Marks {

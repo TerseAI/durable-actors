@@ -101,17 +101,14 @@ pub struct CreateSpareRequest {
     pub image_ref: String,
     pub canonical_region: String,
     pub resources: ResourceLimits,
-    /// The actor a sandbox starts for, when it isn't a pool spare.
     #[serde(skip)]
     pub placement: Option<SparePlacement>,
 }
 
-/// Which actor a sandbox starts for, and the node that ran the actor last.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SparePlacement {
     pub actor: crate::actor::ActorKey,
     pub node: Option<String>,
-    /// The actor's encoded code bundle.
     pub code: Option<String>,
 }
 
@@ -137,7 +134,6 @@ pub struct EnsureHostRequest {
     /// was unknown when the control plane signed it.
     #[serde(skip)]
     pub slot_token: Option<SlotToken>,
-    /// The node that ran the actor last, whose disk may still hold its database.
     #[serde(skip)]
     pub preferred_node: Option<String>,
     pub jwt_public_keys: String,
@@ -206,7 +202,6 @@ pub struct ActorHostHandle {
 #[serde(rename_all = "camelCase")]
 pub struct ActorHostProvisioning {
     pub provider: String,
-    /// The node of a sandbox the provider created for this host.
     #[serde(default)]
     pub node: String,
     pub resource_id: String,
@@ -289,22 +284,17 @@ pub trait SandboxProvider: Send + Sync {
         Ok(())
     }
 
-    /// Starts the sandbox `request` names before its host is ensured; [`Self::ensure_host`] for
-    /// that sandbox takes it.
     fn prestart(&self, _request: CreateSpareRequest) {}
-    /// Retires the sandbox prestarted as `name`, unless a host took it.
     fn abandon_prestart(&self, _name: &str) {}
 
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle>;
     async fn terminate_hosts(&self, request: &TerminateHostsRequest) -> Result<HostTermination>;
 }
 
-/// The sandbox started for the host of session `session`.
 pub(crate) fn actor_sandbox_name(session: &str) -> String {
     format!("do-actor-{session}")
 }
 
-/// The session whose host `sandbox` was started for; none for a spare started ahead of any actor.
 pub(crate) fn actor_sandbox_session(sandbox: &str) -> Option<&str> {
     sandbox.strip_prefix("do-actor-")
 }

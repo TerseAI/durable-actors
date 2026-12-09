@@ -1,8 +1,3 @@
-//! A VM's output on the node's log pipeline: the Rust host's JSON lines come over vsock and are
-//! printed with the sandbox and actor they belong to, since the sandboxd's pod prints every VM's; the
-//! serial console, when the guest has one, carries the kernel's lines. Init names why the guest
-//! stopped on both.
-
 use std::sync::{Arc, Mutex};
 
 use tokio::{
@@ -20,7 +15,6 @@ use crate::actor::ActorKey;
 /// growing the sandboxd's buffer.
 const MAX_LINE: u64 = 1 << 20;
 
-/// What the guest's init printed last before it powered off, as `FC_EXIT <reason>`.
 #[derive(Clone, Default)]
 pub(super) struct ExitNote(Arc<Mutex<Option<String>>>);
 
@@ -30,7 +24,6 @@ impl ExitNote {
     }
 }
 
-/// Prints the VM's console, tagged with `vm`, and keeps its exit line.
 pub(super) fn relay_console(vmm: &mut Child, vm: &str) -> ExitNote {
     let note = ExitNote::default();
     if let Some(stdout) = vmm.stdout.take() {
@@ -52,7 +45,6 @@ async fn print_console(stream: impl AsyncRead + Unpin, vm: String, note: ExitNot
     }
 }
 
-/// Accepts the guest's log stream, which init reconnects after every restore.
 pub(super) fn relay_host_logs(
     jail: &Jail,
     note: ExitNote,
@@ -61,7 +53,6 @@ pub(super) fn relay_host_logs(
     let name = format!("vsock_{LOG_PORT}");
     let _ = std::fs::remove_file(jail.path(&name));
     let listener = UnixListener::bind(jail.path(&name))?;
-    // Firecracker connects as the VM's user.
     jail.give(&name)?;
     Ok(tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -81,12 +72,10 @@ pub(super) fn relay_host_logs(
     }))
 }
 
-/// A size snapshot's VM has no actor yet, and its lines go out as they came.
 fn tagged(source: Option<&LogSource>, line: &str) -> String {
     source.map_or_else(|| line.to_owned(), |source| source.tag(line))
 }
 
-/// The VM a log line came from.
 #[derive(Clone)]
 pub(super) struct LogSource {
     pub sandbox: String,
@@ -94,7 +83,6 @@ pub(super) struct LogSource {
 }
 
 impl LogSource {
-    /// `line` naming its sandbox and actor; output that is no JSON event is wrapped in one.
     pub fn tag(&self, line: &str) -> String {
         let mut event = match serde_json::from_str(line) {
             Ok(Value::Object(event)) => event,

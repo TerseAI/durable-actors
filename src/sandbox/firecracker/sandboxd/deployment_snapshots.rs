@@ -1,7 +1,3 @@
-//! One snapshot per deployment and VM size: the size snapshot with the deployment's code
-//! installed and imported by the executor, paused again before its resume gate. It is taken after
-//! a deployment's first VM here, and holds no actor, no token and no secrets.
-
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -32,12 +28,8 @@ pub(super) struct DeploymentSnapshots {
 }
 
 enum Snapshot {
-    /// Being built, or its build failed: either way no other VM starts another.
     Unavailable,
-    Built {
-        directory: PathBuf,
-        used: Instant,
-    },
+    Built { directory: PathBuf, used: Instant },
 }
 
 impl DeploymentSnapshots {
@@ -67,7 +59,6 @@ impl DeploymentSnapshots {
         }
     }
 
-    /// Whether the caller is the one to build the snapshot.
     pub fn claim(&self, size: VmSize, key: &str) -> bool {
         let mut snapshots = self.snapshots.lock().unwrap();
         let unclaimed = !snapshots.contains_key(&(size, key.to_owned()));
@@ -92,7 +83,6 @@ impl DeploymentSnapshots {
             .insert((size, key.to_owned()), built);
     }
 
-    /// Deletes snapshots no VM started from for `unused`.
     pub async fn collect(&self, unused: Duration) {
         let stale: Vec<PathBuf> = {
             let mut snapshots = self.snapshots.lock().unwrap();
@@ -112,8 +102,8 @@ impl DeploymentSnapshots {
     }
 }
 
-/// The bundle's files as a running VM's host installed them, in base64, each checked against the
-/// bundle's digest: the guest that hands them over is not trusted.
+/// Each file is checked against the bundle's digest: the guest that hands them over is not
+/// trusted.
 pub(super) async fn read_code(
     jail: &Jail,
     bundle: &ActorBundle,
@@ -132,7 +122,6 @@ pub(super) async fn read_code(
     Ok(files)
 }
 
-/// Restores the size snapshot, hands the VM the code and snapshots it into `directory`.
 pub(super) async fn build(
     config: &SandboxdConfig,
     size_snapshots: &SizeSnapshots,

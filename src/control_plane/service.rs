@@ -1358,7 +1358,6 @@ impl std::fmt::Display for RegionConflict {
 
 impl std::error::Error for RegionConflict {}
 
-/// Abandons the session's prestarted sandbox when dropped, also when the request is cancelled.
 struct Prestarted<'a> {
     provisioner: &'a dyn HostProvisioner,
     session: &'a str,
@@ -1381,8 +1380,6 @@ pub(crate) trait HostProvisioner: Send + Sync {
         HostLaunchSpec,
         Option<super::contracts::PublicActorContract>,
     )>;
-    /// Starts the sandbox for the host of `session` while its claim is made; the host's
-    /// provisioning takes it.
     fn prestart(
         &self,
         _spec: &HostLaunchSpec,
@@ -1392,7 +1389,6 @@ pub(crate) trait HostProvisioner: Send + Sync {
         _node: Option<&str>,
     ) {
     }
-    /// Retires the sandbox prestarted for `session`, unless a host took it.
     fn abandon_prestart(&self, _session: &str) {}
     fn check_sandboxes(&self, _spec: &HostLaunchSpec) -> Result<()> {
         Ok(())
@@ -1925,7 +1921,6 @@ impl SandboxHostProvisioner {
         }
     }
 
-    /// The sandbox [`Self::request`]'s host would be created in.
     fn spare_request(
         &self,
         spec: &HostLaunchSpec,

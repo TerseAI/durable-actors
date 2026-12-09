@@ -195,8 +195,7 @@ impl ControlPlaneClient {
         Self::from_channel(channel, token.as_ref())
     }
 
-    /// Connects a spare before its assignment. A lost connect is retried on a new socket after a
-    /// short timeout rather than waiting out the whole connect timeout on one.
+    /// A lost connect is retried on a new socket rather than waiting out the whole connect timeout.
     pub(crate) async fn prewarm(endpoint: &str) -> Result<Self> {
         let started = std::time::Instant::now();
         let mut attempts = 0;

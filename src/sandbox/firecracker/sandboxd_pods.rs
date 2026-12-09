@@ -1,5 +1,3 @@
-//! Finds the nodes' daemons: the running pods of the sandboxd DaemonSet, one on each Firecracker node.
-
 use anyhow::{Context, Result};
 use k8s_openapi::api::core::v1::Pod;
 use kube::{Api, api::ListParams};
@@ -18,7 +16,6 @@ impl SandboxdPods {
         })
     }
 
-    /// The address of every sandboxd that runs.
     pub async fn addresses(&self) -> Result<Vec<String>> {
         let pods = self
             .pods

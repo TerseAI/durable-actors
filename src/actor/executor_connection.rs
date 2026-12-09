@@ -337,7 +337,6 @@ pub(crate) struct WarmExecutor {
 }
 
 impl WarmExecutor {
-    /// Has the executor import the customer's module ahead of `load`, which then finds it loaded.
     pub(crate) async fn prepare(&mut self, entrypoint: &str) -> Result<()> {
         let mut bytes =
             serde_json::to_vec(&serde_json::json!({"type": "prepare", "entrypoint": entrypoint}))?;

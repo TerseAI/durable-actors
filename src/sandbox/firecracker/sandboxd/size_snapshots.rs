@@ -1,5 +1,4 @@
-//! One snapshot per VM size: a VM booted at that size with the Rust host and Bun started and
-//! warmed, paused at its resume gate. It holds no customer code and no secrets.
+//! A size snapshot holds no customer code and no secrets.
 
 use std::{
     collections::HashMap,
@@ -18,7 +17,7 @@ use super::{
 };
 use crate::sandbox::firecracker::size::VmSize;
 
-/// The network namespace reserved for building size snapshots; VMs use 1 and up.
+/// VMs use cells 1 and up.
 pub(super) const SNAPSHOT_CELL: u32 = 0;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -31,7 +30,6 @@ pub(super) struct SizeSnapshots {
 pub(super) struct SizeSnapshot {
     pub vmstate: PathBuf,
     pub memory: PathBuf,
-    /// The pages VMs restored from it wait on while starting, once one recorded them.
     pub hot: PathBuf,
 }
 
@@ -53,7 +51,6 @@ impl SizeSnapshots {
         }
     }
 
-    /// The size snapshot, built the first time it is asked for.
     pub async fn get(&self, config: &SandboxdConfig, size: VmSize) -> Result<SizeSnapshot> {
         let cell = self.built.lock().unwrap().entry(size).or_default().clone();
         let directory = cell
@@ -65,7 +62,6 @@ impl SizeSnapshots {
         Ok(SizeSnapshot::at(directory))
     }
 
-    /// Held by whoever uses the network namespace size snapshots and snapshots are built in.
     pub async fn building(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.building.lock().await
     }

@@ -75,7 +75,6 @@ pub(super) enum SlotLayout {
     /// A directory per local host, named by the token's host ID. The local runtime creates it and
     /// deletes it when the host exits.
     Hosts(PathBuf),
-    /// The one slot of a host inside its own VM, on the disk that also holds this node cache.
     Guest(PathBuf),
 }
 

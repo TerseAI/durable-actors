@@ -1,7 +1,5 @@
-//! Loads the memory of a VM whose guest memory is 2 MiB pages. Firecracker can't map a snapshot's
-//! file onto those, so it hands over a userfaultfd and this copies the file in: first the pages a
-//! VM restored from the snapshot waited on before, then all of it in the background, and whichever
-//! page the guest waits on first.
+//! Firecracker can't map a snapshot's file onto 2 MiB guest pages, so it hands over a userfaultfd
+//! and the file is copied in.
 
 use std::path::PathBuf;
 
@@ -13,15 +11,10 @@ use super::jail::Jail;
 pub(super) const SOCKET: &str = "uffd.sock";
 
 pub(super) struct Loading {
-    /// Copy the whole file in the background.
     pub preload: bool,
-    /// Where the snapshot keeps the pages its VMs wait on while starting. The first VM restored
-    /// writes it; later ones are given those pages before they run.
     pub hot: Option<PathBuf>,
 }
 
-/// Starts answering for the snapshot Firecracker is about to load from the jail's memory file.
-/// The receiver resolves once the pages the VM starts with are in.
 pub(super) fn serve(jail: &Jail, loading: Loading) -> Result<oneshot::Receiver<()>> {
     #[cfg(target_os = "linux")]
     return linux::serve(jail, loading);
@@ -143,7 +136,6 @@ mod linux {
         page_size: u64,
     }
 
-    /// Firecracker sends the regions it registered as JSON, with the userfaultfd beside them.
     fn receive(stream: &UnixStream) -> Result<(OwnedFd, Vec<Region>)> {
         let mut body = vec![0; 4096];
         let mut descriptors = nix::cmsg_space!([RawFd; 1]);
@@ -169,7 +161,6 @@ mod linux {
         uffd: OwnedFd,
         regions: Vec<Region>,
         memory: File,
-        /// File offsets of the pages the guest waited on, while those are being recorded.
         waited_on: Mutex<Option<Vec<u64>>>,
     }
 
@@ -213,7 +204,6 @@ mod linux {
             );
         }
 
-        /// Keeps what the guest waits on for [`RECORDING`], with nothing loaded ahead of it.
         fn record(&self, path: &Path) {
             std::thread::sleep(RECORDING);
             let Some(waited_on) = self.waited_on.lock().unwrap().take() else {
@@ -301,8 +291,6 @@ mod linux {
                 .context("fault outside the guest's memory")
         }
 
-        /// Whether the page at `at` in `region` was given to the guest; with `skip_zeros`, a page
-        /// of zeros is not.
         fn copy(
             &self,
             region: &Region,

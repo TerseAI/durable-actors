@@ -40,8 +40,6 @@ pub(crate) struct NodeCacheConnection {
     /// For restores, which answer after a silence that each request bounds itself.
     unhurried: reqwest::Client,
     url: reqwest::Url,
-    /// Where code is read and stored: `url`, unless the node keeps code apart, as a Firecracker
-    /// node does for its VMs, whose own caches hold only their actor's database.
     code: reqwest::Url,
 }
 
@@ -105,7 +103,6 @@ impl NodeCacheConnection {
         }
     }
 
-    /// Opens the connection code is fetched on, where another cache than the host's own serves it.
     pub(crate) async fn preconnect_code(&self) {
         if self.code == self.url {
             return;

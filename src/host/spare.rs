@@ -21,7 +21,6 @@ pub(super) struct WarmHost {
     pub control_plane: Option<WarmControlPlane>,
     pub node_cache: Option<crate::node_cache::NodeCacheConnection>,
     pub replication: Arc<dyn Replicator>,
-    /// The key of the bundle the VM's snapshot already holds, installed and imported.
     pub prepared: Option<String>,
 }
 
@@ -130,7 +129,6 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     result
 }
 
-/// `None` while a restored VM's are still opening.
 type Connections = (
     Option<WarmControlPlane>,
     Option<crate::node_cache::GuestSlotKeys>,
@@ -172,10 +170,8 @@ async fn warm(ipc: ActorExecutorListener) -> Result<Warmed> {
     ))
 }
 
-/// A spare inside a VM template warms what survives a restore, writes `parked` to its ready file
-/// and waits for the snapshot. Each VM restored from a template gets its own token in `resume`,
-/// and only then opens connections, which a snapshot can't carry: [`reconnect`] does while the
-/// spare already takes its assignment.
+/// Connections don't survive a snapshot, so a restored spare opens them only once it has its
+/// token.
 async fn warm_across_snapshot(
     ipc: ActorExecutorListener,
     ready: &str,
@@ -234,9 +230,6 @@ async fn reconnect(
     Ok((Some(control_plane?), keys))
 }
 
-/// A host in its own VM keeps its database on the VM's slot disk, beside the node cache that serves
-/// it to the host. Init mounts the disk while the host connects; returns once the cache serves, with
-/// how long the mount took to appear.
 async fn serve_guest_slot() -> Result<(Option<crate::node_cache::GuestSlotKeys>, f64)> {
     let started = std::time::Instant::now();
     let Some(root) = std::env::var_os("DURABLE_ACTORS_GUEST_SLOT") else {
@@ -253,8 +246,6 @@ async fn serve_guest_slot() -> Result<(Option<crate::node_cache::GuestSlotKeys>,
     Ok((Some(keys), mount_ms))
 }
 
-/// Waits for the VM's token. A VM that a deployment's snapshot is taken from is first handed the
-/// deployment's code: it installs it, has the executor import it and reports `prepared`.
 async fn wait_for_token(
     resume: &Path,
     executor: &mut WarmExecutor,
@@ -281,7 +272,6 @@ async fn wait_for_token(
 #[derive(serde::Deserialize)]
 struct PreparedCode {
     bundle: String,
-    /// Each file's bytes in base64, by its path in the bundle.
     files: std::collections::HashMap<String, String>,
 }
 
@@ -303,8 +293,6 @@ async fn install_prepared(code: &str, executor: &mut WarmExecutor) -> Result<Str
     Ok(bundle.key())
 }
 
-/// Files init leaves beside `path`: the spare is woken by the files themselves and polls only as
-/// a fallback.
 struct FileArrivals(tokio::sync::mpsc::UnboundedReceiver<()>);
 
 impl FileArrivals {
@@ -331,7 +319,6 @@ impl FileArrivals {
     }
 
     async fn next(&mut self) {
-        // Without a watcher this is the poll it replaces.
         if let Ok(None) = tokio::time::timeout(Duration::from_millis(20), self.0.recv()).await {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
