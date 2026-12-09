@@ -29,9 +29,8 @@ const INIT_PORT: u32 = 9000;
 /// Bounds a whole exchange with the guest's init, so a guest that stops answering can be abandoned.
 const GUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_API_ERROR: usize = 8 << 10;
-/// Guests are untrusted: only a code file read back may be large.
+/// Guests are untrusted, so their replies stay small.
 const MAX_GUEST_REPLY: u64 = 64 << 10;
-const MAX_CODE_REPLY: u64 = 64 << 20;
 pub(super) const LOG_PORT: u32 = 9001;
 
 #[derive(Clone)]
@@ -213,7 +212,6 @@ impl Jail {
     }
 
     async fn ask_guest(&self, message: Value) -> Result<Value> {
-        let cap = reply_cap(message["op"].as_str());
         let mut reader = BufReader::new(UnixStream::connect(self.path("vsock")).await?);
         reader
             .get_mut()
@@ -232,7 +230,10 @@ impl Jail {
         reader.get_mut().write_all(&request).await?;
         drop(request);
         line.clear();
-        (&mut reader).take(cap).read_line(&mut line).await?;
+        (&mut reader)
+            .take(MAX_GUEST_REPLY)
+            .read_line(&mut line)
+            .await?;
         let reply: Value = serde_json::from_str(&line).context("guest reply")?;
         ensure!(reply["ok"] == true, "guest request failed: {reply}");
         Ok(reply)
@@ -267,13 +268,6 @@ impl Jail {
             .ancestors()
             .nth(3)
             .expect("a jail root is <base>/firecracker/<id>/root")
-    }
-}
-
-fn reply_cap(op: Option<&str>) -> u64 {
-    match op {
-        Some("read") => MAX_CODE_REPLY,
-        _ => MAX_GUEST_REPLY,
     }
 }
 
@@ -358,7 +352,3 @@ pub(super) async fn create_cell_cgroups(cells: Vec<u32>) {
         })
         .await;
 }
-
-#[cfg(test)]
-#[path = "../../../../tests/unit/sandbox/firecracker/jail.rs"]
-mod tests;

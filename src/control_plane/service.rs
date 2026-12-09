@@ -1957,7 +1957,7 @@ impl SandboxHostProvisioner {
                 reserve_cpu: options.cpu.is_some(),
                 node: node.map(str::to_owned),
                 code: spec.code_snapshot.clone(),
-                secrets: Default::default(),
+                secret_refs: spec.secret_refs.clone(),
             }),
         })
     }

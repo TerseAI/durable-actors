@@ -436,7 +436,8 @@ impl HostAssignment for NoAssignment {
 
 #[derive(Default)]
 struct ActorCluster {
-    started_with: Mutex<Vec<CustomerSecrets>>,
+    started: AtomicUsize,
+    retired: AtomicUsize,
 }
 #[async_trait]
 impl SandboxCluster for ActorCluster {
@@ -444,9 +445,8 @@ impl SandboxCluster for ActorCluster {
         Ok(Vec::new())
     }
     async fn create_spare(&self, request: &CreateSpareRequest) -> Result<SpareHandle> {
-        let placement = request.placement.as_ref().context("placement missing")?;
-        let mut started_with = self.started_with.lock().unwrap();
-        started_with.push(placement.secrets.clone());
+        request.placement.as_ref().context("placement missing")?;
+        self.started.fetch_add(1, Ordering::SeqCst);
         Ok(SpareHandle {
             name: request.name.clone(),
             ..actor_request()?.spare.unwrap()
@@ -456,6 +456,7 @@ impl SandboxCluster for ActorCluster {
         true
     }
     async fn retire_spare(&self, _: &SpareHandle) -> Result<()> {
+        self.retired.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -468,8 +469,7 @@ fn actor_request() -> Result<EnsureHostRequest> {
 }
 
 #[tokio::test]
-async fn a_sandbox_that_starts_for_its_actor_starts_with_the_secrets_its_host_is_assigned()
--> Result<()> {
+async fn a_prestarted_sandbox_is_taken_by_its_host_with_secrets_resolved_once() -> Result<()> {
     let cluster = Arc::new(ActorCluster::default());
     let secrets = Arc::new(Secrets::default());
     let provider = RemoteSandboxProvider {
@@ -485,17 +485,17 @@ async fn a_sandbox_that_starts_for_its_actor_starts_with_the_secrets_its_host_is
     provider.prestart(spare_request(&request), &request.secret_refs);
     provider.ensure_host(&request).await?;
 
-    assert_eq!(*cluster.started_with.lock().unwrap(), [customer_secrets()]);
+    assert_eq!(cluster.started.load(Ordering::SeqCst), 1);
     assert_eq!(secrets.resolved.load(Ordering::SeqCst), 1);
 
     request.session_id = uuid::Uuid::new_v4().to_string();
     provider.ensure_host(&request).await?;
-    assert_eq!(cluster.started_with.lock().unwrap().len(), 2);
+    assert_eq!(cluster.started.load(Ordering::SeqCst), 2);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_sandbox_that_starts_for_its_actor_does_not_start_without_its_secrets() -> Result<()> {
+async fn a_sandbox_whose_secrets_fail_is_retired_and_its_start_fails() -> Result<()> {
     let cluster = Arc::new(ActorCluster::default());
     let provider = RemoteSandboxProvider {
         prestarts: Default::default(),
@@ -510,6 +510,6 @@ async fn a_sandbox_that_starts_for_its_actor_does_not_start_without_its_secrets(
     let error = provider.ensure_host(&request).await.unwrap_err();
 
     assert_eq!(error.to_string(), "secret unavailable");
-    assert!(cluster.started_with.lock().unwrap().is_empty());
+    assert_eq!(cluster.retired.load(Ordering::SeqCst), 1);
     Ok(())
 }

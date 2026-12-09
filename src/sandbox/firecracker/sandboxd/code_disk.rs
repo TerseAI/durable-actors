@@ -61,10 +61,10 @@ async fn pack(files: &Path, image: &Path) -> Result<()> {
 
 async fn pad(image: &Path) -> Result<()> {
     let file = tokio::fs::File::options().write(true).open(image).await?;
-    ensure!(
-        file.metadata().await?.len() <= CAPACITY_BYTES,
-        "the code does not fit a code disk"
-    );
+    if file.metadata().await?.len() > CAPACITY_BYTES {
+        let error = anyhow::anyhow!("the code does not fit a code disk");
+        return Err(error.context(super::deployment_snapshots::Unsnapshottable));
+    }
     file.set_len(CAPACITY_BYTES).await?;
     file.set_permissions(PermissionsExt::from_mode(0o444))
         .await?;

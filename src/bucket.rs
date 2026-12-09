@@ -61,6 +61,9 @@ pub trait Bucket: Send + Sync {
         keys.retain(|key| key.ends_with(suffix));
         Ok((keys, String::new()))
     }
+    async fn delete(&self, key: &str) -> Result<()> {
+        anyhow::bail!("this bucket cannot delete {key}")
+    }
     /// Writes the object to a new file at `path` and returns its size, or `None` when missing.
     async fn download_to(&self, key: &str, path: &std::path::Path) -> Result<Option<u64>> {
         let Some(object) = self.get(key).await? else {

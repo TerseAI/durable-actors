@@ -84,6 +84,17 @@ impl Bucket for FileBucket {
         .await
     }
 
+    async fn delete(&self, key: &str) -> Result<()> {
+        let key = key.to_owned();
+        self.run(
+            move |directory| match std::fs::remove_file(object_path(directory, &key)?) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+                _ => Ok(()),
+            },
+        )
+        .await
+    }
+
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         let prefix = prefix.to_owned();
         self.run(move |directory| {

@@ -348,10 +348,6 @@ fn serve(mut connection: VsockStream, host: Pid) {
     let reply = match BufReader::new(&connection).read_line(&mut line) {
         Err(error) => Err(error.into()),
         Ok(_) => match op(&line) {
-            Ok(op) if op == "read" => match send_code(&mut connection, &line) {
-                Ok(()) => return,
-                Err(error) => Err(error),
-            },
             Ok(op) if op == "prepare" => prepare(line),
             Ok(_) => handle(&line, host),
             Err(error) => Err(error),
@@ -405,10 +401,6 @@ fn resume(request: &Value) -> Result<Value> {
     let limited_ms = elapsed_ms(started);
     let token = request["token"].as_str().context("token missing")?;
     hand_to_host(RESUME, token.as_bytes())?;
-    if request["mount_code"] == true {
-        mount_code()?;
-    }
-    let code_ms = elapsed_ms(started);
     mount_slot()?;
     mount_scratch()?;
     fs::write(SLOT_MOUNTED, "")?;
@@ -418,8 +410,7 @@ fn resume(request: &Value) -> Result<Value> {
     Ok(json!({
         "clock_ms": clock_ms,
         "limit_ms": limited_ms - clock_ms,
-        "code_ms": code_ms - limited_ms,
-        "mount_ms": mounted_ms - code_ms,
+        "mount_ms": mounted_ms - limited_ms,
         "ready_ms": elapsed_ms(started) - mounted_ms,
         "realtime_ns": now_ns()?,
     }))
@@ -465,26 +456,6 @@ fn mount_code() -> Result<()> {
         None::<&str>,
     )
     .context("mount /customer")
-}
-
-fn send_code(connection: &mut VsockStream, line: &str) -> Result<()> {
-    use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
-    #[derive(serde::Deserialize)]
-    struct Read<'a> {
-        path: &'a str,
-    }
-    let request: Read = serde_json::from_str(line)?;
-    crate::bundle::validate_path(request.path)?;
-    let mut file = File::open(Path::new("/customer").join(request.path))?;
-    let mut out = std::io::BufWriter::new(connection);
-    out.write_all(br#"{"ok":true,"data":""#)?;
-    let mut encoder = EncoderWriter::new(&mut out, &STANDARD);
-    std::io::copy(&mut file, &mut encoder)?;
-    encoder.finish()?;
-    drop(encoder);
-    out.write_all(b"\"}\n")?;
-    out.flush()?;
-    Ok(())
 }
 
 fn usage() -> Result<Value> {
@@ -627,7 +598,7 @@ fn await_state(states: &[&str], timeout: Duration) -> Result<String> {
             return Ok(state);
         }
         if let Some(reason) = state.strip_prefix("failed: ") {
-            bail!("the host failed: {reason}");
+            bail!("{}: {reason}", super::api::HOST_FAILED);
         }
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             bail!("the host did not reach {states:?}");
