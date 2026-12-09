@@ -5,10 +5,29 @@ fn sandboxd(node: &str, memory_mib: u64, used_mib: u64) -> Inventory {
         node: node.into(),
         memory_mib,
         used_mib,
-        vms: Vec::new(),
-        draining: false,
-        stopping: false,
+        cpu_millis: 16000,
+        ..Default::default()
     }
+}
+
+fn size(memory_mib: u64, cpu_millis: u64) -> Size {
+    Size {
+        memory_mib,
+        cpu_millis,
+    }
+}
+
+#[test]
+fn a_sandboxd_without_cpu_for_a_vms_request_gets_no_vm() {
+    let reserved = |reserved_cpu_millis| Inventory {
+        reserved_cpu_millis,
+        ..sandboxd("node-a", 1000, 0)
+    };
+    let daemons = HashMap::from([
+        ("a:7200".to_owned(), reserved(15800)),
+        ("b:7200".to_owned(), reserved(15750)),
+    ]);
+    assert_eq!(order(&daemons, None, size(384, 250)), ["b:7200"]);
 }
 
 #[test]
@@ -21,7 +40,7 @@ fn a_draining_sandboxd_gets_no_vm() {
         ("a:7200".to_owned(), draining),
         ("c:7200".to_owned(), sandboxd("node-c", 1000, 900)),
     ]);
-    assert_eq!(order(&daemons, Some("node-a"), 100), ["c:7200"]);
+    assert_eq!(order(&daemons, Some("node-a"), size(100, 0)), ["c:7200"]);
 }
 
 #[test]
@@ -30,7 +49,10 @@ fn the_actors_last_node_comes_first_when_it_has_room() {
         ("a:7200".to_owned(), sandboxd("node-a", 1000, 900)),
         ("b:7200".to_owned(), sandboxd("node-b", 1000, 0)),
     ]);
-    assert_eq!(order(&daemons, Some("node-a"), 100), ["a:7200", "b:7200"]);
+    assert_eq!(
+        order(&daemons, Some("node-a"), size(100, 0)),
+        ["a:7200", "b:7200"]
+    );
 }
 
 #[test]
@@ -40,7 +62,10 @@ fn full_daemons_are_skipped_and_the_emptiest_leads() {
         ("b:7200".to_owned(), sandboxd("node-b", 1000, 500)),
         ("c:7200".to_owned(), sandboxd("node-c", 1000, 100)),
     ]);
-    assert_eq!(order(&daemons, Some("node-a"), 384), ["c:7200", "b:7200"]);
+    assert_eq!(
+        order(&daemons, Some("node-a"), size(384, 0)),
+        ["c:7200", "b:7200"]
+    );
 }
 
 #[test]

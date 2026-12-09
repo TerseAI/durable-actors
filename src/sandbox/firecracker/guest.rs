@@ -112,11 +112,18 @@ fn mount_filesystems() -> Result<()> {
         ("proc", "/proc", "proc", None),
         ("sysfs", "/sys", "sysfs", None),
         ("devtmpfs", "/dev", "devtmpfs", None),
+        (
+            "devpts",
+            "/dev/pts",
+            "devpts",
+            Some("gid=5,mode=620,ptmxmode=666"),
+        ),
         ("cgroup2", CGROUPS, "cgroup2", None),
         ("tmpfs", "/tmp", "tmpfs", Some("mode=1777")),
         ("tmpfs", "/customer", "tmpfs", Some("mode=0755")),
         ("tmpfs", "/run", "tmpfs", Some("mode=0755")),
     ] {
+        fs::create_dir_all(target).with_context(|| format!("create {target}"))?;
         match mount(Some(source), target, Some(kind), MsFlags::empty(), data) {
             Ok(()) | Err(Errno::EBUSY) => {}
             Err(error) => return Err(error).with_context(|| format!("mount {target}")),

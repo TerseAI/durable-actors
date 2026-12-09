@@ -136,6 +136,25 @@ async fn postgres_registration_replaces_the_single_deployment_atomically() -> Re
     .await
 }
 
+#[test]
+fn a_deployments_sizes_are_the_default_then_each_other_one_its_actors_set() {
+    let options = |memory: u32| SandboxOptions {
+        memory_mib: Some(memory),
+        memory_limit_mib: Some(memory),
+        ..Default::default()
+    };
+    let mut deployment = spec("registry/runtime@sha256:abc");
+    deployment.sandboxes = [
+        ("Small".to_owned(), options(256)),
+        ("Large".to_owned(), options(1024)),
+        ("Larger".to_owned(), options(1024)),
+    ]
+    .into();
+    let sizes = deployment.actor_resources(&Default::default());
+    let memory: Vec<u32> = sizes.iter().map(|size| size.memory_mib).collect();
+    assert_eq!(memory, [256, 1024]);
+}
+
 fn spec(image: &str) -> HostLaunchSpec {
     HostLaunchSpec {
         image_policy: Default::default(),

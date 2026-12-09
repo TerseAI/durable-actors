@@ -22,6 +22,7 @@ mod placeholders;
 pub mod sandboxd;
 mod sandboxd_pods;
 mod size;
+pub(crate) mod sizes;
 
 use api::{CreateVm, Inventory};
 use caller_identity::Credentials;
@@ -85,20 +86,16 @@ impl Fleet {
         })
     }
 
-    async fn candidates(
-        self: &Arc<Self>,
-        node: Option<&str>,
-        memory_mib: u64,
-    ) -> Result<Vec<String>> {
+    async fn candidates(self: &Arc<Self>, node: Option<&str>, size: Size) -> Result<Vec<String>> {
         let surveyed = self.view.lock().unwrap().surveyed;
         let stale = surveyed.is_none_or(|surveyed| surveyed.elapsed() > SURVEY_INTERVAL);
-        let fits = self.fits(node, memory_mib);
+        let fits = self.fits(node, size);
         if !stale {
             return Ok(fits);
         }
         if fits.is_empty() {
             self.refresh(surveyed).await?;
-            return Ok(self.fits(node, memory_mib));
+            return Ok(self.fits(node, size));
         }
         let fleet = self.clone();
         tokio::spawn(async move {
@@ -109,8 +106,8 @@ impl Fleet {
         Ok(fits)
     }
 
-    fn fits(&self, node: Option<&str>, memory_mib: u64) -> Vec<String> {
-        order(&self.view.lock().unwrap().daemons, node, memory_mib)
+    fn fits(&self, node: Option<&str>, size: Size) -> Vec<String> {
+        order(&self.view.lock().unwrap().daemons, node, size)
     }
 
     async fn refresh(&self, seen: Option<Instant>) -> Result<()> {
@@ -146,12 +143,16 @@ impl Fleet {
             .collect())
     }
 
-    fn placed(&self, sandboxd: &str, memory_mib: u64, full: bool) {
+    fn placed(&self, sandboxd: &str, size: Size) {
         if let Some(inventory) = self.view.lock().unwrap().daemons.get_mut(sandboxd) {
-            inventory.used_mib = match full {
-                true => inventory.memory_mib,
-                false => inventory.used_mib + memory_mib,
-            };
+            inventory.used_mib += size.memory_mib;
+            inventory.reserved_cpu_millis += size.cpu_millis;
+        }
+    }
+
+    fn full(&self, sandboxd: &str) {
+        if let Some(inventory) = self.view.lock().unwrap().daemons.get_mut(sandboxd) {
+            inventory.used_mib = inventory.memory_mib;
         }
     }
 
@@ -237,7 +238,7 @@ impl SandboxCluster for Arc<Fleet> {
             .placement
             .as_ref()
             .context("Firecracker VMs start for one actor; set the spare pool's idle count to 0")?;
-        let memory_mib = u64::from(VmSize::of(&request.resources).memory_mib);
+        let size = Size::of(&request.resources);
         let vm = CreateVm {
             name: request.name.clone(),
             actor: placement.actor.clone(),
@@ -247,11 +248,8 @@ impl SandboxCluster for Arc<Fleet> {
         };
         let mut last =
             anyhow::Error::new(super::NoCapacity).context("no sandboxd has room for the VM");
-        for sandboxd in self
-            .candidates(placement.node.as_deref(), memory_mib)
-            .await?
-        {
-            self.placed(&sandboxd, memory_mib, false);
+        for sandboxd in self.candidates(placement.node.as_deref(), size).await? {
+            self.placed(&sandboxd, size);
             match self.create_on(&sandboxd, &vm).await {
                 Ok(spare) => {
                     return Ok(SpareHandle {
@@ -260,12 +258,12 @@ impl SandboxCluster for Arc<Fleet> {
                     });
                 }
                 Err(Placement::Full(error)) => {
-                    self.placed(&sandboxd, memory_mib, true);
+                    self.full(&sandboxd);
                     last = error;
                 }
                 Err(Placement::Unavailable(error)) => {
                     tracing::warn!(error = %format!("{error:#}"), sandboxd, "sandboxd did not start the VM");
-                    self.placed(&sandboxd, memory_mib, true);
+                    self.full(&sandboxd);
                     self.retire_attempt(sandboxd, vm.name.clone());
                     last = error;
                 }
@@ -277,6 +275,10 @@ impl SandboxCluster for Arc<Fleet> {
 
     fn starts_for_actors(&self) -> bool {
         true
+    }
+
+    fn prepare_sizes(&self, sizes: Vec<super::ResourceLimits>) {
+        self.prepare_sizes_everywhere(sizes);
     }
 
     fn retirement_proves_stop(&self) -> bool {
@@ -376,10 +378,25 @@ impl Fleet {
     }
 }
 
-fn order(daemons: &HashMap<String, Inventory>, node: Option<&str>, memory_mib: u64) -> Vec<String> {
+#[derive(Clone, Copy, Debug)]
+struct Size {
+    memory_mib: u64,
+    cpu_millis: u64,
+}
+
+impl Size {
+    fn of(resources: &super::ResourceLimits) -> Self {
+        Self {
+            memory_mib: u64::from(VmSize::of(resources).memory_mib),
+            cpu_millis: u64::from(resources.cpu_millis),
+        }
+    }
+}
+
+fn order(daemons: &HashMap<String, Inventory>, node: Option<&str>, size: Size) -> Vec<String> {
     let mut fits: Vec<(&String, &Inventory)> = daemons
         .iter()
-        .filter(|(_, inventory)| inventory.free_mib() >= memory_mib)
+        .filter(|(_, inventory)| inventory.fits(size.memory_mib, size.cpu_millis))
         .collect();
     fits.sort_by_key(|(sandboxd, inventory)| {
         (

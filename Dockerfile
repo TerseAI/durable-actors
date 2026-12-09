@@ -98,7 +98,10 @@ ENV DURABLE_ACTORS_PROCESS_ROLE=control_plane
 
 FROM typescript AS firecracker-guest
 USER root
-RUN mkdir /slot /scratch \
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl git procps \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir /slot /scratch \
     && useradd --uid 10001 --no-create-home --home-dir /tmp/home executor
 COPY --from=sdk-warmup /out/warmup /node_modules/durable-actors/warmup
 
@@ -117,6 +120,7 @@ RUN curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o /tmp/firecracker.
     && chmod 755 /firecracker /jailer
 COPY --from=firecracker-guest / /rootfs/
 RUN rm -f /rootfs/etc/resolv.conf && ln -s /tmp/resolv.conf /rootfs/etc/resolv.conf \
+    && printf '127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n' > /rootfs/etc/hosts \
     && mke2fs -q -t ext4 -L rootfs -d /rootfs /rootfs.ext4 "$(( $(du -sm /rootfs | cut -f1) * 3 / 2 + 64 ))M"
 
 FROM debian:bookworm-slim AS sandboxd

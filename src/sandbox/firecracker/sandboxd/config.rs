@@ -13,6 +13,7 @@ pub(super) struct SandboxdConfig {
     /// hard links and renames.
     pub directory: PathBuf,
     pub memory_mib: u64,
+    pub cpu_millis: u64,
     pub cells: u32,
     pub restore_concurrency: usize,
     pub standby_vmms: usize,
@@ -66,6 +67,10 @@ impl SandboxdConfig {
             pod_ip: var("SANDBOXD_POD_IP")?,
             directory: or("SANDBOXD_DIR", "/var/lib/sandboxd").into(),
             memory_mib: or("SANDBOXD_MEMORY_MIB", "16384").parse()?,
+            cpu_millis: match std::env::var("SANDBOXD_CPU_MILLIS") {
+                Ok(millis) => millis.parse()?,
+                Err(_) => u64::from(online_cpus()?) * 1000,
+            },
             cells: or("SANDBOXD_CELLS", "256").parse()?,
             restore_concurrency: or("SANDBOXD_RESTORE_CONCURRENCY", "128").parse()?,
             standby_vmms: or("SANDBOXD_STANDBY_VMMS", "16").parse()?,
@@ -139,5 +144,9 @@ impl SandboxdConfig {
 
 /// Firecracker runs at most 32 vCPUs in a VM.
 fn node_vcpus() -> Result<u32> {
-    Ok((std::thread::available_parallelism()?.get() as u32).min(32))
+    Ok(online_cpus()?.min(32))
+}
+
+fn online_cpus() -> Result<u32> {
+    Ok(std::thread::available_parallelism()?.get() as u32)
 }

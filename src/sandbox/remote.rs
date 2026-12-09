@@ -211,6 +211,10 @@ impl SandboxProvider for RemoteSandboxProvider {
         self.cluster.reap_finished().await
     }
 
+    fn prepare_sizes(&self, sizes: Vec<ResourceLimits>) {
+        self.cluster.prepare_sizes(sizes);
+    }
+
     fn prestart(&self, request: CreateSpareRequest, secret_refs: &[String]) {
         let Some(placement) = &request.placement else {
             return;
@@ -420,6 +424,7 @@ pub(super) trait SandboxCluster: Send + Sync {
     async fn create_spare(&self, request: &CreateSpareRequest) -> Result<SpareHandle>;
     /// Runs as `spare` is handed to an actor, without delaying the assignment.
     fn claimed(&self, _spare: &SpareHandle) {}
+    fn prepare_sizes(&self, _sizes: Vec<ResourceLimits>) {}
     fn starts_for_actors(&self) -> bool {
         false
     }

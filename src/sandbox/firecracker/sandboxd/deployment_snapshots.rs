@@ -341,10 +341,7 @@ async fn restore_and_snapshot(
     jail.seclude().await?;
     link_images(config, jail, code.disk).await?;
     let linked = size_snapshot.link(config, jail)?;
-    let limits = Limits {
-        cpu_millis: None,
-        memory_mib: size.memory_mib + 256,
-    };
+    let limits = Limits::idle(size.memory_mib + 256);
     let mut vmm = jail.spawn(&config.images, SNAPSHOT_CELL, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
     let _logs = AbortOnDropHandle::new(super::logs::relay_host_logs(jail, exit, None)?);

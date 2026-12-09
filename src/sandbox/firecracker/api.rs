@@ -21,8 +21,12 @@ pub(crate) struct CreateVm {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Inventory {
     pub node: String,
+    /// Changes when the sandboxd restarts, and with it the size snapshots it holds.
+    pub instance: String,
     pub memory_mib: u64,
     pub used_mib: u64,
+    pub cpu_millis: u64,
+    pub reserved_cpu_millis: u64,
     pub vms: Vec<String>,
     #[serde(default)]
     pub draining: bool,
@@ -31,10 +35,20 @@ pub(crate) struct Inventory {
 }
 
 impl Inventory {
+    pub fn fits(&self, memory_mib: u64, cpu_millis: u64) -> bool {
+        self.free_mib() >= memory_mib
+            && self.cpu_millis.saturating_sub(self.reserved_cpu_millis) >= cpu_millis
+    }
+
     pub fn free_mib(&self) -> u64 {
         match self.draining {
             true => 0,
             false => self.memory_mib.saturating_sub(self.used_mib),
         }
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct PrepareSizes {
+    pub resources: Vec<ResourceLimits>,
 }

@@ -55,6 +55,7 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
         pod_ip: "10.0.0.7".into(),
         directory: directory.into(),
         memory_mib: 16384,
+        cpu_millis: 16000,
         cells: 4,
         restore_concurrency: 1,
         standby_vmms: 0,
@@ -149,6 +150,32 @@ async fn a_draining_sandboxd_starts_no_vm_and_has_no_free_memory() -> Result<()>
         Some("the node is draining")
     );
     assert_eq!(vms.inventory().free_mib(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_reserves_its_vms_cpu_requests_until_they_stop() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let config = SandboxdConfig {
+        cpu_millis: 500,
+        ..config(directory.path())
+    };
+    let telemetry = Telemetry::connect(None, "node-a").await?;
+    let bases = ParkedBases::connect(None, directory.path().join("bases")).await?;
+    let vms = Vms::new(Arc::new(config), telemetry, bases);
+    let size = vms.size(&Default::default());
+    let first = vms
+        .reserve(&request("do-actor-one"), size)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    vms.reserve(&request("do-actor-two"), size)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let refused = vms.reserve(&request("do-actor-three"), size).err();
+    assert_eq!(
+        refused.map(|error| error.to_string()).as_deref(),
+        Some("the node's VM CPU is all reserved")
+    );
+    vms.abandon(first.id).await;
+    assert_eq!(vms.inventory().reserved_cpu_millis, 250);
     Ok(())
 }
 

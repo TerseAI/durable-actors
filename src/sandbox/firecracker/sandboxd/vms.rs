@@ -34,7 +34,7 @@ use crate::{
     bundle::ActorBundle,
     platform_events::sandboxes::KillReason,
     sandbox::{
-        SpareHandle,
+        ResourceLimits, SpareHandle,
         firecracker::{
             api::{CreateVm, Inventory},
             size::{VmSize, executor_memory_max_bytes},
@@ -55,10 +55,14 @@ const CODE_INSTALL_CHECKS: u32 = 60;
 const STOP_GRACE: Duration = Duration::from_secs(45);
 const KILL_WAIT: Duration = Duration::from_secs(5);
 const DRAIN_POLL: Duration = Duration::from_millis(250);
+/// Bounds the disk size snapshots take; later sizes are built as their first VM starts.
+const MAX_PREPARED_SIZES: usize = 32;
 
 pub(super) struct Vms {
     config: Arc<SandboxdConfig>,
-    memory: Arc<MemoryBudget>,
+    instance: String,
+    memory: Arc<Budget>,
+    cpu: Arc<Budget>,
     size_snapshots: Arc<SizeSnapshots>,
     code: DeploymentSnapshots,
     parked: ParkedDatabases,
@@ -94,7 +98,8 @@ struct StandbyVmm {
 struct Vm {
     id: u64,
     cell: u32,
-    _memory: MemoryLease,
+    _memory: Lease,
+    _cpu: Lease,
     actor: ActorKey,
     jail: Jail,
     vmm: Option<Vmm>,
@@ -136,10 +141,12 @@ impl Vms {
             BlankDisks::new(image, config.blank_disks(), config.standby_vmms)
         };
         let (disks, scratch) = (blank(SLOT_IMAGE), blank(SCRATCH_IMAGE));
-        let memory = MemoryBudget::new(config.memory_mib);
+        let memory = Budget::new(config.memory_mib);
         Arc::new(Self {
+            instance: uuid::Uuid::new_v4().to_string(),
             size_snapshots: Arc::new(SizeSnapshots::new(memory.clone())),
             memory,
+            cpu: Budget::new(config.cpu_millis),
             code: DeploymentSnapshots::new(config.size_snapshots().join("code")),
             parked: ParkedDatabases::new(
                 config.parked(),
@@ -177,15 +184,27 @@ impl Vms {
         Ok(())
     }
 
+    pub fn prepare_sizes(self: &Arc<Self>, resources: Vec<ResourceLimits>) {
+        let vms = self.clone();
+        tokio::spawn(async move {
+            for size in vms.sizes(&resources) {
+                vms.prepare_size(size).await;
+            }
+        });
+    }
+
     pub fn inventory(&self) -> Inventory {
         let state = self.state.lock().unwrap();
         Inventory {
             node: self.config.node.clone(),
+            instance: self.instance.clone(),
             memory_mib: self.config.memory_mib,
             used_mib: match self.disk_short() {
                 true => self.config.memory_mib,
-                false => self.memory.used_mib(),
+                false => self.memory.used(),
             },
+            cpu_millis: self.config.cpu_millis,
+            reserved_cpu_millis: self.cpu.used(),
             vms: state.vms.keys().cloned().collect(),
             draining: state.draining,
             stopping: state.stopping,
@@ -322,7 +341,7 @@ impl Vms {
 
     async fn emptied(&self, wait: Duration) -> bool {
         let emptied = tokio::time::timeout(wait, async {
-            while self.memory.used_mib() > 0 {
+            while self.memory.used() > 0 {
                 tokio::time::sleep(DRAIN_POLL).await;
             }
         });
@@ -333,8 +352,28 @@ impl Vms {
         emptied
     }
 
-    fn size(&self, resources: &crate::sandbox::ResourceLimits) -> VmSize {
+    fn size(&self, resources: &ResourceLimits) -> VmSize {
         VmSize::of(resources).uncapped(resources, self.config.uncapped_vcpus)
+    }
+
+    fn sizes(&self, resources: &[ResourceLimits]) -> Vec<VmSize> {
+        let mut sizes = Vec::new();
+        for size in resources.iter().map(|resources| self.size(resources)) {
+            if !sizes.contains(&size) {
+                sizes.push(size);
+            }
+        }
+        sizes
+    }
+
+    async fn prepare_size(&self, size: VmSize) {
+        if !self.size_snapshots.holds(size) && self.size_snapshots.count() >= MAX_PREPARED_SIZES {
+            return;
+        }
+        if let Err(error) = self.size_snapshots.get(&self.config, size).await {
+            tracing::warn!(event = "firecracker_size_snapshot_not_prepared", size = %size.key(),
+                error = %format!("{error:#}"), "size snapshot left to the size's first VM");
+        }
     }
 
     fn reserve(&self, request: &CreateVm, size: VmSize) -> Result<Reserved, CreateError> {
@@ -358,8 +397,14 @@ impl Vms {
         }
         let memory = self
             .memory
-            .take(size.memory_mib)
+            .take(u64::from(size.memory_mib))
             .ok_or(CreateError::Unavailable("the node's VM memory is full"))?;
+        let cpu = self
+            .cpu
+            .take(u64::from(request.resources.cpu_millis))
+            .ok_or(CreateError::Unavailable(
+                "the node's VM CPU is all reserved",
+            ))?;
         let standby = state.standby.pop_front();
         if standby.is_some() {
             self.standby_wanted.notify_one();
@@ -379,6 +424,7 @@ impl Vms {
                 id,
                 cell,
                 _memory: memory,
+                _cpu: cpu,
                 actor: request.actor.clone(),
                 jail: Jail::placeholder(&self.config.jails(), &jail_id(cell), cell),
                 vmm: None,
@@ -475,10 +521,7 @@ impl Vms {
         cell: u32,
         size: VmSize,
     ) -> Result<Child> {
-        let limits = Limits {
-            cpu_millis: request.resources.cpu_limit_millis,
-            memory_mib: size.memory_mib + VMM_OVERHEAD_MIB,
-        };
+        let limits = Limits::actor(&request.resources, size.memory_mib + VMM_OVERHEAD_MIB);
         match standby_vmm {
             Some(vmm) => {
                 jail.limit(&limits).await?;
@@ -531,10 +574,7 @@ impl Vms {
 
     async fn standby_vmm(&self, cell: u32) -> Result<StandbyVmm> {
         let jail = Jail::create(&self.config.jails(), &jail_id(cell), cell).await?;
-        let limits = Limits {
-            cpu_millis: None,
-            memory_mib: VMM_OVERHEAD_MIB,
-        };
+        let limits = Limits::idle(VMM_OVERHEAD_MIB);
         let vmm = jail.spawn(&self.config.images, cell, &limits).await?;
         Ok(StandbyVmm { cell, jail, vmm })
     }
@@ -913,47 +953,45 @@ impl State {
     }
 }
 
-/// The node's guest memory: VMs and snapshot builds hold a lease on their size until they end, so
-/// huge pages are never promised twice.
-pub(super) struct MemoryBudget {
-    limit_mib: u64,
-    used_mib: Mutex<u64>,
+/// VMs and snapshot builds hold a lease until they end, so nothing is promised twice.
+pub(super) struct Budget {
+    limit: u64,
+    used: Mutex<u64>,
 }
 
-pub(super) struct MemoryLease {
-    budget: Arc<MemoryBudget>,
-    mib: u64,
+pub(super) struct Lease {
+    budget: Arc<Budget>,
+    amount: u64,
 }
 
-impl MemoryBudget {
-    pub fn new(limit_mib: u64) -> Arc<Self> {
+impl Budget {
+    pub fn new(limit: u64) -> Arc<Self> {
         Arc::new(Self {
-            limit_mib,
-            used_mib: Mutex::new(0),
+            limit,
+            used: Mutex::new(0),
         })
     }
 
-    pub fn take(self: &Arc<Self>, mib: u32) -> Option<MemoryLease> {
-        let mib = u64::from(mib);
-        let mut used = self.used_mib.lock().unwrap();
-        if *used + mib > self.limit_mib {
+    pub fn take(self: &Arc<Self>, amount: u64) -> Option<Lease> {
+        let mut used = self.used.lock().unwrap();
+        if *used + amount > self.limit {
             return None;
         }
-        *used += mib;
-        Some(MemoryLease {
+        *used += amount;
+        Some(Lease {
             budget: self.clone(),
-            mib,
+            amount,
         })
     }
 
-    pub fn used_mib(&self) -> u64 {
-        *self.used_mib.lock().unwrap()
+    pub fn used(&self) -> u64 {
+        *self.used.lock().unwrap()
     }
 }
 
-impl Drop for MemoryLease {
+impl Drop for Lease {
     fn drop(&mut self) {
-        *self.budget.used_mib.lock().unwrap() -= self.mib;
+        *self.budget.used.lock().unwrap() -= self.amount;
     }
 }
 

@@ -18,7 +18,7 @@ use super::{
     config::SandboxdConfig,
     disks::{SCRATCH, SCRATCH_IMAGE, SLOT_IMAGE},
     jail::{Jail, Limits, publish},
-    vms::{MemoryBudget, MemoryLease},
+    vms::{Budget, Lease},
 };
 use crate::sandbox::firecracker::size::VmSize;
 
@@ -31,7 +31,7 @@ pub(super) struct SizeSnapshots {
     built: Mutex<HashMap<VmSize, Arc<OnceCell<PathBuf>>>>,
     /// Builds share network namespace 0, so they run one at a time.
     building: tokio::sync::Mutex<()>,
-    memory: Arc<MemoryBudget>,
+    memory: Arc<Budget>,
 }
 
 pub(super) struct SizeSnapshot {
@@ -71,7 +71,7 @@ impl SizeSnapshot {
 }
 
 impl SizeSnapshots {
-    pub fn new(memory: Arc<MemoryBudget>) -> Self {
+    pub fn new(memory: Arc<Budget>) -> Self {
         Self {
             built: Mutex::default(),
             building: tokio::sync::Mutex::new(()),
@@ -91,13 +91,23 @@ impl SizeSnapshots {
         Ok(SizeSnapshot::at(directory))
     }
 
+    pub fn holds(&self, size: VmSize) -> bool {
+        let built = self.built.lock().unwrap();
+        built.get(&size).is_some_and(|cell| cell.initialized())
+    }
+
+    pub fn count(&self) -> usize {
+        let built = self.built.lock().unwrap();
+        built.values().filter(|cell| cell.initialized()).count()
+    }
+
     pub async fn building(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.building.lock().await
     }
 
-    pub fn build_memory(&self, size: VmSize) -> Result<MemoryLease> {
+    pub fn build_memory(&self, size: VmSize) -> Result<Lease> {
         self.memory
-            .take(size.memory_mib)
+            .take(u64::from(size.memory_mib))
             .context("the node's VM memory is full")
     }
 }
@@ -123,10 +133,7 @@ async fn build(config: &SandboxdConfig, size: VmSize) -> Result<PathBuf> {
 
 async fn boot_and_snapshot(config: &SandboxdConfig, size: VmSize, jail: &Jail) -> Result<()> {
     link_images(config, jail, &code_disk::empty(config)).await?;
-    let limits = Limits {
-        cpu_millis: None,
-        memory_mib: size.memory_mib + 256,
-    };
+    let limits = Limits::idle(size.memory_mib + 256);
     let mut vmm = jail.spawn(&config.images, SNAPSHOT_CELL, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
     let _logs = AbortOnDropHandle::new(super::logs::relay_host_logs(jail, exit, None)?);

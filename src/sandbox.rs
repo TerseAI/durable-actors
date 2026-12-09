@@ -22,7 +22,7 @@ pub(crate) use local::LocalSandboxProvider;
 
 /// Kubernetes-style resources: `cpu_millis` and `memory_mib` are requests; an unset limit
 /// leaves that resource uncapped.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceLimits {
     pub cpu_millis: u32,
@@ -300,6 +300,7 @@ pub trait SandboxProvider: Send + Sync {
     }
 
     fn prestart(&self, _request: CreateSpareRequest, _secret_refs: &[String]) {}
+    fn prepare_sizes(&self, _sizes: Vec<ResourceLimits>) {}
     fn abandon_prestart(&self, _name: &str) {}
 
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle>;
