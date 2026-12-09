@@ -9,7 +9,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
-use super::{FirecrackerConfig, Fleet, api::PrepareSizes, caller_identity::Credentials};
+use super::{
+    FirecrackerConfig, Fleet, api::PrepareSizes, caller_identity::Credentials, size::VmSize,
+};
 use crate::sandbox::ResourceLimits;
 
 const MAX_SIZES_PER_DEPLOYMENT: usize = 8;
@@ -47,8 +49,8 @@ pub(crate) async fn run(
 }
 
 impl Fleet {
-    pub(super) fn prepare_sizes_everywhere(self: &Arc<Self>, mut sizes: Vec<ResourceLimits>) {
-        sizes.truncate(MAX_SIZES_PER_DEPLOYMENT);
+    pub(super) fn prepare_sizes_everywhere(self: &Arc<Self>, sizes: Vec<ResourceLimits>) {
+        let sizes = distinct(sizes);
         let fleet = self.clone();
         tokio::spawn(async move {
             let asked = async {
@@ -126,16 +128,31 @@ fn body(resources: Vec<ResourceLimits>) -> Result<Bytes> {
 }
 
 fn most_used(deployments: Vec<Vec<ResourceLimits>>) -> Vec<ResourceLimits> {
-    let mut uses: HashMap<ResourceLimits, usize> = HashMap::new();
-    for sizes in deployments {
-        for size in sizes.into_iter().take(MAX_SIZES_PER_DEPLOYMENT) {
-            *uses.entry(size).or_default() += 1;
-        }
+    let mut uses: HashMap<Snapshot, (usize, ResourceLimits)> = HashMap::new();
+    for size in deployments.into_iter().flat_map(distinct) {
+        uses.entry(snapshot(&size)).or_insert((0, size)).0 += 1;
     }
     let mut sizes: Vec<_> = uses.into_iter().collect();
-    sizes.sort_by(|(a, a_uses), (b, b_uses)| b_uses.cmp(a_uses).then_with(|| a.cmp(b)));
+    sizes.sort_by(|(a, (a_uses, _)), (b, (b_uses, _))| b_uses.cmp(a_uses).then_with(|| a.cmp(b)));
     sizes.truncate(MAX_SIZES_PER_SANDBOXD);
-    sizes.into_iter().map(|(size, _)| size).collect()
+    sizes.into_iter().map(|(_, (_, size))| size).collect()
+}
+
+fn distinct(sizes: Vec<ResourceLimits>) -> Vec<ResourceLimits> {
+    let mut seen = HashSet::new();
+    sizes
+        .into_iter()
+        .filter(|size| seen.insert(snapshot(size)))
+        .take(MAX_SIZES_PER_DEPLOYMENT)
+        .collect()
+}
+
+type Snapshot = (u32, Option<u32>);
+
+/// Without a CPU limit a VM gets the node's vCPUs, so only its memory picks its size snapshot.
+fn snapshot(size: &ResourceLimits) -> Snapshot {
+    let vm = VmSize::of(size);
+    (vm.memory_mib, size.cpu_limit_millis.map(|_| vm.vcpus))
 }
 
 #[cfg(test)]

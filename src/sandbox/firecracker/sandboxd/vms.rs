@@ -367,7 +367,7 @@ impl Vms {
     }
 
     async fn prepare_size(&self, size: VmSize) {
-        if !self.size_snapshots.holds(size) && self.size_snapshots.count() >= MAX_PREPARED_SIZES {
+        if !self.size_snapshots.claim(size, MAX_PREPARED_SIZES) {
             return;
         }
         if let Err(error) = self.size_snapshots.get(&self.config, size).await {

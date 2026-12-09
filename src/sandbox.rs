@@ -22,7 +22,7 @@ pub(crate) use local::LocalSandboxProvider;
 
 /// Kubernetes-style resources: `cpu_millis` and `memory_mib` are requests; an unset limit
 /// leaves that resource uncapped.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceLimits {
     pub cpu_millis: u32,

@@ -91,14 +91,14 @@ impl SizeSnapshots {
         Ok(SizeSnapshot::at(directory))
     }
 
-    pub fn holds(&self, size: VmSize) -> bool {
-        let built = self.built.lock().unwrap();
-        built.get(&size).is_some_and(|cell| cell.initialized())
-    }
-
-    pub fn count(&self) -> usize {
-        let built = self.built.lock().unwrap();
-        built.values().filter(|cell| cell.initialized()).count()
+    /// Counts sizes still being built, so concurrent requests can't pass `max`.
+    pub fn claim(&self, size: VmSize, max: usize) -> bool {
+        let mut built = self.built.lock().unwrap();
+        if !built.contains_key(&size) && built.len() >= max {
+            return false;
+        }
+        built.entry(size).or_default();
+        true
     }
 
     pub async fn building(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -277,3 +277,7 @@ async fn boot_args(config: &SandboxdConfig) -> Result<String> {
     }
     Ok(args)
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/size_snapshots.rs"]
+mod tests;
