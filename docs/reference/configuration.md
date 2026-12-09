@@ -263,8 +263,6 @@ The control plane reads a project's secrets from its store when an actor's host 
 
 With `sqlite` or `postgres`, `PUT /v1/projects/{project_id}/secrets` replaces a project's set and `DELETE` removes it, with the administrative secret. With `google-secret-manager`, each project's secret holds a JSON object of names to values, read with Application Default Credentials (`roles/secretmanager.secretAccessor`). A deployment's `secretRefs` is the revision of the project's secret set: change it after writing the secrets, and actors that start afterwards receive the new set. Resolved sets are cached for five minutes per project and revision, in Redis when `DURABLE_ACTORS_REDIS_URL` is set and in memory otherwise; local development reads its store at every start. A store that cannot be read fails the start with `503` `secrets_unavailable` and logs `secret_store_unavailable`; for five seconds, starts for that project and revision fail the same way without reading the store.
 
-With Firecracker, the pool manager reads the store too: it builds [deployment snapshots](#vm-sizes-and-snapshots) with a project's secrets, so give it the same store settings and key.
-
 Names starting with `DURABLE_ACTORS_`, `DURABLE_OBJECT_`, `MODAL_`, `LD_` or `DYLD_`, and `NODE_OPTIONS`, `NODE_PATH` and `PATH`, are reserved.
 
 ## Modal data plane
@@ -294,13 +292,11 @@ every other host.
 
 ## Firecracker data plane
 
-Set `DURABLE_ACTORS_SANDBOX_PROVIDER=firecracker` to run each actor in its own Firecracker microVM on GKE nodes with nested virtualization. Every node runs one sandboxd, a DaemonSet pod of the runtime image with `DURABLE_ACTORS_PROCESS_ROLE=sandboxd`, which starts, parks and stops the node's VMs. The control plane and the pool manager find sandboxd pods by listing them and call their API. A VM starts for one actor, so set `DURABLE_ACTORS_SPARE_IDLE=0`. `DURABLE_ACTORS_GKE_ZONE` or `DURABLE_ACTORS_GKE_ZONES` name where actors run.
+Set `DURABLE_ACTORS_SANDBOX_PROVIDER=firecracker` to run each actor in its own Firecracker microVM on GKE nodes with nested virtualization. A sandboxd pod on every node, a DaemonSet of the runtime image with `DURABLE_ACTORS_PROCESS_ROLE=sandboxd`, starts and stops the node's VMs.
 
 ```
-control plane, pool manager ── service-account token ──► sandboxd :7200 (one per node)
-                                                            │  jailer + Firecracker per VM
-                                       cell n: network namespace ── VM: host + executor
-                                       node ports 20000+2n (host API), 20001+2n (assignment)
+control plane, pool manager ── service-account token ──► sandboxd (one per node)
+                                                            └── one microVM per actor
 ```
 
 | Variable | Default | Description |
@@ -308,69 +304,14 @@ control plane, pool manager ── service-account token ──► sandboxd :720
 | `DURABLE_ACTORS_FIRECRACKER_NAMESPACE` | Required | Namespace of the sandboxd pods. |
 | `DURABLE_ACTORS_FIRECRACKER_SANDBOXD_SELECTOR` | Required | Label selector of the sandboxd pods. |
 | `DURABLE_ACTORS_FIRECRACKER_SANDBOXD_PORT` | `7200` | Port of sandboxd's API. |
-| `DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN_FILE` | Required | Projected service-account token for the audience `durable-actors-sandboxd`, sent to sandboxd as a bearer token. It is read for every call, so the kubelet's rotation applies. |
-| `DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_DEPLOYMENT` | Unset | Deployment with one placeholder pod per node, which the cluster autoscaler follows. The pool manager sets its replicas to size the node pool. Unset, the pool manager leaves the node pool's size alone. |
+| `DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN_FILE` | Required | Projected service-account token for the audience `durable-actors-sandboxd`, sent to sandboxd. |
+| `DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_DEPLOYMENT` | Unset | Deployment with one placeholder pod per node that the pool manager scales to size the node pool. Unset, the node pool's size is left alone. |
 | `DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_NAMESPACE` | sandboxd's namespace | Namespace of the placeholder Deployment. |
 | `DURABLE_ACTORS_FIRECRACKER_MIN_NODES` | `2` | Fewest nodes the pool manager sizes the pool to; 1–1000. |
 | `DURABLE_ACTORS_FIRECRACKER_MAX_NODES` | `24` | Most nodes the pool manager sizes the pool to; 1–1000 and at least the minimum. |
 
-### sandboxd authentication
-
-The control plane and the pool manager send their projected service-account token as a bearer token. sandboxd checks it with the Kubernetes TokenReview API for the audience `durable-actors-sandboxd`, keeps each verdict for 60 seconds, and admits only the account in `SANDBOXD_CONTROL_PLANE_SERVICE_ACCOUNT`; other callers get `401`. sandboxd's service account needs the `system:auth-delegator` role. Identity sources plug in behind the `Credentials` and `Verifier` traits; Kubernetes is the one provided.
-
-### VM sizes and snapshots
-
-A VM's size is its vCPUs and memory: the actor's memory limit plus 128 MiB for the guest, rounded up to 128 MiB, and its CPU limit rounded up to whole vCPUs, or `SANDBOXD_UNCAPPED_VCPUS` when the actor has no CPU limit. Every VM restores from a snapshot.
-
-- A **size snapshot** holds a booted guest with a warmed-up runtime and no actor code. sandboxd builds the default size's (`SANDBOXD_DEFAULT_RESOURCES`) before it serves, and every 15 seconds the pool manager sends every sandboxd the 32 sizes deployments use most, which it builds in the background. A VM of another size waits for its size snapshot's build.
-- A **deployment snapshot** is a size snapshot with a deployment's code imported, the project's secrets in the executor's environment. One is built for each deployment, VM size (up to eight per deployment) and secret revision (`secretRefs`) and stored in `SANDBOXD_SNAPSHOT_BUCKET`. Every 15 seconds the pool manager reconciles the bucket: one sandboxd deletes the snapshots no deployment wants and lists the missing ones, and the pool manager reads each missing snapshot's secrets and asks one sandboxd to build it, up to eight per pass. Code that fails to import, or draws randomness while it imports, gets no snapshot. Snapshots are shared only between nodes with the same runtime: Firecracker, guest kernel and image, guest settings and CPU model.
-
-A VM restores its deployment snapshot when its node has a copy. Otherwise it restores the size snapshot and imports its code once assigned, while sandboxd downloads the deployment snapshot in the background for the next start; no start waits for a download. A node keeps up to 20 GiB of deployment snapshots, removes the least recently used beyond that and any unused for six hours, and starts empty.
-
-Snapshot memory holds the project's secrets: give only sandboxd's identity access to the snapshot bucket, and add a lifecycle rule, since the reconcile rebuilds what it deletes. Randomness that actor code draws comes from the guest kernel, which reseeds when a VM is restored, so VMs restored from one snapshot never share random values.
-
-### Starting and stopping a VM
-
-The control plane claims the actor, then asks a sandboxd with room to start its VM. sandboxd reserves a cell, the VM's memory and its CPU request, takes a standby Firecracker process, attaches the actor's database disk (the disk parked on this node if the actor last ran here, otherwise a blank one), a scratch disk and the code disk, restores the snapshot and resumes it. The guest sets its clock, mounts the database disk and reports ready, and the control plane assigns the host its actor. With `SANDBOXD_HUGE_PAGES=1`, sandboxd copies snapshot memory into 2 MiB guest pages through userfaultfd, loading first the pages earlier restores of that snapshot touched.
-
-Each cell is a network namespace with one VM, jailed under a user of its own. VMs reach DNS (`SANDBOXD_GUEST_DNS`), the `SANDBOXD_EGRESS_ALLOW` destinations and the internet, but no private, link-local or metadata address, no other VM and not the node. A VM's database and scratch disks move 128 MiB/s and 32,000 requests/s after a 4 GiB burst; its network receives 128 MiB/s after 4 GiB and sends 64 MiB/s after 256 MiB.
-
-Inside the VM, the actor host owns the database disk at `/slot`. The executor that runs actor code runs as a user of its own that cannot gain privileges or read `/slot`, and writes only `/tmp`, which is VM memory, and `/scratch`, a 10 GiB disk erased when the VM stops, where programs may run. The executor runs within the actor's memory limit: when it exceeds the limit the kernel stops it, the call in flight fails with `out_of_memory`, and the next call starts the actor again from its saved state.
-
-When a VM stops after its guest unmounts the database disk, the disk stays parked on the node for `SANDBOXD_PARKED_RETENTION_SECONDS`, so the actor's next start there skips the restore from storage. A VM that is killed, for running out of memory or otherwise, or that is retired before it unmounts, parks nothing, and the actor's next start restores from storage. When a base is due, sandboxd uploads one from the parked disk to `SANDBOXD_BASE_BUCKET` with its own identity.
-
-### Capacity and placement
-
-A node takes VMs while their full memory sizes fit in `SANDBOXD_MEMORY_MIB`. An actor that sets `cpu` (cores) in `@Compute` reserves it: a node takes the VM only while reserved CPU fits in `SANDBOXD_CPU_MILLIS` (millicores), and a busy node shares its CPU in proportion to requests. Actors without a `cpu` request reserve none and get a default share of the CPU. A `cpuLimit` caps the VM's CPU time. The control plane prefers the node that holds the actor's parked disk. A node with less free disk than `SANDBOXD_MIN_FREE_DISK_SHARE` reports itself full. When no node has room, sandboxd answers `503` and the request retries every second until its deadline, then fails with `503` `unavailable`.
-
-With a placeholder Deployment, the pool manager doubles the serving nodes when VMs take three quarters of the nodes' memory or reserved CPU. When one node fewer would stay below 35% of both for 15 minutes, it drains the emptiest node and gives it up once its VMs are gone. A draining sandboxd takes no VMs, lets its VMs go idle for up to `SANDBOXD_DRAIN_SECONDS`, then stops them. sandboxd also drains when its pod stops, so give the pod a termination grace period longer than `SANDBOXD_DRAIN_SECONDS`.
-
-### sandboxd settings
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `SANDBOXD_CONTROL_PLANE_SERVICE_ACCOUNT` | Required | The one caller sandboxd admits, as a full Kubernetes username such as `system:serviceaccount:actors:control-plane`. |
-| `SANDBOXD_NODE`, `SANDBOXD_POD_IP` | Required | The node's name and the pod's address, where callers reach the node's VMs. |
-| `SANDBOXD_CONTROL_PLANE_URL` | Required | Control-plane origin that VMs' hosts call. |
-| `SANDBOXD_DIR` | `/var/lib/sandboxd` | Directory on the node's local SSD for snapshots, jails and parked disks, on one filesystem. |
-| `SANDBOXD_MEMORY_MIB` | `16384` | Memory the node's VMs add up to at most. With huge pages, set it to the huge-page pool. |
-| `SANDBOXD_CPU_MILLIS` | The node's CPUs × 1000 | CPU the node's reserved requests add up to at most. |
-| `SANDBOXD_UNCAPPED_VCPUS` | The node's CPUs, at most 32 | vCPUs of a VM whose actor has no CPU limit. |
-| `SANDBOXD_DEFAULT_RESOURCES` | `{"cpuMillis":250,"memoryMib":256,"memoryLimitMib":256}` | The default actor size as resource limits JSON; match the control plane's `DURABLE_ACTORS_HOST_*` size. |
-| `SANDBOXD_CELLS` | `256` | VMs the node runs at most. Cell `n` is reached on the node's ports `20000 + 2n` and `20001 + 2n`. |
-| `SANDBOXD_STANDBY_VMMS` | `16` | Firecracker processes kept started in free cells, so a start skips launching one. |
-| `SANDBOXD_RESTORE_CONCURRENCY` | `128` | VM starts the node runs at once. |
-| `SANDBOXD_HUGE_PAGES` | `0` | `1` backs guest memory with 2 MiB pages from the node's huge-page pool. |
-| `SANDBOXD_SNAPSHOT_BUCKET` | Unset | Bucket of shared deployment snapshots. Unset, VMs restore size snapshots and import their code. |
-| `SANDBOXD_BASE_BUCKET` | Unset | Bucket sandboxd uploads due bases to from parked disks, usually the archive bucket. Unset, Firecracker actors get no bases. |
-| `SANDBOXD_PARKED_RETENTION_SECONDS` | `259200` | How long a parked database disk stays on the node. |
-| `SANDBOXD_PARKED_DISK_SHARE` | `0.8` | Disk use above which parked disks are evicted, oldest first. |
-| `SANDBOXD_MIN_FREE_DISK_SHARE` | `0.1` | Free disk below which the node reports itself full. |
-| `SANDBOXD_DRAIN_SECONDS` | `900` | How long a draining node's VMs may stay before they are stopped. |
-| `SANDBOXD_READY_TIMEOUT_MS` | `60000` | How long a restored VM's guest waits for its host. |
-| `SANDBOXD_GUEST_DNS` | `169.254.169.254` | Resolver VMs use. |
-| `SANDBOXD_EGRESS_ALLOW` | Unset | Space-separated `ip:port` destinations VMs may reach although their addresses are private, such as the control plane's. |
-| `SANDBOXD_INGRESS_SOURCES` | Unset | Comma-separated CIDRs that may reach the cell ports besides the node. Unset, any address that reaches the node may. |
-| `SANDBOXD_OTLP_ENDPOINT` | Unset | Collector endpoint VMs' hosts export request spans and actor logs to. |
-| `SANDBOXD_CODE_CACHE_URL` | Unset | Cache on the node that VMs' hosts fetch actor code through. |
-| `SANDBOXD_PLATFORM_EVENTS_ENDPOINT` | Unset | Collector gRPC endpoint for sandboxd's platform events. With it, set `SANDBOXD_PLATFORM_METRICS_ENDPOINT` for VM usage and `SANDBOXD_PLATFORM_TOKEN_FILE` for the token sandboxd shows the collector. |
+- Set `DURABLE_ACTORS_SPARE_IDLE=0`: each VM starts for one actor. `DURABLE_ACTORS_GKE_ZONE` or `DURABLE_ACTORS_GKE_ZONES` name where actors run.
+- sandboxd admits only the control plane's service account, checked with the Kubernetes TokenReview API. Give sandboxd's service account the `system:auth-delegator` role.
+- Deployment snapshots hold the project's secrets. Only sandboxd's identity may access the snapshot bucket.
+- The pool manager builds deployment snapshots, so give it the same [secret store](#secrets) settings and key as the control plane.
+- sandboxd drains its VMs when its pod stops. Give the pod a termination grace period longer than the drain, 15 minutes by default.
