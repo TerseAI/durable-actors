@@ -28,21 +28,11 @@ pub(crate) struct Inventory {
     pub draining: bool,
     #[serde(default)]
     pub stopping: bool,
-    #[serde(default)]
-    pub disk_short: bool,
 }
 
 impl Inventory {
-    /// A node short of disk takes no VM, so all its memory counts as used.
-    pub fn load_mib(&self) -> u64 {
-        match self.disk_short {
-            true => self.memory_mib,
-            false => self.used_mib,
-        }
-    }
-
     pub fn free_mib(&self) -> u64 {
-        match self.draining || self.disk_short {
+        match self.draining {
             true => 0,
             false => self.memory_mib.saturating_sub(self.used_mib),
         }

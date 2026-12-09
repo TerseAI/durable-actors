@@ -11,7 +11,7 @@ mod server;
 mod slots;
 mod store;
 
-pub(crate) use bases::BaseUploads;
+pub(crate) use bases::upload as upload_base;
 pub(crate) use client::{NodeCacheClient, NodeCacheConnection};
 pub(crate) use restores::{SlotRestored, SlotStorage};
 pub(crate) use slots::{SlotFile, due_base};
@@ -36,13 +36,7 @@ pub async fn serve_node_cache(shutdown: impl Future<Output = ()> + Send + 'stati
     );
     // One client for the node's own base uploads and prepared downloads, with a transfer for each.
     let bucket = match &config.base_bucket {
-        Some(name) => Some(Arc::new(
-            crate::bucket::GcsBucket::for_restore(
-                name,
-                google_cloud_auth::credentials::Builder::default().build()?,
-            )
-            .await?,
-        ) as Arc<dyn crate::bucket::Bucket>),
+        Some(name) => Some(base_bucket(name).await?),
         None => None,
     };
     let slots = Arc::new(
@@ -215,9 +209,16 @@ fn verifier_config(get: &mut impl FnMut(&str) -> Option<String>) -> Result<keys:
     })
 }
 
-/// Actor state is keyed by a digest of the actor, so paths never carry customer names.
 const GUEST_CACHE: &str = "cache";
 
+pub(crate) async fn base_bucket(name: &str) -> Result<Arc<dyn crate::bucket::Bucket>> {
+    let credentials = google_cloud_auth::credentials::Builder::default().build()?;
+    Ok(Arc::new(
+        crate::bucket::GcsBucket::for_restore(name, credentials).await?,
+    ))
+}
+
+/// Actor state is keyed by a digest of the actor, so paths never carry customer names.
 pub(crate) fn actor_digest(actor: &crate::actor::ActorKey) -> String {
     use aws_lc_rs::digest::{SHA256, digest};
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

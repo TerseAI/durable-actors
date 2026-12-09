@@ -117,6 +117,25 @@ fn running(vms: &Arc<Vms>, name: &str) -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_sandboxd_short_of_disk_reports_itself_full() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let config = SandboxdConfig {
+        min_free_disk_share: 1.0,
+        ..config(directory.path())
+    };
+    let telemetry = Telemetry::connect(None, "node-a").await?;
+    let bases = ParkedBases::connect(None, directory.path().join("bases")).await?;
+    let vms = Vms::new(Arc::new(config), telemetry, bases);
+
+    assert_eq!(vms.inventory().free_mib(), 0);
+    assert!(
+        vms.reserve(&request("do-actor-one"), vms.size(&Default::default()))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_draining_sandboxd_starts_no_vm_and_has_no_free_memory() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let vms = vms(directory.path()).await?;

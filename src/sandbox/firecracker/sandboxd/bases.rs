@@ -1,71 +1,78 @@
-//! A VM's host only marks its base due when it parks; sandboxd uploads it from the parked disk.
-
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::{Result, ensure};
 use ext4_view::Ext4;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
+use tokio_util::task::TaskTracker;
 
 use crate::{
     actor::ActorKey,
-    bucket::{Bucket, GcsBucket},
-    node_cache::{BaseUploads, due_base},
+    bucket::Bucket,
+    node_cache::{base_bucket, due_base, upload_base},
     storage::SnapshotRef,
 };
 
 /// Above the 10 GB database cap.
 const MAX_BASE_BYTES: u64 = 12 << 30;
 const MAX_RECORD_BYTES: u64 = 64 << 10;
+const CONCURRENT_UPLOADS: usize = 4;
 
+#[derive(Clone)]
 pub(super) struct ParkedBases {
-    uploads: Option<BaseUploads>,
+    bucket: Option<Arc<dyn Bucket>>,
+    permits: Arc<Semaphore>,
     staging: PathBuf,
 }
 
 impl ParkedBases {
     pub async fn connect(bucket: Option<&str>, staging: PathBuf) -> Result<Self> {
-        let uploads = match bucket {
-            Some(name) => {
-                let credentials = google_cloud_auth::credentials::Builder::default().build()?;
-                let bucket = GcsBucket::for_restore(name, credentials).await?;
-                Some(BaseUploads::new(
-                    Some(Arc::new(bucket) as Arc<dyn Bucket>),
-                    staging.clone(),
-                ))
-            }
+        let bucket = match bucket {
+            Some(name) => Some(base_bucket(name).await?),
             None => None,
         };
-        Ok(Self { uploads, staging })
+        Ok(Self {
+            bucket,
+            permits: Arc::new(Semaphore::new(CONCURRENT_UPLOADS)),
+            staging,
+        })
     }
 
-    /// The copy is made before the actor's next VM can take the disk; the upload runs after.
-    pub async fn upload(&self, actor: &ActorKey, disk: PathBuf) {
-        let Some(uploads) = &self.uploads else {
+    pub fn upload(
+        &self,
+        tasks: &TaskTracker,
+        actor: ActorKey,
+        disk: PathBuf,
+        held: OwnedMutexGuard<()>,
+    ) {
+        let Some(bucket) = self.bucket.clone() else {
             return;
         };
-        // A permit bounds the copies on disk; without one, this base waits for the actor's next park.
-        let Some(permit) = uploads.try_permit() else {
+        // Bounds staged copies; a skipped base stays due.
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
             tracing::info!(event = "sqlite_base_skipped", "every base upload is in use");
             return;
         };
-        let (owner, staging) = (actor.clone(), self.staging.clone());
-        let copied = tokio::task::spawn_blocking(move || copy_out(&owner, &disk, &staging)).await;
-        match copied
-            .map_err(anyhow::Error::from)
-            .and_then(|copied| copied)
-        {
-            Ok(Some((copy, snapshot, txid))) => {
-                uploads
-                    .start_staged(actor, (copy, permit), snapshot, txid)
-                    .await
+        let staging = self.staging.clone();
+        tasks.spawn(async move {
+            // Runs under the actor's lock: the next VM writes this disk.
+            let copied =
+                tokio::task::spawn_blocking(move || copy_out(&actor, &disk, &staging)).await;
+            drop(held);
+            match copied.map_err(anyhow::Error::from).and_then(|copied| copied) {
+                Ok(Some((copy, snapshot, txid))) => {
+                    upload_base(bucket.as_ref(), &copy, &snapshot, txid).await
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(event = "sqlite_base_upload_failed", error = %format!("{error:#}"));
+                }
             }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(event = "sqlite_base_upload_failed", error = %format!("{error:#}"));
-            }
-        }
+            drop(permit);
+        });
     }
 }
 
@@ -85,7 +92,10 @@ fn copy_out(
     );
     std::fs::create_dir_all(staging)?;
     let mut copy = tempfile::NamedTempFile::new_in(staging)?;
-    std::io::copy(&mut source, copy.as_file_mut())?;
+    let mut writer = std::io::BufWriter::with_capacity(1 << 20, copy.as_file_mut());
+    std::io::copy(&mut source, &mut writer)?;
+    writer.flush()?;
+    drop(writer);
     Ok(Some((copy.into_temp_path(), snapshot, txid)))
 }
 

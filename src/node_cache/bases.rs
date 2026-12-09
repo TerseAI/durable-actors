@@ -17,7 +17,7 @@ const CONCURRENT_UPLOADS: usize = 4;
 /// Each upload reads its own copy, made once it has an upload permit so waiting uploads hold no
 /// disk. A host can take its file back once the copy is made without stopping the upload: an
 /// actor that wakes more often than its base takes to upload would otherwise never get one.
-pub(crate) struct BaseUploads {
+pub(super) struct BaseUploads {
     bucket: Option<Arc<dyn Bucket>>,
     staging: PathBuf,
     running: tokio::sync::Mutex<HashMap<String, Upload>>,
@@ -30,7 +30,7 @@ struct Upload {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Stage {
+pub(super) enum Stage {
     Waiting,
     Copying,
     Copied,
@@ -50,34 +50,6 @@ impl BaseUploads {
     /// Uploads the database parked at `path` as the actor's base at `snapshot`, unless an earlier
     /// base of the actor's is still uploading from its copy.
     pub async fn start(&self, actor: &ActorKey, path: PathBuf, snapshot: SnapshotRef, txid: u64) {
-        // Opened while the park holds the file, so a host taking it back mid-copy can't move it first.
-        match parked_file(&path) {
-            Ok(source) => {
-                self.queue(actor, Source::Parked(source), snapshot, txid)
-                    .await
-            }
-            Err(error) => {
-                tracing::warn!(event = "sqlite_base_upload_failed", error = %format!("{error:#}"));
-            }
-        }
-    }
-
-    pub fn try_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.permits.clone().try_acquire_owned().ok()
-    }
-
-    pub async fn start_staged(
-        &self,
-        actor: &ActorKey,
-        (copy, permit): (tempfile::TempPath, tokio::sync::OwnedSemaphorePermit),
-        snapshot: SnapshotRef,
-        txid: u64,
-    ) {
-        self.queue(actor, Source::Staged(copy, permit), snapshot, txid)
-            .await
-    }
-
-    async fn queue(&self, actor: &ActorKey, source: Source, snapshot: SnapshotRef, txid: u64) {
         let Some(bucket) = self.bucket.clone() else {
             tracing::warn!(event = "sqlite_base_skipped", "no base bucket configured");
             return;
@@ -95,19 +67,22 @@ impl BaseUploads {
             );
             return;
         }
+        // Opened while the park holds the file, so a host taking it back mid-copy can't move it first.
+        let source = match parked_file(&path) {
+            Ok(source) => source,
+            Err(error) => {
+                tracing::warn!(event = "sqlite_base_upload_failed", error = %format!("{error:#}"));
+                return;
+            }
+        };
         let (stage, watching) = tokio::sync::watch::channel(Stage::Waiting);
         let (staging, permits) = (self.staging.clone(), self.permits.clone());
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
-            let (copy, _permit) = match source {
-                Source::Parked(source) => {
-                    let Ok(permit) = permits.acquire_owned().await else {
-                        return;
-                    };
-                    stage.send_replace(Stage::Copying);
-                    (copy(source, &staging).await, permit)
-                }
-                Source::Staged(copy, permit) => (Ok(copy), permit),
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return;
             };
+            stage.send_replace(Stage::Copying);
+            let copy = copy(source, &staging).await;
             stage.send_replace(Stage::Copied);
             match copy {
                 Ok(copy) => upload(bucket.as_ref(), &copy, &snapshot, txid).await,
@@ -142,11 +117,6 @@ impl BaseUploads {
     }
 }
 
-enum Source {
-    Parked(std::fs::File),
-    Staged(tempfile::TempPath, tokio::sync::OwnedSemaphorePermit),
-}
-
 /// The parked database, opened only as a regular file: a host may have left a symlink there.
 fn parked_file(path: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -173,7 +143,7 @@ async fn copy(mut source: std::fs::File, staging: &Path) -> Result<tempfile::Tem
     .await?
 }
 
-async fn upload(bucket: &dyn Bucket, copy: &Path, snapshot: &SnapshotRef, txid: u64) {
+pub(crate) async fn upload(bucket: &dyn Bucket, copy: &Path, snapshot: &SnapshotRef, txid: u64) {
     let started = Instant::now();
     let (uploaded, resources) = crate::process_usage::measure(crate::bucket::upload_sqlite_base(
         bucket, snapshot, txid, copy,
