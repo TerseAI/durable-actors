@@ -379,6 +379,7 @@ fn spare_request(request: &EnsureHostRequest) -> CreateSpareRequest {
             node: request.preferred_node.clone(),
             code: request.code_snapshot.clone(),
             secrets: CustomerSecrets::default(),
+            secret_refs: request.secret_refs.clone(),
         }),
     }
 }

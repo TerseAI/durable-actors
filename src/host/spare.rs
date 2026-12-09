@@ -72,7 +72,9 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     tokio::fs::write(&ready, b"ready\n").await?;
     tokio::pin!(shutdown);
     let assigned = {
-        let reconnecting = reconnect(node_cache.as_ref());
+        // A deployment snapshot may carry another node's code cache address.
+        let code_cache = node_cache.as_ref().filter(|_| prepared.is_none());
+        let reconnecting = reconnect(node_cache.as_ref(), code_cache);
         tokio::pin!(reconnecting);
         let assigned = loop {
             tokio::select! {
@@ -212,6 +214,7 @@ async fn warm_executor(
 
 async fn reconnect(
     node_cache: Option<&crate::node_cache::NodeCacheConnection>,
+    code_cache: Option<&crate::node_cache::NodeCacheConnection>,
 ) -> Result<Connections> {
     let resumed = std::time::Instant::now();
     let ms = |since: std::time::Instant| since.elapsed().as_secs_f64() * 1000.0;
@@ -223,7 +226,7 @@ async fn reconnect(
         },
         async {
             let code = async {
-                if let Some(cache) = node_cache {
+                if let Some(cache) = code_cache {
                     cache.preconnect_code().await;
                 }
             };

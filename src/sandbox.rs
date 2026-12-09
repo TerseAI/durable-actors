@@ -113,6 +113,7 @@ pub struct SparePlacement {
     pub node: Option<String>,
     pub code: Option<String>,
     pub(crate) secrets: secrets::CustomerSecrets,
+    pub secret_refs: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

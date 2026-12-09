@@ -287,6 +287,27 @@ impl Bucket for GcsBucket {
         }
     }
 
+    async fn delete(&self, key: &str) -> Result<()> {
+        match self
+            .clients
+            .control
+            .delete_object()
+            .set_bucket(&self.bucket)
+            .set_object(key)
+            .send()
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error)
+                if error.http_status_code() == Some(404)
+                    || error.status().is_some_and(|s| s.code.name() == "NOT_FOUND") =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         let mut keys = Vec::new();
         let mut token = String::new();

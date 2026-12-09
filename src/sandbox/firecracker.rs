@@ -21,6 +21,7 @@ pub mod guest;
 mod placeholders;
 pub mod sandboxd;
 mod sandboxd_pods;
+pub(crate) mod shared_snapshots;
 mod size;
 pub(crate) mod sizes;
 
@@ -245,6 +246,7 @@ impl SandboxCluster for Arc<Fleet> {
             reserve_cpu: placement.reserve_cpu,
             code: placement.code.clone(),
             secrets: placement.secrets.clone(),
+            secret_refs: placement.secret_refs.clone(),
         };
         let size = Size::of(&vm);
         let mut last =

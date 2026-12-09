@@ -81,6 +81,7 @@ fn a_vm_request_carries_a_projects_secrets_and_does_not_show_their_values() -> R
         reserve_cpu: false,
         code: None,
         secrets: Default::default(),
+        secret_refs: Vec::new(),
     };
     assert!(serde_json::to_value(&request)?.get("secrets").is_none());
 

@@ -121,12 +121,6 @@ impl ActorBundle {
         URL_SAFE_NO_PAD.encode(hash.finish().as_ref())
     }
 
-    pub fn key_in(&self, project_id: &str) -> String {
-        let mut hash = Digest::new(&SHA256);
-        hash.update(format!("{project_id}\0{}", self.key()).as_bytes());
-        URL_SAFE_NO_PAD.encode(hash.finish().as_ref())
-    }
-
     pub async fn installed_in(&self, root: &Path) -> bool {
         tokio::fs::read_to_string(root.join(MARKER))
             .await

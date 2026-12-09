@@ -8,9 +8,13 @@ use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    FirecrackerConfig, Fleet, api::PrepareSizes, caller_identity::Credentials, size::VmSize,
+    FirecrackerConfig, Fleet, api::PrepareSizes, caller_identity::Credentials, shared_snapshots,
+    size::VmSize,
 };
-use crate::{control_plane::admin::AdminRegistry, sandbox::ResourceLimits};
+use crate::{
+    control_plane::admin::{AdminRegistry, HostLaunchSpec},
+    sandbox::{ResourceLimits, secrets::SecretResolver},
+};
 
 const MAX_SIZES: usize = 32;
 const INTERVAL: Duration = Duration::from_secs(15);
@@ -20,6 +24,7 @@ pub(crate) async fn run(
     credentials: Arc<dyn Credentials>,
     registry: Arc<dyn AdminRegistry>,
     defaults: ResourceLimits,
+    secrets: Arc<dyn SecretResolver>,
     stop: CancellationToken,
 ) {
     let fleet = match Fleet::new(config, credentials).await {
@@ -34,18 +39,28 @@ pub(crate) async fn run(
             () = stop.cancelled() => return,
             _ = interval.tick() => {}
         }
-        if let Err(error) = prepare(&fleet, registry.as_ref(), &defaults).await {
+        let deployments = match registry.launch_specs().await {
+            Ok(deployments) => deployments,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "deployments not read");
+                continue;
+            }
+        };
+        if let Err(error) = prepare(&fleet, &deployments, &defaults).await {
             tracing::warn!(error = %format!("{error:#}"), "Firecracker sizes not prepared");
+        }
+        let shared = shared_snapshots::reconcile(&fleet, &deployments, &defaults, secrets.as_ref());
+        if let Err(error) = shared.await {
+            tracing::warn!(error = %format!("{error:#}"), "deployment snapshots not reconciled");
         }
     }
 }
 
 async fn prepare(
     fleet: &Fleet,
-    registry: &dyn AdminRegistry,
+    deployments: &[HostLaunchSpec],
     defaults: &ResourceLimits,
 ) -> Result<()> {
-    let deployments = registry.launch_specs().await?;
     let sizes = deployments
         .iter()
         .map(|spec| spec.actor_resources(defaults))

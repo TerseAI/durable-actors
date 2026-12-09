@@ -67,6 +67,7 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
         parked_disk_share: 0.8,
         min_free_disk_share: 0.0,
         base_bucket: None,
+        snapshot_bucket: None,
         default_resources: Default::default(),
         images: Images {
             firecracker: "firecracker".into(),
@@ -98,13 +99,19 @@ fn request(name: &str) -> CreateVm {
         reserve_cpu: false,
         code: None,
         secrets: Default::default(),
+        secret_refs: Vec::new(),
     }
 }
 
 async fn vms(directory: &std::path::Path) -> Result<Arc<Vms>> {
     let telemetry = Telemetry::connect(None, "node-a").await?;
     let bases = ParkedBases::connect(None, directory.join("bases")).await?;
-    Ok(Vms::new(Arc::new(config(directory)), telemetry, bases))
+    Ok(Vms::new(
+        Arc::new(config(directory)),
+        telemetry,
+        bases,
+        None,
+    ))
 }
 
 fn running(vms: &Arc<Vms>, name: &str) -> Result<()> {
@@ -127,7 +134,7 @@ async fn a_sandboxd_short_of_disk_reports_itself_full() -> Result<()> {
     };
     let telemetry = Telemetry::connect(None, "node-a").await?;
     let bases = ParkedBases::connect(None, directory.path().join("bases")).await?;
-    let vms = Vms::new(Arc::new(config), telemetry, bases);
+    let vms = Vms::new(Arc::new(config), telemetry, bases, None);
 
     assert_eq!(vms.inventory().free_mib(), 0);
     assert!(
@@ -161,7 +168,7 @@ async fn reserving(directory: &std::path::Path, cpu_millis: u64) -> Result<Arc<V
     };
     let telemetry = Telemetry::connect(None, "node-a").await?;
     let bases = ParkedBases::connect(None, directory.join("bases")).await?;
-    Ok(Vms::new(Arc::new(config), telemetry, bases))
+    Ok(Vms::new(Arc::new(config), telemetry, bases, None))
 }
 
 fn explicit(name: &str) -> CreateVm {
@@ -227,5 +234,61 @@ async fn a_vm_whose_host_was_asked_to_stop_is_killed_once_its_grace_is_over() ->
     signals.reaped.cancelled().await;
 
     assert!(started.elapsed() >= STOP_GRACE);
+    Ok(())
+}
+
+#[test]
+fn a_reconcile_names_each_missing_snapshot_once() {
+    let prefixes: Vec<String> = ["a", "b", "a", "c"].map(String::from).into();
+    let present = HashSet::from(["b".to_owned()]);
+    assert_eq!(missing(&prefixes, &present), [0, 3]);
+}
+
+/// A bucket whose reads never finish, counting them.
+struct Unanswered(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl crate::bucket::Bucket for Unanswered {
+    async fn get(&self, _: &str) -> Result<Option<crate::bucket::BucketObject>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::pending().await
+    }
+    async fn range(&self, _: &str, _: u64, _: u64) -> Result<Option<crate::bucket::BucketObject>> {
+        Ok(None)
+    }
+    async fn compare_and_swap(
+        &self,
+        _: &str,
+        _: Option<i64>,
+        _: crate::payload::Payload,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    async fn list(&self, _: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_start_asks_for_its_deployment_snapshot_once_without_waiting_for_it() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let telemetry = Telemetry::connect(None, "node-a").await?;
+    let bases = ParkedBases::connect(None, directory.path().join("bases")).await?;
+    let bucket = Arc::new(Unanswered(Default::default()));
+    let store = SnapshotStore::new(bucket.clone(), "runtime".into());
+    let config = Arc::new(config(directory.path()));
+    let vms = Vms::new(config, telemetry, bases, Some(store));
+    let size = vms.size(&Default::default());
+
+    vms.fetch(size, "key");
+    vms.fetch(size, "key");
+    while bucket.0.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(bucket.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     Ok(())
 }

@@ -17,6 +17,28 @@ pub(crate) struct CreateVm {
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "CustomerSecrets::is_empty")]
     pub secrets: CustomerSecrets,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_refs: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BuildSnapshot {
+    pub project_id: String,
+    pub code: String,
+    pub secret_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "CustomerSecrets::is_empty")]
+    pub secrets: CustomerSecrets,
+    pub resources: ResourceLimits,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WantedSnapshot {
+    pub project_id: String,
+    pub bundle_key: String,
+    pub secret_refs: Vec<String>,
+    pub resources: ResourceLimits,
 }
 
 impl CreateVm {

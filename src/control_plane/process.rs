@@ -737,11 +737,15 @@ pub async fn serve_pool_manager(
         .context("bind durable-actors pool manager")?;
     let housekeeping = tokio::spawn(pool.run(registry.clone(), stop.clone()));
     if let SandboxBackend::Firecracker(firecracker) = &config.sandbox_provider.backend {
+        // Deployment snapshots are built with the project's secrets.
+        let (secrets, _) =
+            customer_secrets(&config.secrets, &config.secret_key_file, &database, None).await?;
         tokio::spawn(crate::sandbox::firecracker::sizes::run(
             firecracker.clone(),
             sandboxd_credentials(firecracker),
             registry,
             config.sandbox_provider.default_resources.clone(),
+            secrets,
             stop.clone(),
         ));
         tokio::spawn(crate::sandbox::firecracker::capacity::run(

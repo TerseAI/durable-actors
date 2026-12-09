@@ -11,7 +11,7 @@ use axum::{
 };
 
 use super::{
-    api::{CreateVm, Inventory, PrepareSizes},
+    api::{BuildSnapshot, CreateVm, Inventory, PrepareSizes, WantedSnapshot},
     caller_identity::{Cached, Verifier, kubernetes::TokenReviews},
 };
 use crate::sandbox::SpareHandle;
@@ -26,6 +26,7 @@ mod logs;
 mod page_faults;
 mod parked;
 mod size_snapshots;
+mod snapshot_store;
 mod telemetry;
 mod vms;
 
@@ -42,7 +43,12 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
     let telemetry = telemetry::Telemetry::connect(config.telemetry.as_ref(), &config.node).await?;
     let bases =
         bases::ParkedBases::connect(config.base_bucket.as_deref(), config.base_staging()).await?;
-    let vms = Vms::new(config.clone(), telemetry, bases);
+    let vms = Vms::new(
+        config.clone(),
+        telemetry,
+        bases,
+        snapshot_store(&config).await?,
+    );
     vms.prepare().await?;
     tokio::spawn(vms.clone().maintain());
     tokio::spawn(vms.clone().keep_vmms_warm());
@@ -54,6 +60,8 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/vms/{name}", delete(retire))
         .route("/drain", post(drain))
         .route("/size_snapshots", post(prepare_sizes))
+        .route("/deployment_snapshots", post(build_snapshot))
+        .route("/deployment_snapshots/reconcile", post(reconcile_snapshots))
         .layer(middleware::from_fn_with_state(verifier, authorize))
         .with_state(vms.clone());
     axum::serve(listener, routes)
@@ -92,6 +100,21 @@ async fn prepare_node(config: &SandboxdConfig) -> Result<()> {
         }
     }
     copy_images(config).await
+}
+
+async fn snapshot_store(
+    config: &Arc<SandboxdConfig>,
+) -> Result<Option<snapshot_store::SnapshotStore>> {
+    let Some(bucket) = &config.snapshot_bucket else {
+        return Ok(None);
+    };
+    let digested = config.clone();
+    let runtime =
+        tokio::task::spawn_blocking(move || snapshot_store::runtime_digest(&digested)).await??;
+    tracing::info!(runtime = %runtime, "deployment snapshots shared through {bucket}");
+    Ok(Some(
+        snapshot_store::SnapshotStore::connect(bucket, runtime).await?,
+    ))
 }
 
 async fn copy_images(config: &SandboxdConfig) -> Result<()> {
@@ -196,6 +219,24 @@ async fn prepare_sizes(
 ) -> StatusCode {
     vms.prepare_sizes(request.resources);
     StatusCode::ACCEPTED
+}
+
+async fn build_snapshot(
+    State(vms): State<Arc<Vms>>,
+    Json(request): Json<BuildSnapshot>,
+) -> StatusCode {
+    vms.build_deployment_snapshot(request);
+    StatusCode::ACCEPTED
+}
+
+async fn reconcile_snapshots(
+    State(vms): State<Arc<Vms>>,
+    Json(wanted): Json<Vec<WantedSnapshot>>,
+) -> Result<Json<Vec<usize>>, (StatusCode, String)> {
+    vms.reconcile(wanted)
+        .await
+        .map(Json)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))
 }
 
 /// VM names become jail directories and cgroups, so they stay plain.
