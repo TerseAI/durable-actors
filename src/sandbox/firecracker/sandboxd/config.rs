@@ -22,9 +22,8 @@ pub(super) struct SandboxdConfig {
     pub drain_deadline: Duration,
     pub parked_retention: Duration,
     pub parked_disk_share: f64,
-    /// No VM starts while less of the disk is free: running VMs' disks fill only as they write.
+    /// Sparse VM disks grow as guests write.
     pub min_free_disk_share: f64,
-    /// The archive bucket bases are uploaded to from parked disks; none uploads no base.
     pub base_bucket: Option<String>,
     pub default_resources: ResourceLimits,
     pub images: Images,

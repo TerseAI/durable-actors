@@ -65,7 +65,6 @@ const OPEN_FILES: u64 = 65_536;
 pub fn run() -> Result<()> {
     mount_filesystems()?;
     open_missing_stdio();
-    protect_shared_tmp()?;
     nix::sys::resource::setrlimit(
         nix::sys::resource::Resource::RLIMIT_NOFILE,
         OPEN_FILES,
@@ -106,19 +105,6 @@ fn open_missing_stdio() {
             }
         }
     }
-}
-
-/// Links and files the executor leaves in `/tmp` must not redirect root's or the host's writes.
-fn protect_shared_tmp() -> Result<()> {
-    for (setting, value) in [
-        ("protected_symlinks", "1"),
-        ("protected_hardlinks", "1"),
-        ("protected_regular", "2"),
-    ] {
-        fs::write(format!("/proc/sys/fs/{setting}"), value)
-            .with_context(|| format!("set fs.{setting}"))?;
-    }
-    Ok(())
 }
 
 fn mount_filesystems() -> Result<()> {
@@ -597,7 +583,11 @@ fn mount_slot() -> Result<()> {
         None::<&str>,
     )
     .context("mount /slot")?;
-    fs::create_dir_all("/slot/active")?;
+    // An earlier VM's host may have left them unparked.
+    for directory in ["/slot/active", "/slot/spool"] {
+        let _ = fs::remove_dir_all(directory);
+        fs::create_dir(directory)?;
+    }
     fs::set_permissions("/slot", fs::Permissions::from_mode(0o700)).context("close /slot")
 }
 

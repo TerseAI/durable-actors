@@ -96,10 +96,7 @@ impl ParkedDatabases {
     }
 
     fn path(&self, actor: &ActorKey) -> PathBuf {
-        use aws_lc_rs::digest::{SHA256, digest};
-        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-        self.directory
-            .join(URL_SAFE_NO_PAD.encode(digest(&SHA256, actor.storage_key().as_str().as_bytes())))
+        self.directory.join(crate::node_cache::actor_digest(actor))
     }
 }
 

@@ -24,7 +24,6 @@ use super::{
     actor_host::{ActorPhase, ActorStatus},
     config::{ActorHostConfig, ExecutorConfig, HostNetwork, InvocationAuth, LeaseTiming},
     executor_cgroup::ExecutorCgroup,
-    executor_user::ExecutorUser,
     out_of_memory::MemoryWatchedExecutor,
     telemetry::HostTelemetry,
 };
@@ -682,15 +681,29 @@ pub(super) fn spawn_executor_process(
 ) -> Result<tokio::process::Child> {
     let socket = listener.socket_path().display().to_string();
     let mut command = executor_command(generic, &socket, runtime);
-    if let Some(user) = ExecutorUser::from_env()? {
-        user.run(&mut command, listener.socket_path())?;
-    }
+    run_as_executor_user(&mut command, listener.socket_path())?;
     // Bun cannot open a socket that its thread can block on, so it inherits its database channel.
     // A Python worker process connects its own.
     if runtime != ActorRuntime::Python {
         listener.inherit_database_channel(&mut command)?;
     }
     command.spawn().context("start actor executor")
+}
+
+/// Leaving root drops all capabilities; `no_new_privs` stops setuid programs regaining them.
+fn run_as_executor_user(command: &mut Command, socket: &std::path::Path) -> Result<()> {
+    let Ok(uid) = std::env::var("DURABLE_ACTORS_EXECUTOR_UID") else {
+        return Ok(());
+    };
+    let uid: u32 = uid.parse().context("DURABLE_ACTORS_EXECUTOR_UID")?;
+    anyhow::ensure!(uid != 0, "the executor cannot run as root");
+    std::fs::set_permissions(socket, std::os::unix::fs::PermissionsExt::from_mode(0o666))?;
+    command.uid(uid).gid(uid);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        command.pre_exec(|| Ok(nix::sys::prctl::set_no_new_privs()?));
+    }
+    Ok(())
 }
 
 fn executor_command(generic: bool, socket: &str, runtime: ActorRuntime) -> Command {

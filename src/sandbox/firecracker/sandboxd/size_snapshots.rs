@@ -255,7 +255,8 @@ async fn boot_args(config: &SandboxdConfig) -> Result<String> {
     let mut args = format!(
         "console=ttyS0 reboot=k panic=1 ro quiet init=/usr/local/bin/durable-actors \
          DURABLE_ACTORS_PROCESS_ROLE=firecracker_init ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off \
-         fc_dns={} fc_cp={}",
+         sysctl.fs.protected_symlinks=1 sysctl.fs.protected_hardlinks=1 \
+         sysctl.fs.protected_regular=2 fc_dns={} fc_cp={}",
         config.guest.dns, config.guest.control_plane_url
     );
     if let Some(endpoint) = &config.guest.otlp_endpoint {

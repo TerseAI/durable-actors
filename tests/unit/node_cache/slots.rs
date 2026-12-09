@@ -152,26 +152,6 @@ async fn a_guest_slot_leaves_a_due_base_for_sandboxd_to_read() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_guest_slot_starts_without_what_an_earlier_vm_left() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (cache, slot) = (root.path().join("cache"), root.path().join("active"));
-    write_value(&slot.join(DATABASE), 89)?;
-    let store = Arc::new(DiskStore::open(cache.clone(), 1 << 30, 1 << 10).await?);
-    let uploads = BaseUploads::new(None, store.staging().join("bases"));
-    let layout = Some(SlotLayout::Guest(slot.clone()));
-    let slots = SqliteSlots::open(cache, layout, store, uploads).await?;
-
-    assert!(
-        slots
-            .check_out(&actor("one"), "guest", None, false)
-            .await?
-            .is_none()
-    );
-    assert_eq!(std::fs::read_dir(&slot)?.count(), 0);
-    Ok(())
-}
-
 struct Node {
     root: tempfile::TempDir,
     slots: SqliteSlots,

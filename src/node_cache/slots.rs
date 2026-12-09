@@ -54,13 +54,12 @@ struct CleanRecord {
     actor: String,
     snapshot: SnapshotRef,
     txid: u64,
-    /// Due as a base: a VM's cache leaves its upload to sandboxd, from the parked disk.
+    /// sandboxd uploads it from the parked disk.
     #[serde(default)]
     base: bool,
 }
 
-/// A base the host in a VM marked due when it parked, read from the VM's disk. The guest wrote the
-/// record, so it must name `actor`.
+/// The guest wrote the record, so it must name `actor`.
 pub(crate) fn due_base(
     actor: &ActorKey,
     read: impl Fn(&str) -> Result<Option<Vec<u8>>>,
@@ -78,8 +77,7 @@ pub(crate) fn due_base(
         return Ok(None);
     }
     ensure!(
-        record.actor == actor_name(actor)
-            && crate::storage_paths::actor_from_snapshot(&record.snapshot.object)? == *actor,
+        crate::storage_paths::actor_from_snapshot(&record.snapshot.object)? == *actor,
         "the parked record names another actor"
     );
     let database = format!("{parked}/{DATABASE}/{DATABASE_FILE}");
@@ -122,10 +120,6 @@ impl SqliteSlots {
             uploads,
             lock: tokio::sync::Mutex::new(()),
         };
-        if let Some(SlotLayout::Guest(slot)) = &slots.layout {
-            let slot = slot.clone();
-            blocking(move || empty(&slot)).await?;
-        }
         let parked = slots.root.join(PARKED);
         for (name, bytes) in blocking(move || keep_clean(&parked)).await? {
             slots.store.track(&format!("{PARKED}/{name}"), bytes).await;
@@ -277,23 +271,6 @@ fn check_out(
         std::fs::remove_dir_all(parked)?;
     }
     Ok(None)
-}
-
-/// A database an earlier VM's host left in the slot unparked has no record, so nothing may open it.
-fn empty(slot: &Path) -> Result<()> {
-    let entries = match std::fs::read_dir(slot) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    for entry in entries {
-        let path = entry?.path();
-        match std::fs::symlink_metadata(&path)?.is_dir() {
-            true => std::fs::remove_dir_all(&path)?,
-            false => std::fs::remove_file(&path)?,
-        }
-    }
-    Ok(())
 }
 
 /// Removes the record before the move, so a crash between the two leaves a database nothing trusts.

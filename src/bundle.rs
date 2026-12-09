@@ -224,7 +224,7 @@ async fn install_file(
     let destination = root.join(&artifact.path);
     let parent = destination.parent().context("artifact parent missing")?;
     tokio::fs::create_dir_all(parent).await?;
-    // Readable by a VM's executor, which runs as another user than the host.
+    // The executor runs as another user.
     let temporary = tempfile::Builder::new()
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))
         .tempfile_in(parent)?;
