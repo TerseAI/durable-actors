@@ -1,7 +1,11 @@
 use std::{
     collections::BTreeMap,
     io::Write,
-    sync::{Arc, OnceLock, mpsc},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -22,6 +26,9 @@ const MAX_LINE: u64 = 1 << 20;
 /// Init forwards logs on one connection; more from one VM are refused rather than buffered.
 const CONNECTIONS_PER_VM: usize = 4;
 const QUEUED_LINES: usize = 65_536;
+/// Customer output waiting for stdout; past this it is dropped rather than held in memory.
+const QUEUED_BYTES: usize = 32 << 20;
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Default)]
 pub(super) struct ExitNote(Arc<watch::Sender<Option<String>>>);
@@ -148,7 +155,12 @@ fn sandbox_output() -> &'static RawValue {
 }
 
 fn print(line: String) {
-    let _ = output().try_send(line);
+    let size = line.len();
+    if QUEUED.fetch_add(size, Ordering::Relaxed) + size > QUEUED_BYTES
+        || output().try_send(line).is_err()
+    {
+        QUEUED.fetch_sub(size, Ordering::Relaxed);
+    }
 }
 
 fn output() -> &'static mpsc::SyncSender<String> {
@@ -163,12 +175,17 @@ fn output() -> &'static mpsc::SyncSender<String> {
 fn write_lines(queued: mpsc::Receiver<String>) {
     let mut out = std::io::BufWriter::new(std::io::stdout());
     while let Ok(line) = queued.recv() {
-        let _ = writeln!(out, "{line}");
+        write_line(&mut out, &line);
         while let Ok(line) = queued.try_recv() {
-            let _ = writeln!(out, "{line}");
+            write_line(&mut out, &line);
         }
         let _ = out.flush();
     }
+}
+
+fn write_line(out: &mut impl Write, line: &str) {
+    let _ = writeln!(out, "{line}");
+    QUEUED.fetch_sub(line.len(), Ordering::Relaxed);
 }
 
 async fn next_line(reader: &mut (impl AsyncBufRead + Unpin), buffer: &mut Vec<u8>) -> bool {

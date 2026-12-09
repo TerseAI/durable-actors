@@ -117,7 +117,10 @@ impl GuestSlotKeys {
     }
 }
 
-pub(crate) async fn serve_guest_slot(root: PathBuf) -> Result<GuestSlotKeys> {
+pub(crate) async fn serve_guest_slot(
+    root: PathBuf,
+    control_plane_url: Option<String>,
+) -> Result<GuestSlotKeys> {
     let directory = root.join("cache");
     let store = Arc::new(
         store::DiskStore::open(directory.clone(), LOCAL_CAPACITY_BYTES, DEFAULT_MAX_ENTRIES)
@@ -129,7 +132,7 @@ pub(crate) async fn serve_guest_slot(root: PathBuf) -> Result<GuestSlotKeys> {
         Arc::new(slots::SqliteSlots::open(directory, layout, store.clone(), uploads).await?);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 7103)).await?;
     let keys = keys::HostTokens::unloaded();
-    let router = server::router(store, slots, keys.clone(), None, None);
+    let router = server::router(store, slots, keys.clone(), None, control_plane_url);
     tokio::spawn(async move { axum::serve(listener, router).await });
     Ok(GuestSlotKeys(keys))
 }

@@ -242,7 +242,8 @@ async fn serve_guest_slot() -> Result<(Option<crate::node_cache::GuestSlotKeys>,
         }
     }
     let mount_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let keys = crate::node_cache::serve_guest_slot(root.into()).await?;
+    let control_plane = std::env::var("DURABLE_ACTORS_CONTROL_PLANE_URL").ok();
+    let keys = crate::node_cache::serve_guest_slot(root.into(), control_plane).await?;
     Ok((Some(keys), mount_ms))
 }
 

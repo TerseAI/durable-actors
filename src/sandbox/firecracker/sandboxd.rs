@@ -56,13 +56,14 @@ async fn prepare_node(config: &SandboxdConfig) -> Result<()> {
         tokio::fs::try_exists("/dev/kvm").await?,
         "/dev/kvm is missing: the node needs nested virtualization or bare metal"
     );
+    jail::enable_cgroups(config.numa_pin).await?;
+    // Guests of the earlier sandboxd stop before netns.sh briefly lifts their egress rules.
+    jail::kill_vms().await?;
     let status = tokio::process::Command::new(&config.images.netns_script)
         .arg(config.cells.to_string())
         .status()
         .await?;
     ensure!(status.success(), "network namespace setup failed");
-    jail::enable_cgroups(config.numa_pin).await?;
-    jail::kill_vms().await?;
     for stale in [
         config.jails(),
         config.blank_disks(),

@@ -174,6 +174,11 @@ impl Vms {
 
     pub async fn create(self: &Arc<Self>, request: CreateVm) -> Result<SpareHandle, CreateError> {
         let size = self.size(&request.resources);
+        // A new size's snapshot is built before the VM's memory is held, so the two never add up.
+        self.size_snapshots
+            .get(&self.config, size)
+            .await
+            .map_err(CreateError::Failed)?;
         let reserved = self.reserve(&request, size)?;
         let (id, started) = (reserved.id, Instant::now());
         match self.start(&request, size, reserved).await {
@@ -279,6 +284,27 @@ impl Vms {
         let marks = Marks::start();
         let _permit = self.restores.acquire().await?;
         let queued = marks.lap();
+        let (jail, standby_vmm) = self.jail(cell, standby).await?;
+        let size_snapshot = self.furnish_for(request, id, &jail, size).await?;
+        let token = token();
+        let prepared = marks.lap();
+        let vmm = self.launch(request, &jail, standby_vmm, cell, size).await?;
+        let spawned = marks.lap();
+        self.wire(request, id, &jail, vmm)?;
+        let wired = marks.lap();
+        load_snapshot(&jail, &self.config, Some(size_snapshot.hot)).await?;
+        let loaded = marks.lap();
+        let steps = resume(&jail, &token, self.config.ready_timeout, &request.name).await?;
+        let guest = marks.lap();
+        tracing::info!(event = "firecracker_vm_marks", vm = %request.name,
+            queued_ms = queued, prepared_ms = prepared, spawned_ms = spawned, wired_ms = wired,
+            loaded_ms = loaded, guest_ms = guest, deployment_snapshot = size_snapshot.from_code,
+            guest_clock_ms = steps.clock_ms, guest_mount_ms = steps.mount_ms,
+            guest_ready_ms = steps.ready_ms);
+        Ok(self.handle(&request.name, cell, token))
+    }
+
+    async fn jail(&self, cell: u32, standby: Option<StandbyVmm>) -> Result<(Jail, Option<Child>)> {
         let (jail, vmm) = match standby.and_then(StandbyVmm::alive) {
             Some(standby) => (standby.jail, Some(standby.vmm)),
             None => (
@@ -291,51 +317,66 @@ impl Vms {
             "rootfs.ext4",
         )
         .await?;
-        let code = snapshot_key(&request);
-        let size_snapshot = self
-            .exclusively(&request.actor, async {
-                let parked = self.parked.take(&request.actor);
-                let furnished = self.furnish(&jail, size, parked, code.as_deref()).await;
-                self.parked.discard(&request.actor).await;
-                if let Some(vm) = self.state.lock().unwrap().vm_mut(id) {
-                    vm.furnished = true;
-                }
-                furnished
-            })
-            .await?;
-        let token = token();
-        let prepared = marks.lap();
+        Ok((jail, vmm))
+    }
+
+    /// One start per actor at a time takes its parked disk, so two never share it.
+    async fn furnish_for(
+        &self,
+        request: &CreateVm,
+        id: u64,
+        jail: &Jail,
+        size: VmSize,
+    ) -> Result<Furnished> {
+        let code = snapshot_key(request);
+        self.exclusively(&request.actor, async {
+            let parked = self.parked.take(&request.actor);
+            let furnished = self.furnish(jail, size, parked, code.as_deref()).await;
+            self.parked.discard(&request.actor).await;
+            if let Some(vm) = self.state.lock().unwrap().vm_mut(id) {
+                vm.furnished = true;
+            }
+            furnished
+        })
+        .await
+    }
+
+    async fn launch(
+        &self,
+        request: &CreateVm,
+        jail: &Jail,
+        standby_vmm: Option<Child>,
+        cell: u32,
+        size: VmSize,
+    ) -> Result<Child> {
         let limits = Limits {
             cpu_millis: request.resources.cpu_limit_millis,
             memory_mib: size.memory_mib + VMM_OVERHEAD_MIB,
         };
-        let mut vmm = match vmm {
+        match standby_vmm {
             Some(vmm) => {
                 jail.limit(&limits).await?;
-                vmm
+                Ok(vmm)
             }
-            None => jail.spawn(&self.config.images, cell, &limits).await?,
-        };
-        let spawned = marks.lap();
+            None => jail.spawn(&self.config.images, cell, &limits).await,
+        }
+    }
+
+    fn wire(
+        self: &Arc<Self>,
+        request: &CreateVm,
+        id: u64,
+        jail: &Jail,
+        mut vmm: Child,
+    ) -> Result<()> {
         let exit = relay_console(&mut vmm, &request.name);
         let source = LogSource::new(&request.name, &request.actor);
         let tasks = vec![AbortOnDropHandle::new(relay_host_logs(
-            &jail,
+            jail,
             exit.clone(),
             Some(source),
         )?)];
-        self.attach(id, vmm, exit, tasks)?;
-        let wired = marks.lap();
-        let from_code = size_snapshot.from_code;
-        load_snapshot(&jail, &self.config, Some(size_snapshot.hot)).await?;
-        let loaded = marks.lap();
-        let steps = resume(&jail, &token, self.config.ready_timeout, &request.name).await?;
-        let guest = marks.lap();
-        tracing::info!(event = "firecracker_vm_marks", vm = %request.name,
-            queued_ms = queued, prepared_ms = prepared, spawned_ms = spawned, wired_ms = wired,
-            loaded_ms = loaded, guest_ms = guest, deployment_snapshot = from_code, guest_clock_ms = steps.clock_ms,
-            guest_mount_ms = steps.mount_ms, guest_ready_ms = steps.ready_ms);
-        Ok(self.handle(&request.name, cell, token))
+        self.attach(id, vmm, exit, tasks)
     }
 
     pub async fn keep_vmms_warm(self: Arc<Self>) {
