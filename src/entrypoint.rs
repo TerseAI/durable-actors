@@ -63,3 +63,23 @@ async fn wait_for_parent_stdin_close() {
     });
     let _ = receiver.await;
 }
+
+/// Replies go out in pieces, which Nagle would hold 40 ms for the peer's delayed ACK. A killed
+/// sandbox or VM never closes its connections: idle ones are probed, and ones with
+/// unacknowledged data are dropped after 30 s.
+pub fn accept_options(
+    listener: tokio::net::TcpListener,
+) -> impl axum::serve::Listener<Addr = std::net::SocketAddr> {
+    use axum::serve::ListenerExt;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(60))
+        .with_interval(std::time::Duration::from_secs(10))
+        .with_retries(3);
+    listener.tap_io(move |stream| {
+        let _ = stream.set_nodelay(true);
+        let socket = socket2::SockRef::from(&*stream);
+        let _ = socket.set_tcp_keepalive(&keepalive);
+        #[cfg(target_os = "linux")]
+        let _ = socket.set_tcp_user_timeout(Some(std::time::Duration::from_secs(30)));
+    })
+}

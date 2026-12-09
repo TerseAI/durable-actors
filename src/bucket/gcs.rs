@@ -108,6 +108,13 @@ impl WarmStorage {
         tokio::join!(self.ownership.preconnect(), self.state.preconnect());
     }
 
+    pub fn preconnect_in_background(&self) {
+        for warm in [&self.ownership, &self.state] {
+            let storage = warm.clients.storage.clone();
+            tokio::spawn(async move { probe(&storage).await });
+        }
+    }
+
     pub async fn keep_warm(&self) {
         tokio::join!(self.ownership.keep_warm(), self.state.keep_warm());
     }
@@ -124,13 +131,7 @@ impl WarmGcs {
     }
 
     pub async fn preconnect(&self) {
-        // An anonymous read warms the HTTP pool without granting an idle spare access.
-        let probe = self
-            .clients
-            .storage
-            .read_object("projects/_/buckets/durable-actors-warmup", "connection")
-            .send();
-        let _ = tokio::time::timeout(Duration::from_millis(250), probe).await;
+        probe(&self.clients.storage).await;
     }
 
     pub async fn keep_warm(&self) {
@@ -156,6 +157,29 @@ impl WarmGcs {
     }
 }
 
+const WARMUP_BUCKET: &str = "projects/_/buckets/durable-actors-warmup";
+
+// Anonymous reads warm both of the client's transports without granting an idle spare access:
+// object reads and writes go over HTTP/1.1, Rapid logs over a gRPC channel of their own.
+async fn probe(storage: &Storage) {
+    let read = storage.read_object(WARMUP_BUCKET, "connection").send();
+    let open = storage.open_object(WARMUP_BUCKET, "connection").send();
+    let both = async { tokio::join!(read, open) };
+    let _ = tokio::time::timeout(Duration::from_millis(250), both).await;
+}
+
+// The client's default waits up to a second before its first retry, which an actor's first write
+// would spend waiting on a connection that only had to be reopened.
+fn retry_backoff() -> Result<google_cloud_gax::exponential_backoff::ExponentialBackoff> {
+    Ok(
+        google_cloud_gax::exponential_backoff::ExponentialBackoffBuilder::new()
+            .with_initial_delay(Duration::from_millis(20))
+            .with_maximum_delay(Duration::from_secs(5))
+            .with_scaling(2.0)
+            .build()?,
+    )
+}
+
 /// gRPC connections an actor host's storage client opens. The client defaults to one
 /// per visible CPU, which in a pod can be far more than the actor uses, all opened at
 /// activation through the egress proxy.
@@ -175,7 +199,9 @@ impl GcsClients {
     }
 
     async fn new(credentials: Credentials, subchannels: Option<usize>) -> Result<Self> {
-        let mut storage = Storage::builder().with_credentials(credentials.clone());
+        let mut storage = Storage::builder()
+            .with_credentials(credentials.clone())
+            .with_backoff_policy(retry_backoff()?);
         if let Some(count) = subchannels {
             storage = storage.with_grpc_subchannel_count(count);
         }

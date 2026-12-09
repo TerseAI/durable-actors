@@ -631,3 +631,37 @@ impl DatabaseService {
         success
     }
 }
+
+/// Runs a scratch database at `path` through the actor database engine, so a VM restored from a
+/// snapshot has met SQLite's code before it reopens an actor's database.
+pub(crate) async fn warm_sqlite(path: std::path::PathBuf) -> Result<()> {
+    struct Discard;
+    impl RowSink for Discard {
+        fn columns(&mut self, _: &[&str]) -> Result<()> {
+            Ok(())
+        }
+        fn row(&mut self, _: &[crate::actor::SqlCell<'_>]) -> Result<()> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let _ = tokio::fs::remove_file(&path).await;
+    let database = sqlite::SqliteDatabase::open(path.clone()).await?;
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS warm (x)",
+        "INSERT INTO warm VALUES (1)",
+        "SELECT count(*) FROM warm",
+    ] {
+        let call = DatabaseCall::Exec {
+            sql: sql.into(),
+            bindings: Vec::new(),
+            immediate: true,
+        };
+        database.call(call, Box::new(Discard)).await?.result?;
+    }
+    drop(database);
+    let _ = tokio::fs::remove_file(&path).await;
+    Ok(())
+}

@@ -8,6 +8,7 @@ use crate::host::HostId;
 
 pub(crate) mod assignment;
 pub(crate) mod connections;
+pub mod firecracker;
 pub(crate) mod gke;
 mod kube_retry;
 mod local;
@@ -100,6 +101,15 @@ pub struct CreateSpareRequest {
     pub image_ref: String,
     pub canonical_region: String,
     pub resources: ResourceLimits,
+    #[serde(skip)]
+    pub placement: Option<SparePlacement>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SparePlacement {
+    pub actor: crate::actor::ActorKey,
+    pub node: Option<String>,
+    pub code: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -124,6 +134,8 @@ pub struct EnsureHostRequest {
     /// was unknown when the control plane signed it.
     #[serde(skip)]
     pub slot_token: Option<SlotToken>,
+    #[serde(skip)]
+    pub preferred_node: Option<String>,
     pub jwt_public_keys: String,
     pub control_plane_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,6 +202,8 @@ pub struct ActorHostHandle {
 #[serde(rename_all = "camelCase")]
 pub struct ActorHostProvisioning {
     pub provider: String,
+    #[serde(default)]
+    pub node: String,
     pub resource_id: String,
     pub reused: bool,
     pub started_at_ms: u64,
@@ -270,8 +284,19 @@ pub trait SandboxProvider: Send + Sync {
         Ok(())
     }
 
+    fn prestart(&self, _request: CreateSpareRequest) {}
+    fn abandon_prestart(&self, _name: &str) {}
+
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle>;
     async fn terminate_hosts(&self, request: &TerminateHostsRequest) -> Result<HostTermination>;
+}
+
+pub(crate) fn actor_sandbox_name(session: &str) -> String {
+    format!("do-actor-{session}")
+}
+
+pub(crate) fn actor_sandbox_session(sandbox: &str) -> Option<&str> {
+    sandbox.strip_prefix("do-actor-")
 }
 
 #[derive(Clone)]

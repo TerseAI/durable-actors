@@ -103,6 +103,33 @@ impl ActorBundle {
         Ok(hits.into_inner())
     }
 
+    pub fn key(&self) -> String {
+        let mut files: Vec<_> = self
+            .files
+            .iter()
+            .map(|file| (&file.path, &file.sha256))
+            .collect();
+        files.sort();
+        let mut hash = Digest::new(&SHA256);
+        for (path, sha256) in files {
+            hash.update(format!("{path}\0{sha256}\n").as_bytes());
+        }
+        URL_SAFE_NO_PAD.encode(hash.finish().as_ref())
+    }
+
+    pub async fn install_from(
+        &self,
+        root: &Path,
+        mut contents: impl FnMut(&BundleFile) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        self.validate()?;
+        for file in &self.files {
+            let bytes = Bytes::from(contents(file)?);
+            install_file(root, file, futures_util::stream::once(async { Ok(bytes) })).await?;
+        }
+        Ok(())
+    }
+
     pub fn entrypoint(&self) -> Result<&str> {
         let names: Vec<_> = self
             .files

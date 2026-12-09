@@ -170,7 +170,7 @@ pub(super) async fn serve_assigned_host(
     let serving = server_stop.clone();
     let routes = service.router();
     let mut server = Box::pin(async move {
-        axum::serve(listener, routes)
+        axum::serve(crate::entrypoint::accept_options(listener), routes)
             .with_graceful_shutdown(async move { serving.cancelled().await })
             .await
             .context("serve actor host endpoints")
@@ -285,6 +285,7 @@ async fn prepare_actor_host(
     timings.replication_ready_at_ms = Some(timings.elapsed_ms());
     let invocation_auth = invocation_verifier(&config.invocation_auth)?;
     timings.authentication_ready_at_ms = Some(timings.elapsed_ms());
+    let prepared = warm.as_ref().and_then(|warm| warm.prepared.clone());
     let (warm_listener, warm_executor, warm_storage, warm_control_plane, warm_node_cache) =
         match warm {
             Some(warm) => (
@@ -316,6 +317,7 @@ async fn prepare_actor_host(
     let stop = CancellationToken::new();
     let credentials = stop.clone().drop_guard();
     let assignment = &config.assignment;
+    let storage_opened = Instant::now();
     let storage = Arc::new(
         super::storage::HostStorage::new(
             config.storage.clone(),
@@ -329,6 +331,10 @@ async fn prepare_actor_host(
         .await?
         .with_claim(assignment.claim.clone())
         .with_node_cache(node_cache.clone()),
+    );
+    tracing::info!(
+        event = "host_storage_opened",
+        duration_ms = storage_opened.elapsed().as_secs_f64() * 1000.0
     );
     if !assignment.claim.is_new() {
         prepare_slot(storage.as_ref(), node_cache.as_ref());
@@ -359,8 +365,13 @@ async fn prepare_actor_host(
         result
     };
     let executor_ready = async {
-        if let Some(bundle) = &config.executor.bundle {
-            storage.install_code(bundle, node_cache.as_ref()).await?;
+        match (&config.executor.bundle, &prepared) {
+            (Some(bundle), Some(key)) => anyhow::ensure!(
+                *key == bundle.key(),
+                "the VM's snapshot holds another deployment's code"
+            ),
+            (Some(bundle), None) => storage.install_code(bundle, node_cache.as_ref()).await?,
+            (None, _) => {}
         }
         let result = if let Some((executor, javascript, secrets)) = warm_executor {
             let entrypoint = config

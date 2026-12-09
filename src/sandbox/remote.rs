@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -14,6 +18,7 @@ pub(crate) struct RemoteSandboxProvider {
     cluster: Arc<dyn SandboxCluster>,
     secrets: Arc<dyn SecretResolver>,
     assignment: Arc<dyn HostAssignment>,
+    prestarts: Mutex<HashMap<String, tokio::task::JoinHandle<Result<SpareHandle>>>>,
 }
 
 /// A project's secrets, and the milliseconds resolving them took.
@@ -36,6 +41,7 @@ impl RemoteSandboxProvider {
             cluster,
             secrets,
             assignment: Arc::new(HttpAssignment(connections)),
+            prestarts: Mutex::default(),
         })
     }
 
@@ -48,6 +54,7 @@ impl RemoteSandboxProvider {
     ) -> Result<(SpareHandle, Result<Secrets>)> {
         let secrets = self.secret_fetch(request)?;
         if let Some(spare) = &request.spare {
+            self.abandon_prestart(&actor_sandbox_name(&request.session_id));
             return Ok((spare.clone(), joined(secrets.await)));
         }
         let mut creation = self.spare_creation(request)?;
@@ -71,22 +78,18 @@ impl RemoteSandboxProvider {
         }
     }
 
-    /// Creates `request`'s sandbox in its own task, so it can be retired if the start fails first.
+    /// The sandbox prestarted for `request`'s host, or a new one created in its own task, so it
+    /// can be retired if the start fails first.
     fn spare_creation(
         &self,
         request: &EnsureHostRequest,
     ) -> Result<tokio::task::JoinHandle<Result<SpareHandle>>> {
+        let name = actor_sandbox_name(&request.session_id);
+        if let Some(task) = self.prestarts.lock().unwrap().remove(&name) {
+            return Ok(task);
+        }
         validate_image(&request.image_ref)?;
-        let cluster = self.cluster.clone();
-        let create = CreateSpareRequest {
-            control_plane_url: Some(request.control_plane_url.clone()),
-            otlp_endpoint: request.otlp_endpoint.clone(),
-            kind: SpareKind::Actor,
-            name: format!("do-actor-{}", request.session_id),
-            image_ref: request.image_ref.clone(),
-            canonical_region: request.canonical_region.clone(),
-            resources: request.resources.clone(),
-        };
+        let (cluster, create) = (self.cluster.clone(), spare_request(request));
         Ok(tokio::spawn(
             async move { cluster.create_spare(&create).await },
         ))
@@ -179,10 +182,39 @@ impl SandboxProvider for RemoteSandboxProvider {
         self.cluster.reap_finished().await
     }
 
+    fn prestart(&self, request: CreateSpareRequest) {
+        if !self.cluster.starts_for_actors() {
+            return;
+        }
+        if let Err(error) = validate_image(&request.image_ref) {
+            tracing::warn!(%error, "sandbox not prestarted");
+            return;
+        }
+        let cluster = self.cluster.clone();
+        let name = request.name.clone();
+        let task = tokio::spawn(async move { cluster.create_spare(&request).await });
+        self.prestarts.lock().unwrap().insert(name, task);
+    }
+
+    fn abandon_prestart(&self, name: &str) {
+        let Some(task) = self.prestarts.lock().unwrap().remove(name) else {
+            return;
+        };
+        let cluster = self.cluster.clone();
+        tokio::spawn(async move {
+            if let Ok(Ok(spare)) = task.await {
+                if let Err(error) = cluster.retire_spare(&spare).await {
+                    tracing::warn!(%error, resource = %spare.resource_id, "failed to retire prestarted sandbox");
+                }
+            }
+        });
+    }
+
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle> {
         let started_at_ms = now_ms()?;
         let reused = request.spare.is_some();
         let (spare, secrets) = self.spare_and_secrets(request).await?;
+        let spare_ready_at_ms = now_ms()?;
         self.cluster.claimed(&spare);
         let result = async {
             let (secrets, secrets_ms) = secrets?;
@@ -195,6 +227,7 @@ impl SandboxProvider for RemoteSandboxProvider {
                 let completed_at_ms = now_ms()?;
                 handle.provisioning = Some(ActorHostProvisioning {
                     provider: self.name.into(),
+                    node: spare.node.clone(),
                     resource_id: spare.resource_id,
                     reused,
                     started_at_ms,
@@ -203,7 +236,7 @@ impl SandboxProvider for RemoteSandboxProvider {
                     input_parsed_at_ms: None,
                     sdk_loaded_at_ms: None,
                     resources_resolved_at_ms: None,
-                    sandbox_scheduled_at_ms: None,
+                    sandbox_scheduled_at_ms: Some(spare_ready_at_ms),
                     host_ready_observed_at_ms: Some(completed_at_ms),
                     route_read_at_ms: None,
                     command_spawned_at_ms: None,
@@ -303,6 +336,23 @@ fn assignment_environment(
     Ok(environment)
 }
 
+fn spare_request(request: &EnsureHostRequest) -> CreateSpareRequest {
+    CreateSpareRequest {
+        control_plane_url: Some(request.control_plane_url.clone()),
+        otlp_endpoint: request.otlp_endpoint.clone(),
+        kind: SpareKind::Actor,
+        name: actor_sandbox_name(&request.session_id),
+        image_ref: request.image_ref.clone(),
+        canonical_region: request.canonical_region.clone(),
+        resources: request.resources.clone(),
+        placement: request.actor.clone().map(|actor| SparePlacement {
+            actor,
+            node: request.preferred_node.clone(),
+            code: request.code_snapshot.clone(),
+        }),
+    }
+}
+
 /// The host's token, naming the slot of a sandbox created for it now that its pod has a UID.
 fn host_token(request: &EnsureHostRequest, spare: &SpareHandle) -> Result<String> {
     match (
@@ -341,6 +391,9 @@ pub(super) trait SandboxCluster: Send + Sync {
     async fn create_spare(&self, request: &CreateSpareRequest) -> Result<SpareHandle>;
     /// Runs as `spare` is handed to an actor, without delaying the assignment.
     fn claimed(&self, _spare: &SpareHandle) {}
+    fn starts_for_actors(&self) -> bool {
+        false
+    }
     async fn retire_spare(&self, spare: &SpareHandle) -> Result<()>;
 }
 
