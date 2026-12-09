@@ -3,6 +3,8 @@
 # guest's address and gateway are right in any cell.
 # Guests may reach DNS, SANDBOXD_EGRESS_ALLOW and the internet: no private, link-local or
 # metadata addresses, no other guest, nothing else on the host.
+# No IPv6 is forwarded for them. SANDBOXD_INGRESS_SOURCES (CIDRs, comma-separated), when set,
+# names who besides the host may reach the cell ports.
 set -eu
 # Linux 7.x refuses an unprivileged attach to a tap without an owner, so tap0 belongs to the
 # cell's jail uid (FIRST_UID + cell in jail.rs).
@@ -37,6 +39,11 @@ BATCH
 -A POSTROUTING -o veth0 -j MASQUERADE
 COMMIT
 RULES
+    # A stopped VM leaves tap0 without a carrier. Its route is then skipped, so packets for the
+    # guest turn back to veth0, where their sender gets a reset instead of silence.
+    ip netns exec "$ns" sysctl -qw net.ipv4.conf.all.ignore_routes_with_linkdown=1 &&
+        ip netns exec "$ns" iptables -A FORWARD -i veth0 -o veth0 -p tcp -j REJECT --reject-with tcp-reset ||
+        echo "netns setup: connections to a stopped VM in $ns are not reset" >&2
     exit 0
 fi
 count=${1:?Pass the number of VM cells}
@@ -56,9 +63,22 @@ iptables -t nat -D POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -j MASQUERADE
 iptables -D FORWARD -i fcv+ -j FC-EGRESS 2>/dev/null || true
 iptables -D FORWARD -o fcv+ -j ACCEPT 2>/dev/null || true
 iptables -D INPUT -i fcv+ -j FC-HOST 2>/dev/null || true
+if command -v ip6tables >/dev/null 2>&1; then
+    ip6tables -D FORWARD -i fcv+ -j DROP 2>/dev/null || true
+    ip6tables -I FORWARD -i fcv+ -j DROP || echo "netns setup: IPv6 from guests not dropped" >&2
+fi
 {
     echo '*nat'
     echo ':FC-INGRESS - [0:0]'
+    dnat=FC-INGRESS
+    if [ -n "${SANDBOXD_INGRESS_SOURCES:-}" ]; then
+        dnat=FC-INGRESS-CELLS
+        echo ":$dnat - [0:0]"
+        echo "-A FC-INGRESS -m addrtype --src-type LOCAL -j $dnat"
+        for source in $(echo "$SANDBOXD_INGRESS_SOURCES" | tr ',' ' '); do
+            echo "-A FC-INGRESS -s $source -j $dnat"
+        done
+    fi
     echo '-A POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -j MASQUERADE'
     # Only connections to cell ports walk the per-cell rules.
     ports="20000:$((20001 + 2 * count))"
@@ -67,8 +87,8 @@ iptables -D INPUT -i fcv+ -j FC-HOST 2>/dev/null || true
     n=0
     while [ "$n" -le "$count" ]; do
         guest="10.200.$((n / 64)).$((n % 64 * 4 + 2))"
-        echo "-A FC-INGRESS -p tcp --dport $((20000 + 2 * n)) -j DNAT --to-destination $guest:7101"
-        echo "-A FC-INGRESS -p tcp --dport $((20001 + 2 * n)) -j DNAT --to-destination $guest:7102"
+        echo "-A $dnat -p tcp --dport $((20000 + 2 * n)) -j DNAT --to-destination $guest:7101"
+        echo "-A $dnat -p tcp --dport $((20001 + 2 * n)) -j DNAT --to-destination $guest:7102"
         n=$((n + 1))
     done
     echo COMMIT
@@ -82,6 +102,7 @@ iptables -D INPUT -i fcv+ -j FC-HOST 2>/dev/null || true
     echo '-I INPUT -i fcv+ -j FC-HOST'
     echo '-A FC-EGRESS -o fcv+ -j DROP'
     for chain in FC-EGRESS FC-HOST; do
+        echo "-A $chain -m conntrack --ctstate INVALID -j DROP"
         echo "-A $chain -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
         echo "-A $chain -d $dns -p udp --dport 53 -j ACCEPT"
         echo "-A $chain -d $dns -p tcp --dport 53 -j ACCEPT"

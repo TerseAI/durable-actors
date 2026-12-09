@@ -10,7 +10,7 @@ use std::{
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::config::TelemetryConfig;
+use super::{config::TelemetryConfig, parked::DiskUse};
 use crate::{
     actor::ActorKey,
     control_plane::{PlatformTelemetryConfig, platform_telemetry::OtlpPlatformEvents},
@@ -18,9 +18,11 @@ use crate::{
         PlatformEvents,
         sandboxes::{KillReason, SandboxKill},
     },
+    sandbox::firecracker::api::Inventory,
 };
 
 pub(super) const USAGE_INTERVAL: Duration = Duration::from_secs(5);
+const HUGE_PAGES: &str = "/sys/kernel/mm/hugepages/hugepages-2048kB";
 
 pub(super) struct Telemetry {
     events: Option<Arc<dyn PlatformEvents<SandboxKill>>>,
@@ -130,6 +132,32 @@ pub(super) fn oom_kills(cgroup: &Path) -> u64 {
                 .find_map(|line| line.strip_prefix("oom_kill "))
                 .and_then(|count| count.trim().parse().ok())
         })
+        .unwrap_or(0)
+}
+
+/// What the node has left for VMs, for charts and alerts.
+pub(super) fn node_capacity(inventory: &Inventory, cells: u32, disk: &DiskUse) {
+    tracing::info!(
+        event = "firecracker_node_capacity",
+        node = %inventory.node,
+        memory_mib = inventory.memory_mib,
+        used_mib = inventory.used_mib,
+        vms = inventory.vms.len(),
+        free_cells = (cells as usize).saturating_sub(inventory.vms.len()),
+        huge_pages_total_mib = huge_pages("nr_hugepages") * 2,
+        huge_pages_free_mib = huge_pages("free_hugepages") * 2,
+        disk_total_bytes = disk.total_bytes,
+        disk_used_bytes = disk.used_bytes,
+        parked_bytes = disk.parked_bytes,
+        draining = inventory.draining,
+    );
+}
+
+/// 0 on a node without 2 MiB pages.
+fn huge_pages(counter: &str) -> u64 {
+    std::fs::read_to_string(Path::new(HUGE_PAGES).join(counter))
+        .ok()
+        .and_then(|pages| pages.trim().parse().ok())
         .unwrap_or(0)
 }
 

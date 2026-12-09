@@ -13,7 +13,7 @@ use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
 use google_cloud_storage::client::Storage;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::node_cache::NodeCacheClient;
 
@@ -85,6 +85,9 @@ impl ActorBundle {
         let hits = AtomicUsize::new(0);
         futures_util::stream::iter(self.files.iter().map(Ok))
             .try_for_each_concurrent(MAX_CONCURRENT_DOWNLOADS, |file| async {
+                if file.is_installed(root).await {
+                    return Ok(());
+                }
                 let cached = match cache {
                     Some(cache) => install_cached(root, file, cache).await,
                     None => Cached::Unreachable,
@@ -117,17 +120,19 @@ impl ActorBundle {
         URL_SAFE_NO_PAD.encode(hash.finish().as_ref())
     }
 
-    pub async fn install_from(
-        &self,
-        root: &Path,
-        mut contents: impl FnMut(&BundleFile) -> Result<Vec<u8>>,
-    ) -> Result<()> {
-        self.validate()?;
+    pub fn key_in(&self, project_id: &str) -> String {
+        let mut hash = Digest::new(&SHA256);
+        hash.update(format!("{project_id}\0{}", self.key()).as_bytes());
+        URL_SAFE_NO_PAD.encode(hash.finish().as_ref())
+    }
+
+    pub async fn is_installed(&self, root: &Path) -> bool {
         for file in &self.files {
-            let bytes = Bytes::from(contents(file)?);
-            install_file(root, file, futures_util::stream::once(async { Ok(bytes) })).await?;
+            if !file.is_installed(root).await {
+                return false;
+            }
         }
-        Ok(())
+        true
     }
 
     pub fn entrypoint(&self) -> Result<&str> {
@@ -158,6 +163,24 @@ impl ActorBundle {
         }
         self.entrypoint()?;
         Ok(())
+    }
+}
+
+impl BundleFile {
+    async fn is_installed(&self, root: &Path) -> bool {
+        let digest = async {
+            let mut file = tokio::fs::File::open(root.join(&self.path)).await?;
+            let mut hash = Digest::new(&SHA256);
+            let mut chunk = vec![0; 64 << 10];
+            loop {
+                match file.read(&mut chunk).await? {
+                    0 => break,
+                    read => hash.update(&chunk[..read]),
+                }
+            }
+            std::io::Result::Ok(URL_SAFE_NO_PAD.encode(hash.finish().as_ref()))
+        };
+        digest.await.is_ok_and(|digest| digest == self.sha256)
     }
 }
 

@@ -130,7 +130,8 @@ impl LogSource {
         }
     }
 
-    /// Fields are kept as written, so a host's event is only re-joined, not re-encoded.
+    /// Fields are kept as written, so a host's event is only re-joined, not re-encoded. The
+    /// guest's own claim to these fields is replaced.
     pub fn tag(&self, line: &str) -> String {
         let fallback;
         let mut event = match serde_json::from_str::<BTreeMap<&str, &RawValue>>(line) {
@@ -141,7 +142,7 @@ impl LogSource {
             }
         };
         for (field, value) in self.fields.iter() {
-            event.entry(field).or_insert(value);
+            event.insert(field, value);
         }
         serde_json::to_string(&event).expect("raw values serialize")
     }

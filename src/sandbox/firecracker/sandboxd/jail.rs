@@ -1,10 +1,14 @@
 use std::{
+    fs::File,
+    io,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use nix::libc;
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
 use tokio::{
@@ -74,6 +78,13 @@ impl Jail {
         std::os::unix::fs::chown(&to, Some(self.uid), Some(self.uid))?;
         tokio::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .await?;
+        Ok(())
+    }
+
+    /// For a VM whose files no other VM's user may read; the VM itself sees only its chroot.
+    pub async fn seclude(&self) -> Result<()> {
+        let directory = self.root.parent().context("a jail root has a parent")?;
+        tokio::fs::set_permissions(directory, PermissionsExt::from_mode(0o700)).await?;
         Ok(())
     }
 
@@ -227,6 +238,30 @@ impl Jail {
             .ancestors()
             .nth(3)
             .expect("a jail root is <base>/firecracker/<id>/root")
+    }
+}
+
+/// Moves a file a VM wrote out of its jail as root's and read-only, so VMs that start from it
+/// cannot change it.
+pub(super) async fn publish(from: PathBuf, to: PathBuf, mode: u32) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let file = open_guest_file(&from)?;
+        std::os::unix::fs::fchown(&file, Some(0), Some(0))?;
+        file.set_permissions(PermissionsExt::from_mode(mode))?;
+        Ok(std::fs::rename(from, to)?)
+    })
+    .await?
+}
+
+/// The VM's user owns its jail and could have left a link or a pipe under the name.
+fn open_guest_file(path: &Path) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    match file.metadata()?.is_file() {
+        true => Ok(file),
+        false => Err(io::Error::other("not a regular file")),
     }
 }
 

@@ -432,6 +432,9 @@ pub(super) struct Request {
     kind: String,
     operation: String,
     outcome: String,
+    /// Why a failed request failed, such as `actor_error` or `out_of_memory`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error_code: Option<String>,
     #[schemars(with = "String")]
     #[serde(rename(deserialize = "startedAtMs"), serialize_with = "timestamp")]
     started_at: u64,

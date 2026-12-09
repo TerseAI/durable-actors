@@ -6,7 +6,29 @@ fn sandboxd(node: &str, memory_mib: u64, used_mib: u64) -> Inventory {
         memory_mib,
         used_mib,
         vms: Vec::new(),
+        draining: false,
     }
+}
+
+#[test]
+fn a_draining_or_leaving_sandboxd_gets_no_vm_but_stays_in_the_fleet() {
+    let draining = Inventory {
+        draining: true,
+        ..sandboxd("node-a", 1000, 0)
+    };
+    let daemons = HashMap::from([
+        ("a:7200".to_owned(), draining),
+        (
+            "b:7200".to_owned(),
+            sandboxd("node-b", 1000, 0).leaving(true),
+        ),
+        (
+            "c:7200".to_owned(),
+            sandboxd("node-c", 1000, 900).leaving(false),
+        ),
+    ]);
+    assert_eq!(order(&daemons, Some("node-a"), 100), ["c:7200"]);
+    assert_eq!(daemons.len(), 3);
 }
 
 #[test]
@@ -26,6 +48,29 @@ fn full_daemons_are_skipped_and_the_emptiest_leads() {
         ("c:7200".to_owned(), sandboxd("node-c", 1000, 100)),
     ]);
     assert_eq!(order(&daemons, Some("node-a"), 384), ["c:7200", "b:7200"]);
+}
+
+#[test]
+fn a_vm_request_carries_a_projects_secrets_and_does_not_show_their_values() -> Result<()> {
+    let mut request = CreateVm {
+        name: "do-actor-one".into(),
+        actor: crate::actor::ActorKey {
+            project_id: "project".into(),
+            actor_name: "Counter".into(),
+            actor_id: "one".into(),
+        },
+        resources: Default::default(),
+        code: None,
+        secrets: Default::default(),
+    };
+    assert!(serde_json::to_value(&request)?.get("secrets").is_none());
+
+    request.secrets = serde_json::from_value(serde_json::json!({"API_KEY": "secret-value"}))?;
+
+    let sent = serde_json::to_value(&request)?;
+    assert_eq!(sent["secrets"]["API_KEY"], "secret-value");
+    assert!(!format!("{request:?}").contains("secret-value"));
+    Ok(())
 }
 
 fn vm(sandboxd: &str, name: &str) -> SpareHandle {

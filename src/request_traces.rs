@@ -42,6 +42,8 @@ pub(crate) struct RequestTrace {
     pub host_state: HostState,
     pub outcome: RequestOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
 }
 

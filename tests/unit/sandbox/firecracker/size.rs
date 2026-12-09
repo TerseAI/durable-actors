@@ -40,3 +40,14 @@ fn only_an_actor_without_a_cpu_limit_gets_the_nodes_vcpus() {
     let limited = resources(250, Some(500), 256);
     assert_eq!(VmSize::of(&limited).uncapped(&limited, 16).vcpus, 1);
 }
+
+#[test]
+fn the_executor_cgroup_holds_exactly_the_limit() {
+    let limit = 300 * 1024 * 1024;
+    assert_eq!(executor_memory_max_bytes(&resources(250, None, 300)), limit);
+    let limit_unset = ResourceLimits {
+        memory_limit_mib: None,
+        ..resources(250, None, 300)
+    };
+    assert_eq!(executor_memory_max_bytes(&limit_unset), limit);
+}

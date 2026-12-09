@@ -16,21 +16,31 @@ impl SandboxdPods {
         })
     }
 
-    pub async fn addresses(&self) -> Result<Vec<String>> {
+    /// Every sandboxd that runs, those being deleted included: their VMs still serve.
+    pub async fn running(&self) -> Result<Vec<Sandboxd>> {
         let pods = self
             .pods
             .list(&ListParams::default().labels(&self.selector))
             .await
             .context("list sandboxd daemons")?;
-        Ok(pods.items.iter().filter_map(address).collect())
+        Ok(pods.items.iter().filter_map(sandboxd).collect())
     }
 }
 
-pub(super) fn address(pod: &Pod) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Sandboxd {
+    pub address: String,
+    /// Its pod is being deleted, so it drains and takes no new VMs.
+    pub leaving: bool,
+}
+
+pub(super) fn sandboxd(pod: &Pod) -> Option<Sandboxd> {
     let status = pod.status.as_ref()?;
     let running = status.phase.as_deref() == Some("Running");
-    let leaving = pod.metadata.deletion_timestamp.is_some();
-    (running && !leaving).then(|| status.pod_ip.clone())?
+    Some(Sandboxd {
+        address: running.then(|| status.pod_ip.clone())??,
+        leaving: pod.metadata.deletion_timestamp.is_some(),
+    })
 }
 
 #[cfg(test)]

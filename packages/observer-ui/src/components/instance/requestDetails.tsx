@@ -75,6 +75,7 @@ function RequestFacts({ call, blocker, onShowLogs }: RequestDetailsProps) {
                 <Detail label="Request ID" value={call.requestId} mono />
                 <Detail label="Kind" value={kindLabels[call.kind]} />
                 <Detail label="Outcome" value={outcomeLabels[call.outcome]} danger={call.outcome !== "completed"} />
+                {call.errorCode && <Detail label="Error" value={call.errorCode} mono />}
                 <Detail label="Actor" value={call.actorName} mono />
                 <Detail label="Instance" value={call.actorId} mono />
                 <Detail label="Host" value={call.hostId} mono />

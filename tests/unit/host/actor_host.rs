@@ -324,7 +324,7 @@ impl ActorExecutor for SerialAdmissionExecutor {
     }
 }
 
-struct ExhaustedExecutor;
+struct ExhaustedExecutor(&'static str);
 
 #[tokio::test]
 async fn reentrant_completions_commit_in_snapshot_order_even_when_delivered_out_of_order()
@@ -1238,8 +1238,8 @@ impl ActorExecutor for ExhaustedExecutor {
         _database: Arc<dyn ActorDatabase>,
     ) -> Result<ActorMethodOutcome> {
         Ok(ActorMethodOutcome::Failed(ActorInvocationFailure {
-            code: "resource_exhausted".into(),
-            message: "actor session message is too large".into(),
+            code: self.0.into(),
+            message: "actor used too much of a resource".into(),
         }))
     }
 }
@@ -2024,23 +2024,25 @@ async fn retries_an_ambiguous_commit_without_executing_the_request_twice() -> Re
 }
 
 #[tokio::test]
-async fn preserves_executor_resource_exhaustion() -> Result<()> {
-    let host = create_host(
-        HostEndpoint {
-            id: super::super::HostId::new("host-1"),
-            route: "http://host.invalid/".into(),
-        },
-        Arc::new(ExhaustedExecutor),
-        Arc::new(FakeAuthority::default()),
-        Arc::new(FakeStateTransport::default()),
-        Arc::new(EmptySocketPublisher),
-        replication().await,
-    );
+async fn preserves_executor_resource_failures() -> Result<()> {
+    for code in ["resource_exhausted", "out_of_memory"] {
+        let host = create_host(
+            HostEndpoint {
+                id: super::super::HostId::new("host-1"),
+                route: "http://host.invalid/".into(),
+            },
+            Arc::new(ExhaustedExecutor(code)),
+            Arc::new(FakeAuthority::default()),
+            Arc::new(FakeStateTransport::default()),
+            Arc::new(EmptySocketPublisher),
+            replication().await,
+        );
 
-    assert!(matches!(
-        invoke(&host, "request-1").await?,
-        ActorExecutionResult::Failed { ref failure } if failure.code == "resource_exhausted"
-    ));
+        assert!(matches!(
+            invoke(&host, "request-1").await?,
+            ActorExecutionResult::Failed { ref failure } if failure.code == code
+        ));
+    }
     Ok(())
 }
 

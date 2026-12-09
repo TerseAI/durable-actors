@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use tokio::net::TcpListener;
 
 use super::config::{ActorHostConfig, executor_runtime};
+use super::executor_cgroup::ExecutorCgroup;
 use super::process::{HostStartupTimings, serve_assigned_host, spawn_executor_process};
 use crate::actor::{ActorExecutorListener, WarmExecutor};
 use crate::bucket::WarmStorage;
@@ -47,8 +48,16 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     let mut javascript = spawn_executor_process(true, &mut ipc, runtime)?;
     let resumes = std::env::var_os("DURABLE_ACTORS_SPARE_RESUME_FILE");
     let (executor, storage, mut connections, node_cache, token, prepared) = match resumes {
-        Some(resume) => Box::pin(warm_across_snapshot(ipc, &ready, resume.into())).await?,
-        None => Box::pin(warm(ipc)).await?,
+        Some(resume) => {
+            Box::pin(warm_across_snapshot(
+                ipc,
+                &javascript,
+                &ready,
+                resume.into(),
+            ))
+            .await?
+        }
+        None => Box::pin(warm(ipc, &javascript)).await?,
     };
     ensure!(token.len() >= 32, "spare token is too short");
     let (send, mut receive) = tokio::sync::oneshot::channel();
@@ -143,17 +152,14 @@ type Warmed = (
     Option<String>,
 );
 
-async fn warm(ipc: ActorExecutorListener) -> Result<Warmed> {
+async fn warm(ipc: ActorExecutorListener, javascript: &tokio::process::Child) -> Result<Warmed> {
     let (warmed, control_plane, node_cache) = tokio::join!(
         async {
-            tokio::try_join!(
-                async { tokio::time::timeout(Duration::from_secs(30), ipc.accept_warm()).await? },
-                async {
-                    let storage = WarmStorage::new().await?;
-                    storage.preconnect().await;
-                    anyhow::Ok(storage)
-                },
-            )
+            tokio::try_join!(warm_executor(ipc, javascript), async {
+                let storage = WarmStorage::new().await?;
+                storage.preconnect().await;
+                anyhow::Ok(storage)
+            })
         },
         prewarm_control_plane(std::env::var("DURABLE_ACTORS_CONTROL_PLANE_URL").ok()),
         crate::node_cache::NodeCacheConnection::warm_from_env(),
@@ -174,11 +180,12 @@ async fn warm(ipc: ActorExecutorListener) -> Result<Warmed> {
 /// token.
 async fn warm_across_snapshot(
     ipc: ActorExecutorListener,
+    javascript: &tokio::process::Child,
     ready: &str,
     resume: std::path::PathBuf,
 ) -> Result<Warmed> {
     let (mut executor, storage, ()) = tokio::try_join!(
-        async { tokio::time::timeout(Duration::from_secs(30), ipc.accept_warm()).await? },
+        warm_executor(ipc, javascript),
         WarmStorage::new(),
         super::actor_database::warm_sqlite("/tmp/warm.sqlite3".into()),
     )?;
@@ -186,9 +193,22 @@ async fn warm_across_snapshot(
     let node_cache = crate::node_cache::NodeCacheConnection::from_env()?;
     tokio::fs::write(ready, b"parked\n").await?;
     let (token, prepared) = wait_for_token(&resume, &mut executor, ready).await?;
+    super::actor_database::reseed_sqlite();
     // A resumed clone reports ready before its first storage connection, which takes longer.
     storage.preconnect_in_background();
     Ok((executor, storage, None, node_cache, token, prepared))
+}
+
+/// The executor joins the actor's cgroup once warm, so its own start stays charged to the host.
+async fn warm_executor(
+    ipc: ActorExecutorListener,
+    javascript: &tokio::process::Child,
+) -> Result<WarmExecutor> {
+    let executor = tokio::time::timeout(Duration::from_secs(30), ipc.accept_warm()).await??;
+    if let Some(cgroup) = ExecutorCgroup::from_env() {
+        cgroup.admit(javascript)?;
+    }
+    Ok(executor)
 }
 
 async fn reconnect(
@@ -262,49 +282,39 @@ async fn wait_for_token(
         if let (None, Some(path)) = (&prepared, &prepare)
             && tokio::fs::try_exists(path).await?
         {
-            prepared = Some(install_prepared(Path::new(path), executor).await?);
+            let imported = import_prepared(Path::new(path), executor).await;
+            if let Err(error) = &imported {
+                tokio::fs::write(ready, format!("failed: {error:#}\n")).await?;
+            }
+            prepared = Some(imported?);
             tokio::fs::write(ready, b"prepared\n").await?;
         }
         arrivals.next().await;
     }
 }
 
-/// Everything read for the install is dropped before the executor imports the code, the build's
-/// memory peak.
-async fn install_prepared(path: &Path, executor: &mut WarmExecutor) -> Result<String> {
-    let code = tokio::fs::read(path).await?;
-    tokio::fs::remove_file(path).await?;
-    let bundle = install_code(&code).await;
-    drop(code);
-    let bundle = bundle?;
-    executor
-        .prepare(&format!("/customer/{}", bundle.entrypoint()?))
-        .await?;
-    Ok(bundle.key())
+#[derive(serde::Deserialize)]
+struct PreparedCode {
+    bundle: String,
+    #[serde(default)]
+    secrets: crate::sandbox::secrets::CustomerSecrets,
 }
 
-async fn install_code(code: &[u8]) -> Result<crate::bundle::ActorBundle> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use std::borrow::Cow;
-    #[derive(serde::Deserialize)]
-    struct PreparedCode<'a> {
-        #[serde(borrow)]
-        bundle: Cow<'a, str>,
-        #[serde(borrow)]
-        files: std::collections::HashMap<Cow<'a, str>, Cow<'a, str>>,
-    }
-    let code: PreparedCode = serde_json::from_slice(code)?;
+/// Imports the bundle init mounted at `/customer` with the project's secrets in the executor's
+/// environment, as an assigned host does.
+async fn import_prepared(path: &Path, executor: &mut WarmExecutor) -> Result<String> {
+    // The parser's own error can quote the secrets.
+    let code: PreparedCode = serde_json::from_slice(&tokio::fs::read(path).await?)
+        .map_err(|_| anyhow::anyhow!("the code to prepare is malformed"))?;
+    tokio::fs::remove_file(path).await?;
     let bundle = crate::bundle::ActorBundle::decode(&code.bundle)?;
-    bundle
-        .install_from(Path::new("/customer"), |file| {
-            let data = code
-                .files
-                .get(file.path.as_str())
-                .context("bundle file missing")?;
-            Ok(STANDARD.decode(data.as_bytes())?)
-        })
-        .await?;
-    Ok(bundle)
+    ensure!(
+        bundle.is_installed(Path::new("/customer")).await,
+        "the VM's code disk does not hold its bundle"
+    );
+    let entrypoint = format!("/customer/{}", bundle.entrypoint()?);
+    executor.prepare(&entrypoint, code.secrets).await?;
+    Ok(bundle.key())
 }
 
 struct FileArrivals(tokio::sync::mpsc::UnboundedReceiver<()>);

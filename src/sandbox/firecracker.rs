@@ -14,13 +14,15 @@ use super::{
 };
 
 mod api;
+pub(crate) mod capacity;
 #[cfg(target_os = "linux")]
 pub mod guest;
+mod placeholders;
 pub mod sandboxd;
 mod sandboxd_pods;
 mod size;
 
-use api::{CreateVm, Inventory};
+use api::{CreateVm, Drain, Inventory};
 use size::VmSize;
 
 #[derive(Clone)]
@@ -29,6 +31,7 @@ pub(crate) struct FirecrackerConfig {
     pub sandboxd_selector: String,
     pub sandboxd_port: u16,
     pub sandboxd_token: String,
+    pub capacity: Option<capacity::CapacityConfig>,
 }
 
 pub(crate) async fn provider(
@@ -46,7 +49,8 @@ pub(crate) struct Fleet {
     config: FirecrackerConfig,
     view: Mutex<FleetView>,
     surveying: tokio::sync::Mutex<()>,
-    hosts: tokio::sync::Mutex<Option<(Instant, HashSet<String>)>>,
+    /// Each listed sandboxd, and whether its pod is being deleted.
+    hosts: tokio::sync::Mutex<Option<(Instant, HashMap<String, bool>)>>,
 }
 
 #[derive(Default)]
@@ -120,11 +124,16 @@ impl Fleet {
 
     async fn survey(&self) -> Result<HashMap<String, Inventory>> {
         let daemons = self.daemons().await?;
-        let surveyed = futures_util::future::join_all(
-            daemons
-                .iter()
-                .map(|sandboxd| async move { (sandboxd.clone(), self.inventory(sandboxd).await) }),
-        )
+        let surveyed = futures_util::future::join_all(daemons.iter().map(|(sandboxd, leaving)| {
+            let inventory = self.inventory(sandboxd);
+            async move {
+                let inventory = inventory.await;
+                (
+                    sandboxd.clone(),
+                    inventory.map(|inventory| inventory.leaving(*leaving)),
+                )
+            }
+        }))
         .await;
         Ok(surveyed
             .into_iter()
@@ -147,19 +156,22 @@ impl Fleet {
         }
     }
 
-    async fn daemons(&self) -> Result<HashSet<String>> {
+    async fn daemons(&self) -> Result<HashMap<String, bool>> {
         let mut hosts = self.hosts.lock().await;
         if let Some((listed, daemons)) = hosts.as_ref()
             && listed.elapsed() < HOST_LISTING_INTERVAL
         {
             return Ok(daemons.clone());
         }
-        let daemons: HashSet<String> = self
+        let daemons: HashMap<String, bool> = self
             .pods
-            .addresses()
+            .running()
             .await?
             .into_iter()
-            .map(|address| format!("{address}:{}", self.config.sandboxd_port))
+            .map(|sandboxd| {
+                let address = format!("{}:{}", sandboxd.address, self.config.sandboxd_port);
+                (address, sandboxd.leaving)
+            })
             .collect();
         *hosts = Some((Instant::now(), daemons.clone()));
         Ok(daemons)
@@ -230,6 +242,7 @@ impl SandboxCluster for Arc<Fleet> {
             actor: placement.actor.clone(),
             resources: request.resources.clone(),
             code: placement.code.clone(),
+            secrets: placement.secrets.clone(),
         };
         let mut last = anyhow::anyhow!("no sandboxd has room for the VM");
         for sandboxd in self
@@ -260,11 +273,15 @@ impl SandboxCluster for Arc<Fleet> {
         true
     }
 
+    fn retirement_proves_stop(&self) -> bool {
+        true
+    }
+
     async fn retire_spare(&self, spare: &SpareHandle) -> Result<()> {
         if spare.resource_id.is_empty() {
             // Its creation never answered, so the VM may be on any sandboxd.
-            for sandboxd in self.daemons().await? {
-                self.delete_vm(&sandboxd, &spare.name).await?;
+            for sandboxd in self.daemons().await?.keys() {
+                self.delete_vm(sandboxd, &spare.name).await?;
             }
             return Ok(());
         }
@@ -281,7 +298,7 @@ impl SandboxCluster for Arc<Fleet> {
         let running = futures_util::future::join_all(
             daemons
                 .into_iter()
-                .filter(|sandboxd| listed.contains(*sandboxd))
+                .filter(|sandboxd| listed.contains_key(*sandboxd))
                 .map(|sandboxd| async move { (sandboxd, self.inventory(sandboxd).await) }),
         )
         .await
@@ -337,6 +354,34 @@ impl Fleet {
         if response.status() != reqwest::StatusCode::NOT_FOUND {
             response.error_for_status()?;
         }
+        Ok(())
+    }
+}
+
+impl Fleet {
+    /// Has `sandboxd` take no more VMs and stop those still running after `deadline`.
+    pub async fn drain(&self, sandboxd: &str, deadline: Duration) -> Result<()> {
+        let drain = Drain {
+            deadline_seconds: Some(deadline.as_secs()),
+        };
+        let request = self
+            .http
+            .post(format!("http://{sandboxd}/drain"))
+            .json(&drain);
+        self.send(request).await
+    }
+
+    pub async fn undrain(&self, sandboxd: &str) -> Result<()> {
+        self.send(self.http.delete(format!("http://{sandboxd}/drain")))
+            .await
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<()> {
+        request
+            .bearer_auth(&self.config.sandboxd_token)
+            .send()
+            .await?
+            .error_for_status()?;
         Ok(())
     }
 }

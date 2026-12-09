@@ -23,6 +23,8 @@ use super::{
     ActorHost, HostEndpoint, HostId, HostLeaseMaintainer, LeaseRenewalTask,
     actor_host::{ActorPhase, ActorStatus},
     config::{ActorHostConfig, ExecutorConfig, HostNetwork, InvocationAuth, LeaseTiming},
+    executor_cgroup::ExecutorCgroup,
+    out_of_memory::{KernelMemoryKills, MemoryWatchedExecutor},
     telemetry::HostTelemetry,
 };
 
@@ -413,10 +415,15 @@ async fn prepare_actor_host(
         control_plane.clone(),
     ));
     let telemetry = HostTelemetry::from_env(control_plane.authorization())?;
+    let executor = MemoryWatchedExecutor::new(
+        executor_connection.executor(),
+        Arc::new(KernelMemoryKills::new(ExecutorCgroup::from_env())),
+        config.resources.memory_limit_mib,
+    );
     let mut host = ActorHost::new(
         endpoint,
         assignment.actor.clone(),
-        executor_connection.executor(),
+        Arc::new(executor),
         database.clone(),
         sockets.clone(),
     );
@@ -581,6 +588,10 @@ async fn connect_executor(
 ) -> Result<(ActorExecutorConnection, tokio::process::Child)> {
     let mut listener = ActorExecutorListener::bind(&executor.socket).await?;
     let javascript = spawn_executor_process(false, &mut listener, executor.runtime)?;
+    // It loads the actor's code as it starts, so there is no warm start to keep out of the limit.
+    if let Some(cgroup) = ExecutorCgroup::from_env() {
+        cgroup.admit(&javascript)?;
+    }
     *javascript_spawned_at_ms = Some(started_at.elapsed().as_secs_f64() * 1_000.0);
     Ok((listener.accept().await?, javascript))
 }

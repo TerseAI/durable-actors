@@ -1543,6 +1543,11 @@ impl HostProvisioner for SandboxHostProvisioner {
         session: &str,
         node: Option<&str>,
     ) {
+        self.provider.prefetch_secrets(
+            &crate::sandbox::actor_sandbox_name(session),
+            &spec.project_id,
+            &spec.secret_refs,
+        );
         match self.spare_request(spec, region, actor, session, node) {
             Ok(request) => self.provider.prestart(request),
             Err(error) => warn!(error = %format!("{error:#}"), "sandbox not prestarted"),
@@ -1946,6 +1951,7 @@ impl SandboxHostProvisioner {
                 actor: actor.clone(),
                 node: node.map(str::to_owned),
                 code: spec.code_snapshot.clone(),
+                secrets: Default::default(),
             }),
         })
     }

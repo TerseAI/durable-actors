@@ -322,6 +322,7 @@ pub(super) struct SpanRow {
     pub outcome: String,
     pub state_version: Option<u64>,
     pub metadata: String,
+    pub error_code: String,
 }
 
 impl SpanRow {
@@ -345,6 +346,7 @@ impl SpanRow {
                 queue_wait_ms: self.queue_wait_ms,
                 host_state: parse(&self.host_state).unwrap_or_default(),
                 outcome: parse(&self.outcome)?,
+                error_code: Some(self.error_code).filter(|code| !code.is_empty()),
                 metadata: serde_json::from_str(&self.metadata).ok(),
             },
         })

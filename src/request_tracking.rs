@@ -88,14 +88,21 @@ impl RequestTracker {
     }
 
     pub(crate) fn complete(&mut self, result: &Result<ActorExecutionResult>) {
-        self.finish(match result {
-            Ok(ActorExecutionResult::Completed { .. }) => RequestOutcome::Completed,
-            Ok(ActorExecutionResult::HostUnavailable) => RequestOutcome::Rejected,
-            _ => RequestOutcome::Failed,
-        });
+        match result {
+            Ok(ActorExecutionResult::Completed { .. }) => self.finish(RequestOutcome::Completed),
+            Ok(ActorExecutionResult::HostUnavailable) => self.finish(RequestOutcome::Rejected),
+            Ok(ActorExecutionResult::Failed { failure }) => {
+                self.finish_with(RequestOutcome::Failed, Some(failure.code.clone()))
+            }
+            Err(_) => self.finish(RequestOutcome::Failed),
+        }
     }
 
     pub(crate) fn finish(&mut self, outcome: RequestOutcome) {
+        self.finish_with(outcome, None);
+    }
+
+    fn finish_with(&mut self, outcome: RequestOutcome, error_code: Option<String>) {
         if self.completion.is_some() {
             return;
         }
@@ -104,6 +111,7 @@ impl RequestTracker {
             state_version: self.state_version,
             rows_written: self.rows_written,
             outcome,
+            error_code,
             checkpoints: self.checkpoints.clone(),
             timings: RequestMetadata {
                 duration_ms: self.elapsed_ms(),
@@ -146,6 +154,7 @@ pub(crate) struct RequestCompletion {
     pub state_version: Option<u64>,
     pub rows_written: Option<u64>,
     pub outcome: RequestOutcome,
+    pub error_code: Option<String>,
     pub timings: RequestMetadata,
     pub checkpoints: RequestCheckpoints,
 }

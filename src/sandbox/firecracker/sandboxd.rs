@@ -1,4 +1,4 @@
-use std::{future::Future, sync::Arc};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -10,9 +10,10 @@ use axum::{
     routing::{delete, get, post},
 };
 
-use super::api::{CreateVm, Inventory};
+use super::api::{CreateVm, Drain, Inventory};
 use crate::sandbox::SpareHandle;
 
+mod code_disk;
 mod config;
 mod deployment_snapshots;
 mod disks;
@@ -25,7 +26,7 @@ mod telemetry;
 mod vms;
 
 use config::SandboxdConfig;
-use vms::{CreateError, Vms};
+use vms::{CreateError, Retired, Vms};
 
 pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Result<()> {
     let config = Arc::new(SandboxdConfig::from_env()?);
@@ -41,12 +42,19 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/inventory", get(inventory))
         .route("/vms", post(create))
         .route("/vms/{name}", delete(retire))
+        .route("/drain", post(drain).delete(undrain))
         .layer(middleware::from_fn_with_state(config.clone(), authorize))
-        .with_state(vms);
+        .with_state(vms.clone());
     axum::serve(listener, routes)
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(drained(vms, shutdown))
         .await?;
     Ok(())
+}
+
+/// A rolling update drains each node: the sandboxd serves until its VMs are gone.
+async fn drained(vms: Arc<Vms>, shutdown: impl Future<Output = ()>) {
+    shutdown.await;
+    vms.drain(None).await;
 }
 
 /// VMs of an earlier sandboxd outlive it in their cgroups, so they are killed and their jails go.
@@ -137,7 +145,8 @@ async fn create(
                 CreateError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
             if let CreateError::Failed(_) = &error {
-                tracing::warn!(error = %error, "Firecracker VM did not start");
+                tracing::warn!(event = "firecracker_vm_start_failed", error = %error,
+                    "Firecracker VM did not start");
             }
             Err((status, error.to_string()))
         }
@@ -145,11 +154,22 @@ async fn create(
 }
 
 async fn retire(State(vms): State<Arc<Vms>>, Path(name): Path<String>) -> StatusCode {
-    if vms.retire(&name).await {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
+    match vms.retire(&name).await {
+        Retired::Stopped => StatusCode::NO_CONTENT,
+        Retired::Running => StatusCode::GATEWAY_TIMEOUT,
+        Retired::Unknown => StatusCode::NOT_FOUND,
     }
+}
+
+async fn drain(State(vms): State<Arc<Vms>>, request: Option<Json<Drain>>) -> StatusCode {
+    let deadline = request.and_then(|Json(drain)| drain.deadline_seconds);
+    vms.start_drain(deadline.map(Duration::from_secs));
+    StatusCode::ACCEPTED
+}
+
+async fn undrain(State(vms): State<Arc<Vms>>) -> StatusCode {
+    vms.undrain();
+    StatusCode::NO_CONTENT
 }
 
 /// VM names become jail directories and cgroups, so they stay plain.

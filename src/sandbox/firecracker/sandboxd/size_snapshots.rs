@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -13,8 +13,9 @@ use tokio::sync::OnceCell;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{
+    code_disk,
     config::SandboxdConfig,
-    jail::{Jail, Limits},
+    jail::{Jail, Limits, publish},
     vms::{MemoryBudget, MemoryLease},
 };
 use crate::sandbox::firecracker::size::VmSize;
@@ -43,6 +44,15 @@ impl SizeSnapshot {
             memory: directory.join("memory"),
             hot: directory.join("hot"),
         }
+    }
+
+    /// With huge pages the sandboxd serves the memory itself, so it stays out of the jail.
+    pub async fn link(&self, config: &SandboxdConfig, jail: &Jail) -> Result<()> {
+        jail.link(&self.vmstate, "vmstate").await?;
+        if !config.huge_pages {
+            jail.link(&self.memory, "memory").await?;
+        }
+        Ok(())
     }
 }
 
@@ -88,12 +98,7 @@ async fn build(config: &SandboxdConfig, size: VmSize) -> Result<PathBuf> {
     let jail = Jail::create(&config.jails(), &format!("size-snapshot-{}", size.key()), 0).await?;
     let result = boot_and_snapshot(config, size, &jail).await;
     if result.is_ok() {
-        for file in ["vmstate", "memory"] {
-            let to = directory.join(file);
-            tokio::fs::rename(jail.path(file), &to).await?;
-            tokio::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o444))
-                .await?;
-        }
+        publish_snapshot(config, &jail, "", &directory).await?;
     }
     jail.remove().await;
     result?;
@@ -103,7 +108,7 @@ async fn build(config: &SandboxdConfig, size: VmSize) -> Result<PathBuf> {
 }
 
 async fn boot_and_snapshot(config: &SandboxdConfig, size: VmSize, jail: &Jail) -> Result<()> {
-    link_images(config, jail).await?;
+    link_images(config, jail, &code_disk::empty(config)).await?;
     let limits = Limits {
         cpu_millis: None,
         memory_mib: size.memory_mib + 256,
@@ -134,11 +139,31 @@ async fn boot_and_snapshot(config: &SandboxdConfig, size: VmSize, jail: &Jail) -
     super::disks::dig_holes(&jail.path("memory")).await
 }
 
+/// The memory is readable by VMs' users only when their Firecracker maps it.
+pub(super) async fn publish_snapshot(
+    config: &SandboxdConfig,
+    jail: &Jail,
+    prefix: &str,
+    directory: &Path,
+) -> Result<()> {
+    let memory_mode = if config.huge_pages { 0o400 } else { 0o444 };
+    for (file, mode) in [("vmstate", 0o444), ("memory", memory_mode)] {
+        let written = jail.path(&format!("{prefix}{file}"));
+        publish(written, directory.join(file), mode).await?;
+    }
+    Ok(())
+}
+
 /// Every path is relative to the jail, so VMs restored in their own jails open their own copies.
-pub(super) async fn link_images(config: &SandboxdConfig, jail: &Jail) -> Result<()> {
+pub(super) async fn link_images(
+    config: &SandboxdConfig,
+    jail: &Jail,
+    code_disk: &Path,
+) -> Result<()> {
     let local = config.local_images();
     jail.link(&local.join("vmlinux"), "vmlinux").await?;
     jail.link(&local.join("rootfs.ext4"), "rootfs.ext4").await?;
+    jail.link(code_disk, code_disk::NAME).await?;
     let slot = jail.path("slot.pending");
     super::disks::copy_sparse(&local.join("slot.ext4"), &slot).await?;
     jail.adopt(&slot, "slot.img").await
@@ -166,6 +191,11 @@ async fn configure(jail: &Jail, size: VmSize, huge_pages: bool, boot_args: &str)
             "PUT",
             "/drives/slot",
             json!({"drive_id": "slot", "path_on_host": "slot.img", "is_root_device": false, "is_read_only": false}),
+        ),
+        (
+            "PUT",
+            "/drives/code",
+            json!({"drive_id": "code", "path_on_host": code_disk::NAME, "is_root_device": false, "is_read_only": true}),
         ),
         (
             "PUT",
