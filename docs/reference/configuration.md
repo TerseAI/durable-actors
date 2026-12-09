@@ -124,6 +124,8 @@ Every deployment must have a valid `organization_id`; local development uses `lo
 
 ## Kubernetes hosting
 
+Deprecated: actors in GKE Sandbox pods (`DURABLE_ACTORS_SANDBOX_PROVIDER=gke`); use the [Firecracker data plane](#firecracker-data-plane). The other settings in this section apply to every provider.
+
 Use the [self-hosting guide](../self-hosting.md) and [Helm chart](../../charts/durable-actors/README.md) to run on GKE Sandbox with PostgreSQL and one Standard GCS bucket. One controller handles HTTP and WebSockets, and actor pods start on demand. The chart sets `DURABLE_ACTORS_SPARE_IDLE=0`, or `DURABLE_ACTORS_SPARE_TIERS` from `actors.tiers`; the runtime's standalone default above remains 64.
 
 | Variable | Description |
@@ -267,12 +269,14 @@ Names starting with `DURABLE_ACTORS_`, `DURABLE_OBJECT_`, `MODAL_`, `LD_` or `DY
 
 ## Modal data plane
 
+Deprecated: use the [Firecracker data plane](#firecracker-data-plane).
+
 Set `DURABLE_ACTORS_SANDBOX_PROVIDER=modal` to run hosts on Modal. The default is `gke`.
 Both providers use the same PostgreSQL spare pool, deployment API, actor runtime, and GCS storage.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DURABLE_ACTORS_SANDBOX_PROVIDER` | `gke` | `gke`, `firecracker` or `modal`. See [Firecracker data plane](#firecracker-data-plane). |
+| `DURABLE_ACTORS_SANDBOX_PROVIDER` | `gke` | `firecracker`, the provider for new deployments (see [Firecracker data plane](#firecracker-data-plane)), or the deprecated `gke` and `modal`. |
 | `DURABLE_ACTORS_MODAL_APP` | Required for Modal | Dedicated Modal App for this control-plane installation. |
 | `DURABLE_ACTORS_MODAL_REGIONS` | Required for Modal | JSON mapping of canonical actor regions to Modal regions, e.g. `{"north-america-west":"us-west"}`. |
 | `DURABLE_ACTORS_MODAL_TIMEOUT_SECONDS` | `3600` | Maximum sandbox lifetime, 120–86400 seconds, including time spent as a spare. |
