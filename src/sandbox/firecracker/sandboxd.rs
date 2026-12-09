@@ -12,7 +12,7 @@ use axum::{
 
 use super::{
     api::{CreateVm, Inventory},
-    service_accounts::TokenReviews,
+    caller_identity::{Cached, Verifier, kubernetes::TokenReviews},
 };
 use crate::sandbox::SpareHandle;
 
@@ -33,10 +33,10 @@ use vms::{CreateError, Retired, Vms};
 
 pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Result<()> {
     let config = Arc::new(SandboxdConfig::from_env()?);
-    let reviews = Arc::new(TokenReviews::new(
+    let verifier: Arc<dyn Verifier> = Arc::new(Cached::new(TokenReviews::new(
         kube::Client::try_default().await?,
         &config.control_plane_account,
-    )?);
+    )?));
     prepare_node(&config).await?;
     let telemetry = telemetry::Telemetry::connect(config.telemetry.as_ref(), &config.node).await?;
     let vms = Vms::new(config.clone(), telemetry);
@@ -50,7 +50,7 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/vms", post(create))
         .route("/vms/{name}", delete(retire))
         .route("/drain", post(drain))
-        .layer(middleware::from_fn_with_state(reviews, authorize))
+        .layer(middleware::from_fn_with_state(verifier, authorize))
         .with_state(vms.clone());
     axum::serve(listener, routes)
         .with_graceful_shutdown(drained(vms, shutdown))
@@ -114,7 +114,7 @@ async fn copy_images(config: &SandboxdConfig) -> Result<()> {
 
 /// 500, not 503: the control plane would take 503 to mean the node is full.
 async fn authorize(
-    State(reviews): State<Arc<TokenReviews>>,
+    State(verifier): State<Arc<dyn Verifier>>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -126,7 +126,7 @@ async fn authorize(
     let Some(token) = token else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match reviews.allows(token).await {
+    match verifier.allows(token).await {
         Ok(true) => next.run(request).await,
         Ok(false) => StatusCode::UNAUTHORIZED.into_response(),
         Err(error) => {
