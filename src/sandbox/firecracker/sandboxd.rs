@@ -10,7 +10,10 @@ use axum::{
     routing::{delete, get, post},
 };
 
-use super::api::{CreateVm, Inventory};
+use super::{
+    api::{CreateVm, Inventory},
+    service_accounts::TokenReviews,
+};
 use crate::sandbox::SpareHandle;
 
 mod code_disk;
@@ -30,6 +33,10 @@ use vms::{CreateError, Retired, Vms};
 
 pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Result<()> {
     let config = Arc::new(SandboxdConfig::from_env()?);
+    let reviews = Arc::new(TokenReviews::new(
+        kube::Client::try_default().await?,
+        &config.control_plane_account,
+    )?);
     prepare_node(&config).await?;
     let telemetry = telemetry::Telemetry::connect(config.telemetry.as_ref(), &config.node).await?;
     let vms = Vms::new(config.clone(), telemetry);
@@ -43,7 +50,7 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/vms", post(create))
         .route("/vms/{name}", delete(retire))
         .route("/drain", post(drain))
-        .layer(middleware::from_fn_with_state(config.clone(), authorize))
+        .layer(middleware::from_fn_with_state(reviews, authorize))
         .with_state(vms.clone());
     axum::serve(listener, routes)
         .with_graceful_shutdown(drained(vms, shutdown))
@@ -105,22 +112,27 @@ async fn copy_images(config: &SandboxdConfig) -> Result<()> {
     Ok(())
 }
 
+/// 500, not 503: the control plane would take 503 to mean the node is full.
 async fn authorize(
-    State(config): State<Arc<SandboxdConfig>>,
+    State(reviews): State<Arc<TokenReviews>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let expected = format!("Bearer {}", config.token);
-    let given = request
+    let token = request
         .headers()
-        .get("authorization")
-        .map(|value| value.as_bytes());
-    if given.is_some_and(|given| {
-        aws_lc_rs::constant_time::verify_slices_are_equal(given, expected.as_bytes()).is_ok()
-    }) {
-        next.run(request).await
-    } else {
-        StatusCode::UNAUTHORIZED.into_response()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let Some(token) = token else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    match reviews.allows(token).await {
+        Ok(true) => next.run(request).await,
+        Ok(false) => StatusCode::UNAUTHORIZED.into_response(),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "control plane token not reviewed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 

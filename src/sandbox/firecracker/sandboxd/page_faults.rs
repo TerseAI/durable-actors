@@ -68,8 +68,12 @@ mod linux {
         poll::{PollFd, PollFlags, PollTimeout, poll},
         sys::{
             mman::{MapFlags, ProtFlags, mmap, munmap},
-            socket::{ControlMessageOwned, MsgFlags, recvmsg},
+            signal::{Signal, kill},
+            socket::{
+                ControlMessageOwned, MsgFlags, getsockopt, recvmsg, sockopt::PeerCredentials,
+            },
         },
+        unistd::Pid,
     };
     use serde::Deserialize;
 
@@ -100,7 +104,7 @@ mod linux {
         let (started, starts) = oneshot::channel();
         std::thread::spawn(move || {
             if let Err(error) = load(&vm, listener, memory, hot, started) {
-                tracing::warn!(vm, error = %format!("{error:#}"), "VM memory not loaded");
+                tracing::warn!(vm, error = %format!("{error:#}"), "VM memory not served");
             }
         });
         Ok(starts)
@@ -114,22 +118,43 @@ mod linux {
         started: oneshot::Sender<()>,
     ) -> Result<()> {
         let stream = accept(&listener)?;
-        let (uffd, regions) = receive(&stream)?;
+        let served = serve_faults(vm, &stream, memory, hot_file, started);
+        if served.is_err() {
+            kill_firecracker(&stream);
+        }
+        served
+    }
+
+    /// Firecracker keeps the userfaultfd, so a guest whose faults go unanswered hangs.
+    fn kill_firecracker(firecracker: &UnixStream) {
+        if let Ok(peer) = getsockopt(firecracker, PeerCredentials) {
+            let _ = kill(Pid::from_raw(peer.pid()), Signal::SIGKILL);
+        }
+    }
+
+    fn serve_faults(
+        vm: &str,
+        stream: &UnixStream,
+        memory: File,
+        hot_file: Option<PathBuf>,
+        started: oneshot::Sender<()>,
+    ) -> Result<()> {
+        let (uffd, regions) = receive(stream)?;
         let hot = hot_file.as_deref().and_then(read_hot);
         let recording = hot_file.is_some() && hot.is_none();
         let guest = Arc::new(Guest::new(uffd, regions, &memory, recording)?);
         let background = guest.clone();
-        let vm = vm.to_owned();
+        let loading = vm.to_owned();
         std::thread::spawn(move || {
             if let Some(hot) = hot {
-                background.load_hot(&vm, hot);
+                background.load_hot(&loading, hot);
             }
             let _ = started.send(());
             if let (true, Some(path)) = (recording, hot_file) {
-                background.record(&path, &vm);
+                background.record(&path, &loading);
             }
         });
-        guest.answer_faults(&stream)
+        guest.answer_faults(stream)
     }
 
     fn read_hot(path: &Path) -> Option<Vec<u64>> {
@@ -274,7 +299,10 @@ mod linux {
                     PollFd::new(self.uffd.as_fd(), PollFlags::POLLIN),
                     PollFd::new(firecracker.as_fd(), PollFlags::POLLIN),
                 ];
-                poll(&mut waiting, PollTimeout::NONE)?;
+                match poll(&mut waiting, PollTimeout::NONE) {
+                    Err(Errno::EINTR) => continue,
+                    ready => ready?,
+                };
                 if waiting[1]
                     .revents()
                     .is_some_and(|events| !events.is_empty())
@@ -301,7 +329,7 @@ mod linux {
                     let address = &message[FAULT_ADDRESS_AT..FAULT_ADDRESS_AT + 8];
                     Ok(Some(u64::from_ne_bytes(address.try_into()?)))
                 }
-                Ok(_) | Err(Errno::EAGAIN) => Ok(None),
+                Ok(_) | Err(Errno::EAGAIN | Errno::EINTR) => Ok(None),
                 Err(error) => Err(error.into()),
             }
         }

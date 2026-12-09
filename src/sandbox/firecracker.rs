@@ -20,6 +20,7 @@ pub mod guest;
 mod placeholders;
 pub mod sandboxd;
 mod sandboxd_pods;
+mod service_accounts;
 mod size;
 
 use api::{CreateVm, Inventory};
@@ -30,7 +31,7 @@ pub(crate) struct FirecrackerConfig {
     pub namespace: String,
     pub sandboxd_selector: String,
     pub sandboxd_port: u16,
-    pub sandboxd_token: String,
+    pub sandboxd_token_file: std::path::PathBuf,
     pub capacity: Option<capacity::CapacityConfig>,
 }
 
@@ -45,6 +46,7 @@ pub(crate) async fn provider(
 
 pub(crate) struct Fleet {
     http: reqwest::Client,
+    token: service_accounts::ProjectedToken,
     pods: sandboxd_pods::SandboxdPods,
     config: FirecrackerConfig,
     view: Mutex<FleetView>,
@@ -68,6 +70,7 @@ impl Fleet {
                 .connect_timeout(Duration::from_secs(1))
                 .timeout(Duration::from_secs(120))
                 .build()?,
+            token: service_accounts::ProjectedToken::new(config.sandboxd_token_file.clone()),
             pods: sandboxd_pods::SandboxdPods::connect(
                 &config.namespace,
                 config.sandboxd_selector.clone(),
@@ -172,7 +175,7 @@ impl Fleet {
         Ok(self
             .http
             .get(format!("http://{sandboxd}/inventory"))
-            .bearer_auth(&self.config.sandboxd_token)
+            .bearer_auth(self.token.current()?)
             .timeout(Duration::from_secs(5))
             .send()
             .await?
@@ -186,27 +189,19 @@ impl Fleet {
         sandboxd: &str,
         request: &CreateVm,
     ) -> Result<SpareHandle, Placement> {
+        let token = self.token.current().map_err(Placement::Failed)?;
         let response = self
             .http
             .post(format!("http://{sandboxd}/vms"))
-            .bearer_auth(&self.config.sandboxd_token)
+            .bearer_auth(token)
             .json(request)
             .send()
             .await
             .map_err(|error| Placement::Unavailable(error.into()))?;
         let status = response.status();
-        if matches!(
-            status,
-            reqwest::StatusCode::SERVICE_UNAVAILABLE | reqwest::StatusCode::INTERNAL_SERVER_ERROR
-        ) {
-            let reason = response.text().await.unwrap_or_default();
-            return Err(Placement::Unavailable(anyhow::anyhow!(reason)));
-        }
         if !status.is_success() {
             let reason = response.text().await.unwrap_or_default();
-            return Err(Placement::Failed(anyhow::anyhow!(
-                "sandboxd {sandboxd}: {status} {reason}"
-            )));
+            return Err(declined(sandboxd, status, reason));
         }
         response
             .json()
@@ -215,7 +210,20 @@ impl Fleet {
     }
 }
 
+fn declined(sandboxd: &str, status: reqwest::StatusCode, reason: String) -> Placement {
+    match status {
+        reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+            Placement::Full(anyhow::Error::new(super::NoCapacity).context(reason))
+        }
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR => {
+            Placement::Unavailable(anyhow::anyhow!(reason))
+        }
+        _ => Placement::Failed(anyhow::anyhow!("sandboxd {sandboxd}: {status} {reason}")),
+    }
+}
+
 enum Placement {
+    Full(anyhow::Error),
     Unavailable(anyhow::Error),
     Failed(anyhow::Error),
 }
@@ -235,7 +243,8 @@ impl SandboxCluster for Arc<Fleet> {
             code: placement.code.clone(),
             secrets: placement.secrets.clone(),
         };
-        let mut last = anyhow::anyhow!("no sandboxd has room for the VM");
+        let mut last =
+            anyhow::Error::new(super::NoCapacity).context("no sandboxd has room for the VM");
         for sandboxd in self
             .candidates(placement.node.as_deref(), memory_mib)
             .await?
@@ -247,6 +256,10 @@ impl SandboxCluster for Arc<Fleet> {
                         canonical_region: request.canonical_region.clone(),
                         ..spare
                     });
+                }
+                Err(Placement::Full(error)) => {
+                    self.placed(&sandboxd, memory_mib, true);
+                    last = error;
                 }
                 Err(Placement::Unavailable(error)) => {
                     tracing::warn!(error = %format!("{error:#}"), sandboxd, "sandboxd did not start the VM");
@@ -339,7 +352,7 @@ impl Fleet {
         let response = self
             .http
             .delete(format!("http://{sandboxd}/vms/{name}"))
-            .bearer_auth(&self.config.sandboxd_token)
+            .bearer_auth(self.token.current()?)
             .send()
             .await?;
         if response.status() != reqwest::StatusCode::NOT_FOUND {
@@ -353,7 +366,7 @@ impl Fleet {
     pub async fn drain(&self, sandboxd: &str) -> Result<()> {
         self.http
             .post(format!("http://{sandboxd}/drain"))
-            .bearer_auth(&self.config.sandboxd_token)
+            .bearer_auth(self.token.current()?)
             .send()
             .await?
             .error_for_status()?;

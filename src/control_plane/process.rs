@@ -584,7 +584,8 @@ fn firecracker_config(
             "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_PORT",
             7200,
         )? as u16,
-        sandboxd_token: required(get, "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN")?,
+        sandboxd_token_file: required(get, "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN_FILE")?
+            .into(),
     })
 }
 

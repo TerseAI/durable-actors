@@ -1,7 +1,7 @@
 use std::{
     fs::File,
     io,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
@@ -28,8 +28,9 @@ const INIT_PORT: u32 = 9000;
 /// Bounds a whole exchange with the guest's init, so a guest that stops answering can be abandoned.
 const GUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_API_ERROR: usize = 8 << 10;
-/// The guest runs customer code; a code file read back from it is the largest reply.
-const MAX_GUEST_REPLY: u64 = 64 << 20;
+/// Guests are untrusted: only a code file read back may be large.
+const MAX_GUEST_REPLY: u64 = 64 << 10;
+const MAX_CODE_REPLY: u64 = 64 << 20;
 pub(super) const LOG_PORT: u32 = 9001;
 
 #[derive(Clone)]
@@ -91,7 +92,7 @@ impl Jail {
     }
 
     pub fn give(&self, name: &str) -> Result<()> {
-        std::os::unix::fs::chown(self.path(name), Some(self.uid), Some(self.uid))?;
+        std::os::unix::fs::lchown(self.path(name), Some(self.uid), Some(self.uid))?;
         Ok(())
     }
 
@@ -181,6 +182,10 @@ impl Jail {
     }
 
     async fn ask_guest(&self, message: Value) -> Result<Value> {
+        let cap = match message["op"].as_str() {
+            Some("read") => MAX_CODE_REPLY,
+            _ => MAX_GUEST_REPLY,
+        };
         let mut reader = BufReader::new(UnixStream::connect(self.path("vsock")).await?);
         reader
             .get_mut()
@@ -199,10 +204,7 @@ impl Jail {
         reader.get_mut().write_all(&request).await?;
         drop(request);
         line.clear();
-        (&mut reader)
-            .take(MAX_GUEST_REPLY)
-            .read_line(&mut line)
-            .await?;
+        (&mut reader).take(cap).read_line(&mut line).await?;
         let reply: Value = serde_json::from_str(&line).context("guest reply")?;
         ensure!(reply["ok"] == true, "guest request failed: {reply}");
         Ok(reply)
@@ -249,15 +251,16 @@ pub(super) async fn publish(from: PathBuf, to: PathBuf, mode: u32) -> Result<()>
     .await?
 }
 
-/// The VM's user owns the jail and may have left a link or a pipe under this name.
-fn open_guest_file(path: &Path) -> io::Result<File> {
+/// The VM's user owns the jail and may have left a link, a pipe or a hard link under this name.
+pub(super) fn open_guest_file(path: &Path) -> io::Result<File> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    match file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    match metadata.is_file() && metadata.nlink() == 1 {
         true => Ok(file),
-        false => Err(io::Error::other("not a regular file")),
+        false => Err(io::Error::other("not a regular file of its own")),
     }
 }
 
@@ -305,3 +308,7 @@ pub(super) async fn create_cell_cgroups(cells: Vec<u32>) {
         })
         .await;
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/jail.rs"]
+mod tests;

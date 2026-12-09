@@ -949,7 +949,7 @@ pub(super) async fn load_snapshot(
     };
     load(jail, memory).await?;
     if let Some(starts) = starts {
-        let _ = starts.await;
+        starts.await.context("VM memory not served")?;
     }
     Ok(())
 }

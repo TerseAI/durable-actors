@@ -159,6 +159,7 @@ async fn park(
             request.snapshot,
             request.txid,
             request.base,
+            request.storage,
         )
         .await
     {
