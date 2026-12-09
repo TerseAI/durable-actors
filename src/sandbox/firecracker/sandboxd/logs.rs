@@ -1,12 +1,16 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    sync::{Arc, Mutex, OnceLock, mpsc},
+};
 
+use serde_json::value::RawValue;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     net::UnixListener,
     process::Child,
+    sync::Semaphore,
 };
-
-use serde_json::{Value, json};
 
 use super::jail::{Jail, LOG_PORT};
 use crate::actor::ActorKey;
@@ -14,6 +18,9 @@ use crate::actor::ActorKey;
 /// The guest runs customer code, so a line longer than this arrives in pieces rather than
 /// growing the sandboxd's buffer.
 const MAX_LINE: u64 = 1 << 20;
+/// Init forwards logs on one connection; more from one VM are refused rather than buffered.
+const CONNECTIONS_PER_VM: usize = 4;
+const QUEUED_LINES: usize = 65_536;
 
 #[derive(Clone, Default)]
 pub(super) struct ExitNote(Arc<Mutex<Option<String>>>);
@@ -37,7 +44,9 @@ pub(super) fn relay_console(vmm: &mut Child, vm: &str) -> ExitNote {
 
 async fn print_console(stream: impl AsyncRead + Unpin, vm: String, note: ExitNote) {
     let mut reader = BufReader::new(stream);
-    while let Some(line) = next_line(&mut reader).await {
+    let mut buffer = Vec::new();
+    while next_line(&mut reader, &mut buffer).await {
+        let line = String::from_utf8_lossy(&buffer);
         if let Some(reason) = line.trim().strip_prefix("FC_EXIT ") {
             *note.0.lock().unwrap() = Some(reason.trim().to_owned());
         }
@@ -54,61 +63,106 @@ pub(super) fn relay_host_logs(
     let _ = std::fs::remove_file(jail.path(&name));
     let listener = UnixListener::bind(jail.path(&name))?;
     jail.give(&name)?;
+    let connections = Arc::new(Semaphore::new(CONNECTIONS_PER_VM));
     Ok(tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let Ok(permit) = connections.clone().try_acquire_owned() else {
+                continue;
+            };
             let (note, source) = (note.clone(), source.clone());
             tokio::spawn(async move {
-                let mut reader = BufReader::new(stream);
-                while let Some(line) = next_line(&mut reader).await {
-                    match line.trim().strip_prefix("FC_EXIT ") {
-                        Some(reason) => *note.0.lock().unwrap() = Some(reason.trim().to_owned()),
-                        None => {
-                            println!("{}", tagged(source.as_ref(), line.trim_end_matches('\n')))
-                        }
-                    }
-                }
+                relay_connection(BufReader::new(stream), &note, source.as_ref()).await;
+                drop(permit);
             });
         }
     }))
 }
 
-fn tagged(source: Option<&LogSource>, line: &str) -> String {
-    source.map_or_else(|| line.to_owned(), |source| source.tag(line))
+async fn relay_connection(
+    mut reader: impl AsyncBufRead + Unpin,
+    note: &ExitNote,
+    source: Option<&LogSource>,
+) {
+    let mut buffer = Vec::new();
+    while next_line(&mut reader, &mut buffer).await {
+        let line = String::from_utf8_lossy(&buffer);
+        let line = line.trim_end_matches('\n');
+        match line.trim().strip_prefix("FC_EXIT ") {
+            Some(reason) => *note.0.lock().unwrap() = Some(reason.trim().to_owned()),
+            None => print(source.map_or_else(|| line.to_owned(), |source| source.tag(line))),
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct LogSource {
-    pub sandbox: String,
-    pub actor: ActorKey,
+    fields: Arc<[(&'static str, Box<RawValue>); 4]>,
 }
 
 impl LogSource {
-    pub fn tag(&self, line: &str) -> String {
-        let mut event = match serde_json::from_str(line) {
-            Ok(Value::Object(event)) => event,
-            _ => serde_json::Map::from_iter([
-                ("event".to_owned(), json!("sandbox_output")),
-                ("line".to_owned(), json!(line)),
+    pub fn new(sandbox: &str, actor: &ActorKey) -> Self {
+        let raw = |value: &str| serde_json::value::to_raw_value(value).expect("strings serialize");
+        Self {
+            fields: Arc::new([
+                ("sandbox_id", raw(sandbox)),
+                ("project_id", raw(&actor.project_id)),
+                ("actor_name", raw(&actor.actor_name)),
+                ("actor_id", raw(&actor.actor_id)),
             ]),
-        };
-        for (field, value) in [
-            ("sandbox_id", &self.sandbox),
-            ("project_id", &self.actor.project_id),
-            ("actor_name", &self.actor.actor_name),
-            ("actor_id", &self.actor.actor_id),
-        ] {
-            event.entry(field).or_insert_with(|| json!(value));
         }
-        Value::Object(event).to_string()
+    }
+
+    /// Fields are kept as written, so a host's event is only re-joined, not re-encoded.
+    pub fn tag(&self, line: &str) -> String {
+        let fallback;
+        let mut event = match serde_json::from_str::<BTreeMap<&str, &RawValue>>(line) {
+            Ok(event) => event,
+            Err(_) => {
+                fallback = serde_json::value::to_raw_value(line).expect("strings serialize");
+                BTreeMap::from([("event", sandbox_output()), ("line", &*fallback)])
+            }
+        };
+        for (field, value) in self.fields.iter() {
+            event.entry(field).or_insert(value);
+        }
+        serde_json::to_string(&event).expect("raw values serialize")
     }
 }
 
-async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
-    let mut line = Vec::new();
-    match reader.take(MAX_LINE).read_until(b'\n', &mut line).await {
-        Ok(0) | Err(_) => None,
-        Ok(_) => Some(String::from_utf8_lossy(&line).into_owned()),
+fn sandbox_output() -> &'static RawValue {
+    static EVENT: OnceLock<Box<RawValue>> = OnceLock::new();
+    EVENT.get_or_init(|| {
+        serde_json::value::to_raw_value("sandbox_output").expect("strings serialize")
+    })
+}
+
+fn print(line: String) {
+    let _ = output().try_send(line);
+}
+
+fn output() -> &'static mpsc::SyncSender<String> {
+    static OUTPUT: OnceLock<mpsc::SyncSender<String>> = OnceLock::new();
+    OUTPUT.get_or_init(|| {
+        let (lines, queued) = mpsc::sync_channel(QUEUED_LINES);
+        std::thread::spawn(move || write_lines(queued));
+        lines
+    })
+}
+
+fn write_lines(queued: mpsc::Receiver<String>) {
+    let mut out = std::io::BufWriter::new(std::io::stdout());
+    while let Ok(line) = queued.recv() {
+        let _ = writeln!(out, "{line}");
+        while let Ok(line) = queued.try_recv() {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = out.flush();
     }
+}
+
+async fn next_line(reader: &mut (impl AsyncBufRead + Unpin), buffer: &mut Vec<u8>) -> bool {
+    buffer.clear();
+    matches!(reader.take(MAX_LINE).read_until(b'\n', buffer).await, Ok(read) if read > 0)
 }
 
 #[cfg(test)]

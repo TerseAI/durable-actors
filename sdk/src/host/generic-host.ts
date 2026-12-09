@@ -18,6 +18,7 @@ async function runGenericHost(): Promise<never> {
     }
     socket.write(warmLine)
     const { entrypoint, environment } = await assignment(socket)
+    discardEntropy()
     Object.assign(process.env, environment)
     const session = new ActorSession({ ...settings, actorEntrypoint: entrypoint }, undefined, socket)
     await session.start().catch((error: unknown) => reportLoadFailure(socket, error))
@@ -74,9 +75,22 @@ async function prepareForAssignment(): Promise<void> {
     await import("durable-actors")
 }
 
+const entropy = new Uint32Array(1024)
+let drawn = entropy.length
+
 function randomFromCrypto(): number {
-    const [high = 0, low = 0] = crypto.getRandomValues(new Uint32Array(2))
+    if (drawn + 2 > entropy.length) {
+        crypto.getRandomValues(entropy)
+        drawn = 0
+    }
+    const high = entropy[drawn++] ?? 0
+    const low = entropy[drawn++] ?? 0
     return ((high >>> 5) * 67_108_864 + (low >>> 6)) / 9_007_199_254_740_992
+}
+
+/** Entropy drawn before the snapshot would repeat in every VM restored from it. */
+function discardEntropy(): void {
+    drawn = entropy.length
 }
 
 const warmLine = `${JSON.stringify({ type: "warm", protocol: 34 })}\n`

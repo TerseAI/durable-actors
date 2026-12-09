@@ -40,6 +40,9 @@ const VMM_OVERHEAD_MIB: u32 = 64;
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
 /// A guest too busy to answer in time misses one usage sample.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A cell that used less CPU than this since its last sample keeps its memory figure, without
+/// waking its guest.
+const IDLE_CELL_USEC: u64 = 2_000;
 const DEPLOYMENT_SNAPSHOT_UNUSED: Duration = Duration::from_secs(6 * 60 * 60);
 const CODE_INSTALL_CHECKS: u32 = 60;
 
@@ -83,6 +86,8 @@ struct Vm {
     tasks: Vec<AbortOnDropHandle<()>>,
     retiring: bool,
     cpu_usec: Option<(u64, Instant)>,
+    cell_usec: Option<u64>,
+    memory_bytes: Option<u64>,
     oom_kills: u64,
     furnished: bool,
 }
@@ -186,13 +191,12 @@ impl Vms {
     }
 
     pub async fn maintain(self: Arc<Self>) {
+        tokio::spawn(self.clone().report_usage_every(telemetry::USAGE_INTERVAL));
         let mut reap = tokio::time::interval(REAP_INTERVAL);
-        let mut usage = tokio::time::interval(telemetry::USAGE_INTERVAL);
         let mut collect = tokio::time::interval(Duration::from_secs(60));
         loop {
             tokio::select! {
                 _ = reap.tick() => self.reap().await,
-                _ = usage.tick() => self.report_usage().await,
                 _ = collect.tick() => {
                     self.code.collect(DEPLOYMENT_SNAPSHOT_UNUSED).await;
                     if let Err(error) = self.parked.collect().await {
@@ -247,6 +251,8 @@ impl Vms {
                 tasks: Vec::new(),
                 retiring: false,
                 cpu_usec: None,
+                cell_usec: None,
+                memory_bytes: None,
                 oom_kills: 0,
                 furnished: false,
             },
@@ -302,10 +308,7 @@ impl Vms {
         };
         let spawned = marks.lap();
         let exit = relay_console(&mut vmm, &request.name);
-        let source = LogSource {
-            sandbox: request.name.clone(),
-            actor: request.actor.clone(),
-        };
+        let source = LogSource::new(&request.name, &request.actor);
         let tasks = vec![AbortOnDropHandle::new(relay_host_logs(
             &jail,
             exit.clone(),
@@ -577,45 +580,81 @@ impl Vms {
         self.state.lock().unwrap().free_cells.push_back(vm.cell);
     }
 
+    async fn report_usage_every(self: Arc<Self>, every: Duration) {
+        let mut usage = tokio::time::interval(every);
+        usage.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            usage.tick().await;
+            self.report_usage().await;
+        }
+    }
+
     async fn report_usage(&self) {
-        let running: Vec<(String, Jail)> = {
-            let state = self.state.lock().unwrap();
-            let running = state.vms.iter().filter(|(_, vm)| vm.vmm.is_some());
-            running
-                .map(|(name, vm)| (name.clone(), vm.jail.clone()))
-                .collect()
-        };
-        let measured = join_all(running.into_iter().map(|(name, jail)| async move {
+        let (polled, idle) = self.poll_list();
+        let measured = join_all(polled.into_iter().map(|(name, jail)| async move {
             let usage = tokio::time::timeout(USAGE_TIMEOUT, jail.guest(json!({"op": "usage"})));
             Some((name, usage.await.ok()?.ok()?))
         }))
         .await;
-        let samples = self.samples(measured.into_iter().flatten().collect());
+        let samples = self.samples(measured.into_iter().flatten().collect(), idle);
         if let Err(error) = self.telemetry.usage(samples).await {
             tracing::warn!(error = %format!("{error:#}"), "VM usage not reported");
         }
     }
 
-    fn samples(&self, measured: Vec<(String, serde_json::Value)>) -> Vec<Sample> {
+    fn poll_list(&self) -> (Vec<(String, Jail)>, Vec<String>) {
+        let (mut polled, mut idle) = (Vec::new(), Vec::new());
+        let mut state = self.state.lock().unwrap();
+        for (name, vm) in state.vms.iter_mut().filter(|(_, vm)| vm.vmm.is_some()) {
+            let cell_usec = telemetry::cpu_usec(&vm.jail.cgroup());
+            let quiet = matches!((vm.cell_usec, cell_usec, vm.memory_bytes),
+                (Some(before), Some(now), Some(_)) if now.saturating_sub(before) < IDLE_CELL_USEC);
+            vm.cell_usec = cell_usec;
+            match quiet {
+                true => idle.push(name.clone()),
+                false => polled.push((name.clone(), vm.jail.clone())),
+            }
+        }
+        (polled, idle)
+    }
+
+    fn samples(
+        &self,
+        measured: Vec<(String, serde_json::Value)>,
+        idle: Vec<String>,
+    ) -> Vec<Sample> {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
-        measured
+        let idle = idle.into_iter().filter_map(|sandbox| {
+            let memory_bytes = state.vms.get(&sandbox)?.memory_bytes?;
+            Some(Sample {
+                sandbox,
+                memory_bytes,
+                cores: Some(0.0),
+            })
+        });
+        let idle: Vec<Sample> = idle.collect();
+        let mut samples: Vec<Sample> = measured
             .into_iter()
             .filter_map(|(sandbox, usage)| {
                 let vm = state.vms.get_mut(&sandbox)?;
                 let used = usage["cpu_usec"].as_u64()?;
+                let memory_bytes = usage["memory_bytes"].as_u64()?;
                 let cores = vm.cpu_usec.map(|(before, at)| {
                     used.saturating_sub(before) as f64
                         / now.duration_since(at).as_micros().max(1) as f64
                 });
                 vm.cpu_usec = Some((used, now));
+                vm.memory_bytes = Some(memory_bytes);
                 Some(Sample {
                     sandbox,
-                    memory_bytes: usage["memory_bytes"].as_u64()?,
+                    memory_bytes,
                     cores,
                 })
             })
-            .collect()
+            .collect();
+        samples.extend(idle);
+        samples
     }
 
     fn handle(&self, name: &str, cell: u32, token: String) -> SpareHandle {

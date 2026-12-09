@@ -111,6 +111,16 @@ impl Telemetry {
 
 /// How many processes the cgroup's memory limit has killed; cells reuse their cgroup, so a VM
 /// compares this with the count when it started.
+pub(super) fn cpu_usec(cgroup: &Path) -> Option<u64> {
+    std::fs::read_to_string(cgroup.join("cpu.stat"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("usage_usec "))?
+        .trim()
+        .parse()
+        .ok()
+}
+
 pub(super) fn oom_kills(cgroup: &Path) -> u64 {
     std::fs::read_to_string(cgroup.join("memory.events"))
         .ok()

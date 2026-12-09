@@ -47,8 +47,11 @@ sysctl -qw net.ipv4.ip_forward=1
 # default cap of 1024 stops new VMs from reaching anything at ~340.
 sysctl -qw net.ipv4.neigh.default.gc_thresh1=16384 net.ipv4.neigh.default.gc_thresh2=32768 \
     net.ipv4.neigh.default.gc_thresh3=65536
-iptables -t nat -D PREROUTING -j FC-INGRESS 2>/dev/null || true
-iptables -t nat -D OUTPUT -m addrtype --dst-type LOCAL -j FC-INGRESS 2>/dev/null || true
+for chain in PREROUTING OUTPUT; do
+    iptables -t nat -S "$chain" | grep -- '-j FC-INGRESS' | sed 's/^-A/-D/' | while read -r rule; do
+        iptables -t nat $rule
+    done
+done
 iptables -t nat -D POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -j MASQUERADE 2>/dev/null || true
 iptables -D FORWARD -i fcv+ -j FC-EGRESS 2>/dev/null || true
 iptables -D FORWARD -o fcv+ -j ACCEPT 2>/dev/null || true
@@ -57,8 +60,10 @@ iptables -D INPUT -i fcv+ -j FC-HOST 2>/dev/null || true
     echo '*nat'
     echo ':FC-INGRESS - [0:0]'
     echo '-A POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -j MASQUERADE'
-    echo '-A PREROUTING -j FC-INGRESS'
-    echo '-A OUTPUT -m addrtype --dst-type LOCAL -j FC-INGRESS'
+    # Only connections to cell ports walk the per-cell rules.
+    ports="20000:$((20001 + 2 * count))"
+    echo "-A PREROUTING -p tcp --dport $ports -j FC-INGRESS"
+    echo "-A OUTPUT -p tcp --dport $ports -m addrtype --dst-type LOCAL -j FC-INGRESS"
     n=0
     while [ "$n" -le "$count" ]; do
         guest="10.200.$((n / 64)).$((n % 64 * 4 + 2))"

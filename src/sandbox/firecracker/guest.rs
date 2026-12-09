@@ -50,6 +50,7 @@ const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
 const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
 const MAX_LOG_LINE: u64 = 1 << 20;
 const MAX_QUEUED_LOGS: usize = 8 << 20;
+const LOG_BATCH_BYTES: usize = 64 << 10;
 
 pub fn run() -> Result<()> {
     mount_filesystems()?;
@@ -244,15 +245,20 @@ fn forward_logs(output: impl Read + Send + 'static) {
         }
     });
     let mut connection: Option<File> = None;
-    for line in pending {
-        queued.fetch_sub(line.len(), Ordering::Relaxed);
+    while let Ok(mut batch) = pending.recv() {
+        while batch.len() < LOG_BATCH_BYTES
+            && let Ok(line) = pending.try_recv()
+        {
+            batch.extend_from_slice(&line);
+        }
+        queued.fetch_sub(batch.len(), Ordering::Relaxed);
         loop {
             if connection.is_none() {
                 connection = connect_node(LOG_PORT).ok();
             }
             match connection
                 .as_mut()
-                .map(|connection| connection.write_all(&line))
+                .map(|connection| connection.write_all(&batch))
             {
                 Some(Ok(())) => break,
                 _ => {

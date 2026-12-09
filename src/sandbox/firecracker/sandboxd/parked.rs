@@ -47,11 +47,16 @@ impl ParkedDatabases {
     }
 
     pub async fn collect(&self) -> Result<()> {
-        let entries = actors(&self.directory)?;
-        let disk = nix::sys::statvfs::statvfs(&self.directory)?;
-        let block = disk.fragment_size();
-        let total = u64::from(disk.blocks()) * block;
-        let used = total.saturating_sub(u64::from(disk.blocks_available()) * block);
+        let directory = self.directory.clone();
+        let (entries, total, used) = tokio::task::spawn_blocking(move || {
+            let entries = actors(&directory)?;
+            let disk = nix::sys::statvfs::statvfs(&directory)?;
+            let block = disk.fragment_size();
+            let total = u64::from(disk.blocks()) * block;
+            let used = total.saturating_sub(u64::from(disk.blocks_available()) * block);
+            anyhow::Ok((entries, total, used))
+        })
+        .await??;
         let limit = (total as f64 * self.disk_share) as u64;
         for path in evictions(entries, SystemTime::now(), self.retention, used, limit) {
             if let Err(error) = tokio::fs::remove_dir_all(&path).await {
