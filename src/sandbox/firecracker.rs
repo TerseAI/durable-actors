@@ -22,7 +22,7 @@ pub mod sandboxd;
 mod sandboxd_pods;
 mod size;
 
-use api::{CreateVm, Drain, Inventory};
+use api::{CreateVm, Inventory};
 use size::VmSize;
 
 #[derive(Clone)]
@@ -49,7 +49,7 @@ pub(crate) struct Fleet {
     config: FirecrackerConfig,
     view: Mutex<FleetView>,
     surveying: tokio::sync::Mutex<()>,
-    hosts: tokio::sync::Mutex<Option<(Instant, HashMap<String, bool>)>>,
+    hosts: tokio::sync::Mutex<Option<(Instant, HashSet<String>)>>,
 }
 
 #[derive(Default)]
@@ -123,16 +123,11 @@ impl Fleet {
 
     async fn survey(&self) -> Result<HashMap<String, Inventory>> {
         let daemons = self.daemons().await?;
-        let surveyed = futures_util::future::join_all(daemons.iter().map(|(sandboxd, leaving)| {
-            let inventory = self.inventory(sandboxd);
-            async move {
-                let inventory = inventory.await;
-                (
-                    sandboxd.clone(),
-                    inventory.map(|inventory| inventory.leaving(*leaving)),
-                )
-            }
-        }))
+        let surveyed = futures_util::future::join_all(
+            daemons
+                .iter()
+                .map(|sandboxd| async move { (sandboxd.clone(), self.inventory(sandboxd).await) }),
+        )
         .await;
         Ok(surveyed
             .into_iter()
@@ -155,22 +150,19 @@ impl Fleet {
         }
     }
 
-    async fn daemons(&self) -> Result<HashMap<String, bool>> {
+    async fn daemons(&self) -> Result<HashSet<String>> {
         let mut hosts = self.hosts.lock().await;
         if let Some((listed, daemons)) = hosts.as_ref()
             && listed.elapsed() < HOST_LISTING_INTERVAL
         {
             return Ok(daemons.clone());
         }
-        let daemons: HashMap<String, bool> = self
+        let daemons: HashSet<String> = self
             .pods
-            .running()
+            .addresses()
             .await?
             .into_iter()
-            .map(|sandboxd| {
-                let address = format!("{}:{}", sandboxd.address, self.config.sandboxd_port);
-                (address, sandboxd.leaving)
-            })
+            .map(|address| format!("{address}:{}", self.config.sandboxd_port))
             .collect();
         *hosts = Some((Instant::now(), daemons.clone()));
         Ok(daemons)
@@ -279,8 +271,8 @@ impl SandboxCluster for Arc<Fleet> {
     async fn retire_spare(&self, spare: &SpareHandle) -> Result<()> {
         if spare.resource_id.is_empty() {
             // Its creation never answered, so the VM may be on any sandboxd.
-            for sandboxd in self.daemons().await?.keys() {
-                self.delete_vm(sandboxd, &spare.name).await?;
+            for sandboxd in self.daemons().await? {
+                self.delete_vm(&sandboxd, &spare.name).await?;
             }
             return Ok(());
         }
@@ -297,7 +289,7 @@ impl SandboxCluster for Arc<Fleet> {
         let running = futures_util::future::join_all(
             daemons
                 .into_iter()
-                .filter(|sandboxd| listed.contains_key(*sandboxd))
+                .filter(|sandboxd| listed.contains(*sandboxd))
                 .map(|sandboxd| async move { (sandboxd, self.inventory(sandboxd).await) }),
         )
         .await
@@ -358,24 +350,9 @@ impl Fleet {
 }
 
 impl Fleet {
-    pub async fn drain(&self, sandboxd: &str, deadline: Duration) -> Result<()> {
-        let drain = Drain {
-            deadline_seconds: Some(deadline.as_secs()),
-        };
-        let request = self
-            .http
+    pub async fn drain(&self, sandboxd: &str) -> Result<()> {
+        self.http
             .post(format!("http://{sandboxd}/drain"))
-            .json(&drain);
-        self.send(request).await
-    }
-
-    pub async fn undrain(&self, sandboxd: &str) -> Result<()> {
-        self.send(self.http.delete(format!("http://{sandboxd}/drain")))
-            .await
-    }
-
-    async fn send(&self, request: reqwest::RequestBuilder) -> Result<()> {
-        request
             .bearer_auth(&self.config.sandboxd_token)
             .send()
             .await?

@@ -13,54 +13,29 @@ use super::executor_cgroup::ExecutorCgroup;
 
 pub(crate) const OUT_OF_MEMORY: &str = "out_of_memory";
 
-pub(super) trait MemoryKills: Send + Sync {
-    fn count(&self) -> Option<u64>;
-}
-
-/// Outside a cgroup this counts every OOM kill on the machine; gVisor has neither counter.
-pub(super) struct KernelMemoryKills {
-    cgroup: Option<ExecutorCgroup>,
-}
-
-impl KernelMemoryKills {
-    pub(super) fn new(cgroup: Option<ExecutorCgroup>) -> Self {
-        Self { cgroup }
-    }
-}
-
-impl MemoryKills for KernelMemoryKills {
-    fn count(&self) -> Option<u64> {
-        let counters = match &self.cgroup {
-            Some(cgroup) => cgroup.memory_events(),
-            None => std::fs::read_to_string("/proc/vmstat").ok(),
-        };
-        kill_count(&counters?)
-    }
-}
-
 pub(super) struct MemoryWatchedExecutor {
     executor: Arc<dyn ActorExecutor>,
-    kills: Arc<dyn MemoryKills>,
-    kills_at_start: Option<u64>,
+    cgroup: ExecutorCgroup,
+    kills_at_start: u64,
     limit_mib: Option<u32>,
 }
 
 impl MemoryWatchedExecutor {
     pub(super) fn new(
         executor: Arc<dyn ActorExecutor>,
-        kills: Arc<dyn MemoryKills>,
+        cgroup: ExecutorCgroup,
         limit_mib: Option<u32>,
     ) -> Self {
         Self {
-            kills_at_start: kills.count(),
+            kills_at_start: cgroup.oom_kills(),
             executor,
-            kills,
+            cgroup,
             limit_mib,
         }
     }
 
     fn failure(&self) -> Option<ActorInvocationFailure> {
-        killed_for_memory(self.kills_at_start, self.kills.count()).then(|| ActorInvocationFailure {
+        (self.cgroup.oom_kills() > self.kills_at_start).then(|| ActorInvocationFailure {
             code: OUT_OF_MEMORY.into(),
             message: message(self.limit_mib),
         })
@@ -116,25 +91,12 @@ impl ActorExecutor for MemoryWatchedExecutor {
     }
 }
 
-fn killed_for_memory(at_start: Option<u64>, now: Option<u64>) -> bool {
-    matches!((at_start, now), (Some(at_start), Some(now)) if now > at_start)
-}
-
 fn message(limit_mib: Option<u32>) -> String {
     let limit = match limit_mib {
         Some(limit) => format!("its {limit} MiB memory limit"),
         None => "the memory of its sandbox".into(),
     };
     format!("the actor exceeded {limit} and was stopped")
-}
-
-fn kill_count(counters: &str) -> Option<u64> {
-    counters
-        .lines()
-        .find_map(|line| line.strip_prefix("oom_kill "))?
-        .trim()
-        .parse()
-        .ok()
 }
 
 #[cfg(test)]

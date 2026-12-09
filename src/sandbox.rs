@@ -288,9 +288,8 @@ pub trait SandboxProvider: Send + Sync {
         Ok(())
     }
 
-    fn prestart(&self, _request: CreateSpareRequest) {}
+    fn prestart(&self, _request: CreateSpareRequest, _secret_refs: &[String]) {}
     fn abandon_prestart(&self, _name: &str) {}
-    fn prefetch_secrets(&self, _name: &str, _project_id: &str, _revision: &[String]) {}
 
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle>;
     async fn terminate_hosts(&self, request: &TerminateHostsRequest) -> Result<HostTermination>;

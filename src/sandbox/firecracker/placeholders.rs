@@ -1,15 +1,12 @@
 //! One placeholder pod per node: the cluster autoscaler adds a node for each pod that fits nowhere.
 
 use anyhow::{Context, Result};
-use async_trait::async_trait;
 use k8s_openapi::api::{apps::v1::Deployment, core::v1::Pod};
 use kube::{
     Api, ResourceExt,
     api::{ListParams, Patch, PatchParams},
 };
 use serde_json::json;
-
-use super::capacity::Nodes;
 
 /// A shrinking ReplicaSet deletes the pod with the lowest deletion cost first.
 const DELETION_COST: &str = "controller.kubernetes.io/pod-deletion-cost";
@@ -43,9 +40,8 @@ impl Placeholders {
     }
 }
 
-#[async_trait]
-impl Nodes for Placeholders {
-    async fn target(&self) -> Result<u32> {
+impl Placeholders {
+    pub async fn target(&self) -> Result<u32> {
         let scale = self
             .deployments
             .get_scale(&self.deployment)
@@ -55,7 +51,7 @@ impl Nodes for Placeholders {
         Ok(replicas.max(0) as u32)
     }
 
-    async fn resize(&self, nodes: u32) -> Result<()> {
+    pub async fn resize(&self, nodes: u32) -> Result<()> {
         let scale = Patch::Merge(json!({ "spec": { "replicas": nodes } }));
         self.deployments
             .patch_scale(&self.deployment, &PatchParams::default(), &scale)
@@ -64,7 +60,7 @@ impl Nodes for Placeholders {
         Ok(())
     }
 
-    async fn release(&self, node: &str) -> Result<()> {
+    pub async fn release(&self, node: &str) -> Result<()> {
         let first_to_go = Patch::Merge(json!({
             "metadata": { "annotations": { DELETION_COST: "-1" } }
         }));
@@ -77,7 +73,7 @@ impl Nodes for Placeholders {
         Ok(())
     }
 
-    async fn holds(&self, node: &str) -> Result<bool> {
+    pub async fn holds(&self, node: &str) -> Result<bool> {
         let pods = self.on_node(node).await?;
         Ok(pods
             .iter()

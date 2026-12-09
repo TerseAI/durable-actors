@@ -283,7 +283,6 @@ pub(super) async fn create_private(directory: &Path) -> Result<()> {
 /// The guest isn't trusted: every file is checked against the bundle's digest.
 pub(super) async fn read_code(jail: &Jail, bundle: &ActorBundle, root: &Path) -> Result<()> {
     for file in &bundle.files {
-        crate::bundle::validate_path(&file.path)?;
         let mut reply = jail.guest(json!({"op": "read", "path": file.path})).await?;
         let Value::String(data) = reply["data"].take() else {
             bail!("guest sent no code");

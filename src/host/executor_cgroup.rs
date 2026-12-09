@@ -1,11 +1,11 @@
 //! The executor joins the actor's memory cgroup once warm, so startup isn't charged to the actor.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use tokio::process::Child;
 
-pub(super) struct ExecutorCgroup(PathBuf);
+pub(super) struct ExecutorCgroup(pub(super) PathBuf);
 
 impl ExecutorCgroup {
     pub(super) fn from_env() -> Option<Self> {
@@ -18,9 +18,21 @@ impl ExecutorCgroup {
             .context("move the executor into the actor's cgroup")
     }
 
-    pub(super) fn memory_events(&self) -> Option<String> {
-        std::fs::read_to_string(self.0.join("memory.events")).ok()
+    pub(super) fn oom_kills(&self) -> u64 {
+        oom_kills(&self.0)
     }
+}
+
+pub(crate) fn oom_kills(cgroup: &Path) -> u64 {
+    std::fs::read_to_string(cgroup.join("memory.events"))
+        .ok()
+        .and_then(|events| {
+            events
+                .lines()
+                .find_map(|line| line.strip_prefix("oom_kill "))
+                .and_then(|count| count.trim().parse().ok())
+        })
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -123,18 +123,6 @@ pub(super) fn cpu_usec(cgroup: &Path) -> Option<u64> {
         .ok()
 }
 
-pub(super) fn oom_kills(cgroup: &Path) -> u64 {
-    std::fs::read_to_string(cgroup.join("memory.events"))
-        .ok()
-        .and_then(|events| {
-            events
-                .lines()
-                .find_map(|line| line.strip_prefix("oom_kill "))
-                .and_then(|count| count.trim().parse().ok())
-        })
-        .unwrap_or(0)
-}
-
 pub(super) fn node_capacity(inventory: &Inventory, cells: u32, disk: &DiskUse) {
     tracing::info!(
         event = "firecracker_node_capacity",

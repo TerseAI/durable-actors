@@ -1,11 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
-use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use super::{FirecrackerConfig, Fleet, api::Inventory, placeholders::Placeholders};
@@ -27,30 +25,6 @@ const INTERVAL: Duration = Duration::from_secs(15);
 const GROW_AT_PERCENT: u64 = 75;
 const LOW_BELOW_PERCENT: u64 = 35;
 const LOW_PERIOD: Duration = Duration::from_secs(15 * 60);
-const DRAIN_DEADLINE: Duration = Duration::from_secs(15 * 60);
-
-#[async_trait]
-pub(crate) trait Nodes: Send + Sync {
-    async fn target(&self) -> Result<u32>;
-    async fn resize(&self, nodes: u32) -> Result<()>;
-    async fn release(&self, node: &str) -> Result<()>;
-    async fn holds(&self, node: &str) -> Result<bool>;
-}
-
-#[async_trait]
-pub(crate) trait Drains: Send + Sync {
-    async fn drain(&self, sandboxd: &str, draining: bool) -> Result<()>;
-}
-
-#[async_trait]
-impl Drains for Arc<Fleet> {
-    async fn drain(&self, sandboxd: &str, draining: bool) -> Result<()> {
-        match draining {
-            true => Fleet::drain(self, sandboxd, DRAIN_DEADLINE).await,
-            false => self.undrain(sandboxd).await,
-        }
-    }
-}
 
 pub(crate) async fn run(config: FirecrackerConfig, stop: CancellationToken) {
     let Some(capacity) = config.capacity.clone() else {
@@ -75,20 +49,17 @@ pub(crate) async fn run(config: FirecrackerConfig, stop: CancellationToken) {
 }
 
 struct Capacity {
-    fleet: Arc<Fleet>,
-    nodes: Box<dyn Nodes>,
-    drains: Option<Box<dyn Drains>>,
+    fleet: Fleet,
+    nodes: Placeholders,
     limits: Limits,
     low_since: Option<Instant>,
 }
 
 impl Capacity {
     async fn connect(config: FirecrackerConfig, capacity: CapacityConfig) -> Result<Self> {
-        let fleet = Arc::new(Fleet::new(config).await?);
         Ok(Self {
-            nodes: Box::new(Placeholders::connect(&capacity.namespace, capacity.deployment).await?),
-            drains: Some(Box::new(fleet.clone())),
-            fleet,
+            nodes: Placeholders::connect(&capacity.namespace, capacity.deployment).await?,
+            fleet: Fleet::new(config).await?,
             limits: capacity.limits,
             low_since: None,
         })
@@ -111,39 +82,26 @@ impl Capacity {
         };
         let step = observed.step(self.limits, self.low_for(observed.low(self.limits)));
         report(&observed, &step);
-        let undrain = observed.draining.filter(|_| !observed.given_up);
-        self.apply(step, undrain).await
+        self.apply(step).await
     }
 
     fn low_for(&mut self, low: bool) -> Duration {
-        if !low || self.drains.is_none() {
+        if !low {
             self.low_since = None;
             return Duration::ZERO;
         }
         self.low_since.get_or_insert_with(Instant::now).elapsed()
     }
 
-    async fn apply(&self, step: Step, undrain: Option<String>) -> Result<()> {
+    async fn apply(&self, step: Step) -> Result<()> {
         match step {
             Step::Hold => Ok(()),
-            Step::Grow(nodes) => {
-                if let Some(sandboxd) = undrain {
-                    self.drain(&sandboxd, false).await?;
-                }
-                self.nodes.resize(nodes).await
-            }
-            Step::Drain(sandboxd) => self.drain(&sandboxd, true).await,
+            Step::Grow(nodes) => self.nodes.resize(nodes).await,
+            Step::Drain(sandboxd) => self.fleet.drain(&sandboxd).await,
             Step::Remove { node, nodes } => {
                 self.nodes.release(&node).await?;
                 self.nodes.resize(nodes).await
             }
-        }
-    }
-
-    async fn drain(&self, sandboxd: &str, draining: bool) -> Result<()> {
-        match &self.drains {
-            Some(drains) => drains.drain(sandboxd, draining).await,
-            None => Ok(()),
         }
     }
 }
@@ -151,7 +109,7 @@ impl Capacity {
 fn drained(daemons: &HashMap<String, Inventory>) -> Option<String> {
     daemons
         .iter()
-        .filter(|(_, inventory)| inventory.draining && !inventory.leaving)
+        .filter(|(_, inventory)| inventory.draining && !inventory.stopping)
         .map(|(sandboxd, _)| sandboxd)
         .min()
         .cloned()

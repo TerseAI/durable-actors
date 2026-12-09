@@ -78,7 +78,7 @@ struct State {
     next_id: u64,
     vms: HashMap<String, Vm>,
     draining: bool,
-    drain: Option<JoinHandle<()>>,
+    stopping: bool,
 }
 
 struct StandbyVmm {
@@ -177,7 +177,7 @@ impl Vms {
             used_mib: self.memory.used_mib(),
             vms: state.vms.keys().cloned().collect(),
             draining: state.draining,
-            leaving: false,
+            stopping: state.stopping,
         }
     }
 
@@ -221,31 +221,35 @@ impl Vms {
         }
     }
 
-    pub fn start_drain(self: &Arc<Self>, deadline: Option<Duration>) {
+    pub fn start_drain(self: &Arc<Self>) {
+        if std::mem::replace(&mut self.state.lock().unwrap().draining, true) {
+            return;
+        }
         let vms = self.clone();
-        let drain = tokio::spawn(async move { vms.drain(deadline).await });
-        if let Some(earlier) = self.state.lock().unwrap().drain.replace(drain) {
-            earlier.abort();
-        }
+        tokio::spawn(async move { vms.drain().await });
     }
 
-    pub fn undrain(&self) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(drain) = state.drain.take() {
-            drain.abort();
+    pub async fn stop(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.draining = true;
+            state.stopping = true;
         }
-        state.draining = false;
+        self.drain().await;
     }
 
-    pub async fn drain(&self, deadline: Option<Duration>) {
-        let deadline = deadline.unwrap_or(self.config.drain_deadline);
-        self.state.lock().unwrap().draining = true;
+    async fn drain(&self) {
+        let deadline = self.config.drain_deadline;
         tracing::info!(event = "sandboxd_draining", deadline_s = deadline.as_secs());
         if self.emptied(deadline).await {
             return;
         }
-        self.stop_hosts().await;
-        if !self.emptied(STOP_GRACE + KILL_WAIT).await {
+        let names: Vec<String> = self.state.lock().unwrap().vms.keys().cloned().collect();
+        let retired = join_all(names.iter().map(|name| self.retire(name))).await;
+        if retired
+            .iter()
+            .any(|retired| matches!(retired, Retired::Running))
+        {
             tracing::warn!(
                 event = "sandboxd_drain_incomplete",
                 "VMs outlived the drain"
@@ -294,19 +298,6 @@ impl Vms {
             tracing::info!(event = "sandboxd_drained");
         }
         emptied
-    }
-
-    async fn stop_hosts(&self) {
-        let running: Vec<(String, Jail)> = {
-            let state = self.state.lock().unwrap();
-            let running = state.vms.iter().filter_map(|(name, vm)| {
-                vm.vmm.as_ref()?.signals.stopping.cancel();
-                Some((name.clone(), vm.jail.clone()))
-            });
-            running.collect()
-        };
-        tracing::info!(event = "sandboxd_stopping_hosts", vms = running.len());
-        join_all(running.iter().map(|(vm, jail)| stop_host(vm, jail))).await;
     }
 
     fn size(&self, resources: &crate::sandbox::ResourceLimits) -> VmSize {
@@ -637,7 +628,7 @@ impl Vms {
         let mut state = self.state.lock().unwrap();
         let vm = state.vm_mut(id).context("VM retired while starting")?;
         vm.vmm = Some(self.watch(id, vmm));
-        vm.oom_kills = telemetry::oom_kills(&vm.jail.cgroup());
+        vm.oom_kills = crate::host::executor_cgroup::oom_kills(&vm.jail.cgroup());
         vm.exit = exit;
         vm.tasks = tasks;
         ensure!(!vm.retiring, "VM retired while starting");
@@ -720,7 +711,7 @@ impl Vms {
         let exit = classify(
             vm.retiring,
             vm.exit.reason().as_deref(),
-            telemetry::oom_kills(&vm.jail.cgroup()) > vm.oom_kills,
+            crate::host::executor_cgroup::oom_kills(&vm.jail.cgroup()) > vm.oom_kills,
         );
         tracing::info!(event = "firecracker_vm_exited", vm = %sandbox, exit = ?exit,
             retired = vm.retiring);

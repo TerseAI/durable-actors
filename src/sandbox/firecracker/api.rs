@@ -26,27 +26,15 @@ pub(crate) struct Inventory {
     pub vms: Vec<String>,
     #[serde(default)]
     pub draining: bool,
-    #[serde(skip)]
-    pub leaving: bool,
+    #[serde(default)]
+    pub stopping: bool,
 }
 
 impl Inventory {
     pub fn free_mib(&self) -> u64 {
-        match self.draining || self.leaving {
+        match self.draining {
             true => 0,
             false => self.memory_mib.saturating_sub(self.used_mib),
         }
     }
-
-    pub fn leaving(mut self, leaving: bool) -> Self {
-        self.leaving = leaving;
-        self
-    }
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Drain {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deadline_seconds: Option<u64>,
 }

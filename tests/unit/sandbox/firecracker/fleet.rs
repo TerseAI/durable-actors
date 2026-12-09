@@ -7,29 +7,21 @@ fn sandboxd(node: &str, memory_mib: u64, used_mib: u64) -> Inventory {
         used_mib,
         vms: Vec::new(),
         draining: false,
-        leaving: false,
+        stopping: false,
     }
 }
 
 #[test]
-fn a_draining_or_leaving_sandboxd_gets_no_vm_but_stays_in_the_fleet() {
+fn a_draining_sandboxd_gets_no_vm() {
     let draining = Inventory {
         draining: true,
         ..sandboxd("node-a", 1000, 0)
     };
     let daemons = HashMap::from([
         ("a:7200".to_owned(), draining),
-        (
-            "b:7200".to_owned(),
-            sandboxd("node-b", 1000, 0).leaving(true),
-        ),
-        (
-            "c:7200".to_owned(),
-            sandboxd("node-c", 1000, 900).leaving(false),
-        ),
+        ("c:7200".to_owned(), sandboxd("node-c", 1000, 900)),
     ]);
     assert_eq!(order(&daemons, Some("node-a"), 100), ["c:7200"]);
-    assert_eq!(daemons.len(), 3);
 }
 
 #[test]

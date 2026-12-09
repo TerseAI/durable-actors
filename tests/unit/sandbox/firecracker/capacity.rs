@@ -14,7 +14,7 @@ fn sandboxd(node: &str, used_mib: u64, vms: usize) -> (String, Inventory) {
             used_mib,
             vms: (0..vms).map(|vm| format!("vm-{vm}")).collect(),
             draining: false,
-            leaving: false,
+            stopping: false,
         },
     )
 }
@@ -121,13 +121,10 @@ fn removes_the_drained_node_once_when_it_is_empty() {
 fn a_drain_is_read_back_from_its_sandboxd_but_a_rollout_is_not_one() {
     let (b, mut drained_b) = sandboxd("b", 0, 0);
     drained_b.draining = true;
-    let (c, mut rolling_c) = sandboxd("c", 0, 0);
-    rolling_c.draining = true;
-    let daemons = HashMap::from([
-        sandboxd("a", 0, 0),
-        (b, drained_b),
-        (c, rolling_c.leaving(true)),
-    ]);
+    let (c, mut stopping_c) = sandboxd("c", 0, 0);
+    stopping_c.draining = true;
+    stopping_c.stopping = true;
+    let daemons = HashMap::from([sandboxd("a", 0, 0), (b, drained_b), (c, stopping_c)]);
     assert_eq!(drained(&daemons), Some("b:7200".into()));
 }
 

@@ -90,7 +90,6 @@ async fn prewarmed_assignment_uses_ready_host_without_creating_a_pod() -> Result
     });
     let provider = RemoteSandboxProvider {
         prestarts: Default::default(),
-        secret_fetches: Default::default(),
         name: "gke",
         cluster: cluster.clone(),
         secrets: Arc::new(Secrets::default()),
@@ -216,7 +215,6 @@ impl HostAssignment for ExpiredAssignment {
 async fn assignment_rejects_a_host_whose_lease_expired_before_its_reply() -> Result<()> {
     let provider = RemoteSandboxProvider {
         prestarts: Default::default(),
-        secret_fetches: Default::default(),
         name: "gke",
         secrets: Arc::new(Secrets::default()),
         cluster: Arc::new(Cluster {
@@ -239,7 +237,6 @@ async fn modal_assignment_failure_retires_the_claimed_spare() -> Result<()> {
     });
     let provider = RemoteSandboxProvider {
         prestarts: Default::default(),
-        secret_fetches: Default::default(),
         name: "modal",
         secrets: Arc::new(Secrets::default()),
         cluster: cluster.clone(),
@@ -476,7 +473,6 @@ async fn a_sandbox_that_starts_for_its_actor_starts_with_the_secrets_its_host_is
     let secrets = Arc::new(Secrets::default());
     let provider = RemoteSandboxProvider {
         prestarts: Default::default(),
-        secret_fetches: Default::default(),
         name: "firecracker",
         cluster: cluster.clone(),
         secrets: secrets.clone(),
@@ -484,10 +480,8 @@ async fn a_sandbox_that_starts_for_its_actor_starts_with_the_secrets_its_host_is
     };
     let mut request = actor_request()?;
     request.spare = None;
-    let name = actor_sandbox_name(&request.session_id);
 
-    provider.prefetch_secrets(&name, "project", &request.secret_refs);
-    provider.prestart(spare_request(&request));
+    provider.prestart(spare_request(&request), &request.secret_refs);
     provider.ensure_host(&request).await?;
 
     assert_eq!(*cluster.started_with.lock().unwrap(), [customer_secrets()]);
@@ -504,7 +498,6 @@ async fn a_sandbox_that_starts_for_its_actor_does_not_start_without_its_secrets(
     let cluster = Arc::new(ActorCluster::default());
     let provider = RemoteSandboxProvider {
         prestarts: Default::default(),
-        secret_fetches: Default::default(),
         name: "firecracker",
         cluster: cluster.clone(),
         secrets: Arc::new(UnavailableSecrets),

@@ -120,7 +120,7 @@ async fn a_draining_sandboxd_starts_no_vm_and_has_no_free_memory() -> Result<()>
     let vms = vms(directory.path()).await?;
     let size = vms.size(&Default::default());
 
-    vms.drain(Some(Duration::ZERO)).await;
+    vms.start_drain();
 
     let refused = vms.reserve(&request("do-actor-one"), size).err();
     assert_eq!(
@@ -128,8 +128,6 @@ async fn a_draining_sandboxd_starts_no_vm_and_has_no_free_memory() -> Result<()>
         Some("the node is draining")
     );
     assert_eq!(vms.inventory().free_mib(), 0);
-    vms.undrain();
-    assert!(vms.reserve(&request("do-actor-one"), size).is_ok());
     Ok(())
 }
 

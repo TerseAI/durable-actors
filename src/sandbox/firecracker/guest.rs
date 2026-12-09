@@ -2,10 +2,8 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{fs::OpenOptionsExt, process::CommandExt},
-    },
+    os::{fd::AsRawFd, unix::process::CommandExt},
+    path::Path,
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -16,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use nix::{
     errno::Errno,
     libc,
@@ -57,7 +55,6 @@ const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
 const MAX_LOG_LINE: u64 = 1 << 20;
 const MAX_QUEUED_LOGS: usize = 8 << 20;
 const LOG_BATCH_BYTES: usize = 64 << 10;
-const MAX_CODE_FILE: u64 = 32 << 20;
 
 pub fn run() -> Result<()> {
     mount_filesystems()?;
@@ -131,7 +128,6 @@ fn create_cgroups() -> Result<()> {
     enable_memory(VM_CGROUP)?;
     give(&format!("{VM_CGROUP}/cgroup.procs"))?;
     give(&format!("{ACTOR_CGROUP}/cgroup.procs"))?;
-    fs::write(format!("{ACTOR_CGROUP}/memory.swap.max"), "0").context("forbid swap")?;
     fs::write(format!("{ACTOR_CGROUP}/memory.oom.group"), "1").context("group memory kills")?;
     fs::write(format!("{HOST_CGROUP}/cgroup.procs"), "0").context("join the host cgroup")
 }
@@ -247,16 +243,7 @@ pub(crate) fn exit_reason(code: i32, oom_killed: bool) -> String {
 }
 
 fn oom_killed() -> bool {
-    fs::read_to_string(format!("{ACTOR_CGROUP}/memory.events"))
-        .is_ok_and(|events| memory_kills(&events) > 0)
-}
-
-pub(crate) fn memory_kills(events: &str) -> u64 {
-    events
-        .lines()
-        .find_map(|line| line.strip_prefix("oom_kill "))
-        .and_then(|count| count.trim().parse().ok())
-        .unwrap_or(0)
+    crate::host::executor_cgroup::oom_kills(Path::new(ACTOR_CGROUP)) > 0
 }
 
 /// Customer code writes these lines, so each and the queue are capped rather than growing guest
@@ -471,7 +458,6 @@ fn mount_code() -> Result<()> {
     .context("mount /customer")
 }
 
-/// The actor can swap these files: no links are followed and no read is unbounded.
 fn send_code(connection: &mut VsockStream, line: &str) -> Result<()> {
     use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
     #[derive(serde::Deserialize)]
@@ -480,16 +466,7 @@ fn send_code(connection: &mut VsockStream, line: &str) -> Result<()> {
     }
     let request: Read = serde_json::from_str(line)?;
     crate::bundle::validate_path(request.path)?;
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(std::path::Path::new("/customer").join(request.path))?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.len() <= MAX_CODE_FILE,
-        "code file too large or not a file"
-    );
-    let mut file = file.take(MAX_CODE_FILE);
+    let mut file = File::open(Path::new("/customer").join(request.path))?;
     let mut out = std::io::BufWriter::new(connection);
     out.write_all(br#"{"ok":true,"data":""#)?;
     let mut encoder = EncoderWriter::new(&mut out, &STANDARD);

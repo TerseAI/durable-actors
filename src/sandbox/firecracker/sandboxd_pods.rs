@@ -16,29 +16,20 @@ impl SandboxdPods {
         })
     }
 
-    pub async fn running(&self) -> Result<Vec<Sandboxd>> {
+    pub async fn addresses(&self) -> Result<Vec<String>> {
         let pods = self
             .pods
             .list(&ListParams::default().labels(&self.selector))
             .await
             .context("list sandboxd daemons")?;
-        Ok(pods.items.iter().filter_map(sandboxd).collect())
+        Ok(pods.items.iter().filter_map(address).collect())
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Sandboxd {
-    pub address: String,
-    pub leaving: bool,
-}
-
-pub(super) fn sandboxd(pod: &Pod) -> Option<Sandboxd> {
+pub(super) fn address(pod: &Pod) -> Option<String> {
     let status = pod.status.as_ref()?;
     let running = status.phase.as_deref() == Some("Running");
-    Some(Sandboxd {
-        address: running.then(|| status.pod_ip.clone())??,
-        leaving: pod.metadata.deletion_timestamp.is_some(),
-    })
+    running.then(|| status.pod_ip.clone())?
 }
 
 #[cfg(test)]

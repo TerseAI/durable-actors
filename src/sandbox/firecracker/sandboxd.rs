@@ -1,4 +1,4 @@
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -10,7 +10,7 @@ use axum::{
     routing::{delete, get, post},
 };
 
-use super::api::{CreateVm, Drain, Inventory};
+use super::api::{CreateVm, Inventory};
 use crate::sandbox::SpareHandle;
 
 mod code_disk;
@@ -42,7 +42,7 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/inventory", get(inventory))
         .route("/vms", post(create))
         .route("/vms/{name}", delete(retire))
-        .route("/drain", post(drain).delete(undrain))
+        .route("/drain", post(drain))
         .layer(middleware::from_fn_with_state(config.clone(), authorize))
         .with_state(vms.clone());
     axum::serve(listener, routes)
@@ -53,7 +53,7 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
 
 async fn drained(vms: Arc<Vms>, shutdown: impl Future<Output = ()>) {
     shutdown.await;
-    vms.drain(None).await;
+    vms.stop().await;
 }
 
 /// VMs of an earlier sandboxd outlive it in their cgroups, so they are killed and their jails go.
@@ -160,15 +160,9 @@ async fn retire(State(vms): State<Arc<Vms>>, Path(name): Path<String>) -> Status
     }
 }
 
-async fn drain(State(vms): State<Arc<Vms>>, request: Option<Json<Drain>>) -> StatusCode {
-    let deadline = request.and_then(|Json(drain)| drain.deadline_seconds);
-    vms.start_drain(deadline.map(Duration::from_secs));
+async fn drain(State(vms): State<Arc<Vms>>) -> StatusCode {
+    vms.start_drain();
     StatusCode::ACCEPTED
-}
-
-async fn undrain(State(vms): State<Arc<Vms>>) -> StatusCode {
-    vms.undrain();
-    StatusCode::NO_CONTENT
 }
 
 /// VM names become jail directories and cgroups, so they stay plain.

@@ -12,7 +12,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{error, info};
 
 use crate::{
-    actor::{ActorExecutorConnection, ActorExecutorListener},
+    actor::{ActorExecutor, ActorExecutorConnection, ActorExecutorListener},
     bundle::ActorRuntime,
     clock::SystemClock,
     control_plane::{ActorJwtVerifier, ActorTokenPurpose, ControlPlaneClient},
@@ -24,7 +24,7 @@ use super::{
     actor_host::{ActorPhase, ActorStatus},
     config::{ActorHostConfig, ExecutorConfig, HostNetwork, InvocationAuth, LeaseTiming},
     executor_cgroup::ExecutorCgroup,
-    out_of_memory::{KernelMemoryKills, MemoryWatchedExecutor},
+    out_of_memory::MemoryWatchedExecutor,
     telemetry::HostTelemetry,
 };
 
@@ -415,15 +415,19 @@ async fn prepare_actor_host(
         control_plane.clone(),
     ));
     let telemetry = HostTelemetry::from_env(control_plane.authorization())?;
-    let executor = MemoryWatchedExecutor::new(
-        executor_connection.executor(),
-        Arc::new(KernelMemoryKills::new(ExecutorCgroup::from_env())),
-        config.resources.memory_limit_mib,
-    );
+    let executor = executor_connection.executor();
+    let executor: Arc<dyn ActorExecutor> = match ExecutorCgroup::from_env() {
+        Some(cgroup) => Arc::new(MemoryWatchedExecutor::new(
+            executor,
+            cgroup,
+            config.resources.memory_limit_mib,
+        )),
+        None => executor,
+    };
     let mut host = ActorHost::new(
         endpoint,
         assignment.actor.clone(),
-        Arc::new(executor),
+        executor,
         database.clone(),
         sockets.clone(),
     );
@@ -588,9 +592,6 @@ async fn connect_executor(
 ) -> Result<(ActorExecutorConnection, tokio::process::Child)> {
     let mut listener = ActorExecutorListener::bind(&executor.socket).await?;
     let javascript = spawn_executor_process(false, &mut listener, executor.runtime)?;
-    if let Some(cgroup) = ExecutorCgroup::from_env() {
-        cgroup.admit(&javascript)?;
-    }
     *javascript_spawned_at_ms = Some(started_at.elapsed().as_secs_f64() * 1_000.0);
     Ok((listener.accept().await?, javascript))
 }

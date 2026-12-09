@@ -19,7 +19,6 @@ pub(crate) struct RemoteSandboxProvider {
     secrets: Arc<dyn SecretResolver>,
     assignment: Arc<dyn HostAssignment>,
     prestarts: Mutex<HashMap<String, Start>>,
-    secret_fetches: Mutex<HashMap<String, SecretFetch>>,
 }
 
 /// A project's secrets, and the milliseconds resolving them took.
@@ -44,7 +43,6 @@ impl RemoteSandboxProvider {
             secrets,
             assignment: Arc::new(HttpAssignment(connections)),
             prestarts: Mutex::default(),
-            secret_fetches: Mutex::default(),
         })
     }
 
@@ -123,10 +121,6 @@ impl RemoteSandboxProvider {
     }
 
     fn secret_fetch(&self, request: &EnsureHostRequest) -> Result<SecretFetch> {
-        let name = actor_sandbox_name(&request.session_id);
-        if let Some(fetch) = self.secret_fetches.lock().unwrap().remove(&name) {
-            return Ok(fetch);
-        }
         let actor = request.actor.as_ref().context("actor identity required")?;
         Ok(self.fetch_secrets(&actor.project_id, &request.secret_refs))
     }
@@ -217,30 +211,20 @@ impl SandboxProvider for RemoteSandboxProvider {
         self.cluster.reap_finished().await
     }
 
-    fn prestart(&self, request: CreateSpareRequest) {
+    fn prestart(&self, request: CreateSpareRequest, secret_refs: &[String]) {
+        let Some(placement) = &request.placement else {
+            return;
+        };
         if !self.cluster.starts_for_actors() {
             return;
         }
-        let Some(secrets) = self.secret_fetches.lock().unwrap().remove(&request.name) else {
-            return;
-        };
+        let secrets = self.fetch_secrets(&placement.actor.project_id, secret_refs);
         let name = request.name.clone();
         let start = self.start(request, secrets);
         self.prestarts.lock().unwrap().insert(name, start);
     }
 
-    fn prefetch_secrets(&self, name: &str, project_id: &str, revision: &[String]) {
-        let fetch = self.fetch_secrets(project_id, revision);
-        self.secret_fetches
-            .lock()
-            .unwrap()
-            .insert(name.to_owned(), fetch);
-    }
-
     fn abandon_prestart(&self, name: &str) {
-        if let Some(fetch) = self.secret_fetches.lock().unwrap().remove(name) {
-            fetch.abort();
-        }
         let Some(task) = self.prestarts.lock().unwrap().remove(name) else {
             return;
         };

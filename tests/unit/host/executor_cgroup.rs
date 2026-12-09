@@ -1,14 +1,13 @@
 use super::*;
 
-#[tokio::test]
-async fn an_admitted_executor_is_written_to_the_member_list() -> Result<()> {
+#[test]
+fn counts_the_kills_in_a_cgroup() -> Result<()> {
     let cgroup = tempfile::tempdir()?;
-    let executor = tokio::process::Command::new("sleep")
-        .arg("30")
-        .kill_on_drop(true)
-        .spawn()?;
-    ExecutorCgroup(cgroup.path().into()).admit(&executor)?;
-    let members = std::fs::read_to_string(cgroup.path().join("cgroup.procs"))?;
-    assert_eq!(Some(members.parse()?), executor.id());
+    assert_eq!(oom_kills(cgroup.path()), 0);
+    std::fs::write(
+        cgroup.path().join("memory.events"),
+        "low 0\nmax 7\noom 1\noom_kill 2\noom_group_kill 1\n",
+    )?;
+    assert_eq!(oom_kills(cgroup.path()), 2);
     Ok(())
 }
