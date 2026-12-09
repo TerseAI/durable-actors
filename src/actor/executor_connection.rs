@@ -338,8 +338,6 @@ pub(crate) struct WarmExecutor {
 }
 
 impl WarmExecutor {
-    /// Fails for a module that draws randomness as it loads: every VM restored from a snapshot
-    /// of it would repeat what it drew.
     pub(crate) async fn prepare(
         &mut self,
         entrypoint: &str,

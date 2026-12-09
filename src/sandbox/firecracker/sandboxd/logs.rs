@@ -130,8 +130,7 @@ impl LogSource {
         }
     }
 
-    /// Fields are kept as written, so a host's event is only re-joined, not re-encoded. The
-    /// guest's own claim to these fields is replaced.
+    /// Fields are kept as written; the guest's own values for these are replaced.
     pub fn tag(&self, line: &str) -> String {
         let fallback;
         let mut event = match serde_json::from_str::<BTreeMap<&str, &RawValue>>(line) {

@@ -1,7 +1,3 @@
-//! Sizes the Firecracker node pool to the VM memory in use. At three quarters used it doubles the
-//! nodes; when one fewer would stay mostly empty for a while, it drains the emptiest node and gives
-//! it up once its VMs are gone.
-
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -35,10 +31,8 @@ const DRAIN_DEADLINE: Duration = Duration::from_secs(15 * 60);
 
 #[async_trait]
 pub(crate) trait Nodes: Send + Sync {
-    /// The nodes asked for, those still booting included.
     async fn target(&self) -> Result<u32>;
     async fn resize(&self, nodes: u32) -> Result<()>;
-    /// Makes `node` the one the next smaller resize gives up.
     async fn release(&self, node: &str) -> Result<()>;
 }
 
@@ -182,11 +176,7 @@ pub(super) enum Step {
     Hold,
     Grow(u32),
     Drain(String),
-    /// The drained node is empty: give it up, leaving `nodes`.
-    Remove {
-        node: String,
-        nodes: u32,
-    },
+    Remove { node: String, nodes: u32 },
 }
 
 impl Observed {
@@ -201,7 +191,6 @@ impl Observed {
         }
     }
 
-    /// One fewer node would still be mostly empty, and none is booting or draining.
     pub fn low(&self, limits: Limits) -> bool {
         let one_fewer_mib = self.serving_mib().saturating_sub(self.node_mib());
         self.draining.is_none()
@@ -211,7 +200,7 @@ impl Observed {
             && self.used_mib() * 100 < one_fewer_mib * LOW_BELOW_PERCENT
     }
 
-    /// Counts booting nodes as capacity, so one burst doubles the nodes once.
+    /// Booting nodes count as capacity, so one burst doubles the nodes once.
     fn grown(&self, limits: Limits) -> Option<u32> {
         let expected_mib = self.serving_mib() + self.node_mib() * u64::from(self.booting());
         let full = expected_mib > 0 && self.used_mib() * 100 >= expected_mib * GROW_AT_PERCENT;
@@ -223,7 +212,6 @@ impl Observed {
         (wanted > self.replicas).then_some(wanted)
     }
 
-    /// A node already given up stays listed until the cluster removes it, and isn't given up twice.
     fn removal(&self, sandboxd: &str) -> Step {
         let given_up = (self.replicas as usize) < self.daemons.len();
         match self.daemons.get(sandboxd) {

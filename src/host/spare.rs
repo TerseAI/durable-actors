@@ -199,7 +199,6 @@ async fn warm_across_snapshot(
     Ok((executor, storage, None, node_cache, token, prepared))
 }
 
-/// The executor joins the actor's cgroup once warm, so its own start stays charged to the host.
 async fn warm_executor(
     ipc: ActorExecutorListener,
     javascript: &tokio::process::Child,
@@ -300,10 +299,8 @@ struct PreparedCode {
     secrets: crate::sandbox::secrets::CustomerSecrets,
 }
 
-/// Imports the bundle init mounted at `/customer` with the project's secrets in the executor's
-/// environment, as an assigned host does.
 async fn import_prepared(path: &Path, executor: &mut WarmExecutor) -> Result<String> {
-    // The parser's own error can quote the secrets.
+    // The parser's error can quote the secrets.
     let code: PreparedCode = serde_json::from_slice(&tokio::fs::read(path).await?)
         .map_err(|_| anyhow::anyhow!("the code to prepare is malformed"))?;
     tokio::fs::remove_file(path).await?;

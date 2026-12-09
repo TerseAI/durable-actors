@@ -16,7 +16,6 @@ impl SandboxdPods {
         })
     }
 
-    /// Every sandboxd that runs, those being deleted included: their VMs still serve.
     pub async fn running(&self) -> Result<Vec<Sandboxd>> {
         let pods = self
             .pods
@@ -30,7 +29,6 @@ impl SandboxdPods {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Sandboxd {
     pub address: String,
-    /// Its pod is being deleted, so it drains and takes no new VMs.
     pub leaving: bool,
 }
 

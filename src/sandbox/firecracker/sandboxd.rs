@@ -51,7 +51,6 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
     Ok(())
 }
 
-/// A rolling update drains each node: the sandboxd serves until its VMs are gone.
 async fn drained(vms: Arc<Vms>, shutdown: impl Future<Output = ()>) {
     shutdown.await;
     vms.drain(None).await;

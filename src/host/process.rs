@@ -588,7 +588,6 @@ async fn connect_executor(
 ) -> Result<(ActorExecutorConnection, tokio::process::Child)> {
     let mut listener = ActorExecutorListener::bind(&executor.socket).await?;
     let javascript = spawn_executor_process(false, &mut listener, executor.runtime)?;
-    // It loads the actor's code as it starts, so there is no warm start to keep out of the limit.
     if let Some(cgroup) = ExecutorCgroup::from_env() {
         cgroup.admit(&javascript)?;
     }

@@ -1,5 +1,4 @@
-//! The node pool's size as the replicas of a Deployment with one placeholder pod per node: the
-//! cluster autoscaler adds a node for each pod that fits none, and removes a node left without one.
+//! One placeholder pod per node: the cluster autoscaler adds a node for each pod that fits nowhere.
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -12,7 +11,7 @@ use serde_json::json;
 
 use super::capacity::Nodes;
 
-/// A ReplicaSet that shrinks deletes its pod with the lowest cost first.
+/// A shrinking ReplicaSet deletes the pod with the lowest deletion cost first.
 const DELETION_COST: &str = "controller.kubernetes.io/pod-deletion-cost";
 
 pub(super) struct Placeholders {

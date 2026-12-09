@@ -49,8 +49,7 @@ const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
 const IDLE_CELL_USEC: u64 = 2_000;
 const DEPLOYMENT_SNAPSHOT_UNUSED: Duration = Duration::from_secs(6 * 60 * 60);
 const CODE_INSTALL_CHECKS: u32 = 60;
-/// A host asked to stop has 28 s to seal its actor and release its lease, then 10 s to park its
-/// database.
+/// 28 s for the host to seal its actor and release its lease, then 10 s to park its database.
 const STOP_GRACE: Duration = Duration::from_secs(45);
 const KILL_WAIT: Duration = Duration::from_secs(5);
 const DRAIN_POLL: Duration = Duration::from_millis(250);
@@ -113,7 +112,6 @@ struct Vmm {
 #[derive(Clone, Default)]
 struct Signals {
     kill: CancellationToken,
-    /// Its host was asked to stop: the VM is killed if it still runs after [`STOP_GRACE`].
     stopping: CancellationToken,
     reaped: CancellationToken,
 }
@@ -204,8 +202,6 @@ impl Vms {
         }
     }
 
-    /// Answers once the VM is gone, so the platform can start its actor elsewhere. Its host is
-    /// asked to stop first; a VM that cannot be asked is killed at once.
     pub async fn retire(&self, name: &str) -> Retired {
         let (signals, ask) = match self.retiring(name) {
             Retiring::Unknown => return Retired::Unknown,
@@ -223,7 +219,6 @@ impl Vms {
         }
     }
 
-    /// In place of a drain already under way.
     pub fn start_drain(self: &Arc<Self>, deadline: Option<Duration>) {
         let vms = self.clone();
         let drain = tokio::spawn(async move { vms.drain(deadline).await });
@@ -240,8 +235,6 @@ impl Vms {
         state.draining = false;
     }
 
-    /// Takes no more VMs and lets the running ones go idle until `deadline`, then asks their hosts
-    /// to stop.
     pub async fn drain(&self, deadline: Option<Duration>) {
         let deadline = deadline.unwrap_or(self.config.drain_deadline);
         self.state.lock().unwrap().draining = true;
@@ -288,7 +281,6 @@ impl Vms {
         Retiring::Running(vmm.signals.clone(), first.then(|| vm.jail.clone()))
     }
 
-    /// Whether every VM stopped and was cleaned up within `wait`.
     async fn emptied(&self, wait: Duration) -> bool {
         let emptied = tokio::time::timeout(wait, async {
             while self.memory.used_mib() > 0 {
@@ -519,9 +511,6 @@ impl Vms {
         Ok(StandbyVmm { cell, jail, vmm })
     }
 
-    /// The deployment's snapshot when the node built one, otherwise the size's; the deployment's
-    /// code disk when the node built one, otherwise an empty one; the actor's parked disk or a
-    /// blank one.
     async fn furnish(
         &self,
         jail: &Jail,
@@ -555,14 +544,12 @@ impl Vms {
         })
     }
 
-    /// A VM starts from a snapshot built with the secrets its host is assigned.
     fn code_key(&self, request: &CreateVm) -> Option<String> {
         let bundle = ActorBundle::decode(request.code.as_deref()?).ok()?;
         let project = &request.actor.project_id;
         Some(self.code.key(project, &bundle, &request.secrets))
     }
 
-    /// The build holds the request, and with it the project's secrets, until it ends.
     fn snapshot_code_once(self: &Arc<Self>, request: CreateVm, size: VmSize) {
         let Some(key) = self.code_key(&request) else {
             return;
@@ -612,7 +599,6 @@ impl Vms {
         self.code.keep(size, key, true).await
     }
 
-    /// The code `vm`'s host installs once it is assigned its actor, written under `root`.
     async fn installed_code(&self, vm: &str, bundle: &ActorBundle, root: &Path) -> Result<()> {
         for _ in 0..CODE_INSTALL_CHECKS {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -929,16 +915,13 @@ impl Drop for MemoryLease {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Retired {
     Stopped,
-    /// Its process outlived its kill by [`KILL_WAIT`].
     Running,
     Unknown,
 }
 
 enum Retiring {
     Unknown,
-    /// Its start fails, so no host runs in it.
     Starting,
-    /// With its jail when its host is to be asked to stop.
     Running(Signals, Option<Jail>),
 }
 
@@ -997,7 +980,6 @@ struct Furnished {
 struct GuestStart<'a> {
     token: &'a str,
     memory_max_bytes: u64,
-    /// The code is on the VM's disk but not in the snapshot it restores.
     mount_code: bool,
     timeout: Duration,
 }
@@ -1057,7 +1039,6 @@ pub(super) fn entropy() -> Result<String> {
     Ok(entropy.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Its host seals its actor and exits as an idle one does.
 async fn stop_host(vm: &str, jail: &Jail) -> bool {
     let asked = tokio::time::timeout(USAGE_TIMEOUT, jail.guest(json!({"op": "stop"})));
     let asked = matches!(asked.await, Ok(Ok(_)));
@@ -1069,7 +1050,6 @@ async fn stop_host(vm: &str, jail: &Jail) -> bool {
 
 pub(super) fn classify(retiring: bool, note: Option<&str>, host_oom: bool) -> Exit {
     if retiring {
-        // A retired VM whose host stopped when asked left its disk as an idle one does.
         return match note.is_some_and(|note| note.contains("unmounted")) {
             true => Exit::Unmounted,
             false => Exit::Retired,

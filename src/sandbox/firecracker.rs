@@ -49,7 +49,6 @@ pub(crate) struct Fleet {
     config: FirecrackerConfig,
     view: Mutex<FleetView>,
     surveying: tokio::sync::Mutex<()>,
-    /// Each listed sandboxd, and whether its pod is being deleted.
     hosts: tokio::sync::Mutex<Option<(Instant, HashMap<String, bool>)>>,
 }
 
@@ -359,7 +358,6 @@ impl Fleet {
 }
 
 impl Fleet {
-    /// Has `sandboxd` take no more VMs and stop those still running after `deadline`.
     pub async fn drain(&self, sandboxd: &str, deadline: Duration) -> Result<()> {
         let drain = Drain {
             deadline_seconds: Some(deadline.as_secs()),

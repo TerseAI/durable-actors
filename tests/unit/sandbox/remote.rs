@@ -436,7 +436,6 @@ impl HostAssignment for NoAssignment {
     }
 }
 
-/// Starts every sandbox for its actor, as the Firecracker fleet does.
 #[derive(Default)]
 struct ActorCluster {
     started_with: Mutex<Vec<CustomerSecrets>>,
@@ -463,7 +462,6 @@ impl SandboxCluster for ActorCluster {
     }
 }
 
-/// A request for a host whose sandbox is yet to start.
 fn actor_request() -> Result<EnsureHostRequest> {
     Ok(EnsureHostRequest {
         image_ref: format!("registry/runtime@sha256:{}", "a".repeat(64)),

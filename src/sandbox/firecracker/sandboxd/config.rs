@@ -19,7 +19,6 @@ pub(super) struct SandboxdConfig {
     pub huge_pages: bool,
     pub uncapped_vcpus: u32,
     pub ready_timeout: Duration,
-    /// How long a draining sandboxd's VMs get to go idle before their hosts are asked to stop.
     pub drain_deadline: Duration,
     pub parked_retention: Duration,
     pub parked_disk_share: f64,

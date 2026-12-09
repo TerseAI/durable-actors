@@ -36,7 +36,6 @@ impl Inventory {
         }
     }
 
-    /// A sandboxd whose pod is being deleted takes no new VMs, whatever it reports.
     pub fn leaving(mut self, leaving: bool) -> Self {
         self.draining |= leaving;
         self

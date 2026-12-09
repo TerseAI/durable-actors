@@ -3,8 +3,8 @@
 # guest's address and gateway are right in any cell.
 # Guests may reach DNS, SANDBOXD_EGRESS_ALLOW and the internet: no private, link-local or
 # metadata addresses, no other guest, nothing else on the host.
-# No IPv6 is forwarded for them. SANDBOXD_INGRESS_SOURCES (CIDRs, comma-separated), when set,
-# names who besides the host may reach the cell ports.
+# SANDBOXD_INGRESS_SOURCES: optional comma-separated CIDRs that may reach the cell ports
+# besides the host.
 set -eu
 # Linux 7.x refuses an unprivileged attach to a tap without an owner, so tap0 belongs to the
 # cell's jail uid (FIRST_UID + cell in jail.rs).
@@ -39,8 +39,8 @@ BATCH
 -A POSTROUTING -o veth0 -j MASQUERADE
 COMMIT
 RULES
-    # A stopped VM leaves tap0 without a carrier. Its route is then skipped, so packets for the
-    # guest turn back to veth0, where their sender gets a reset instead of silence.
+    # A stopped VM's tap0 has no carrier, so traffic for it falls back to veth0 and its
+    # sender gets a reset.
     ip netns exec "$ns" sysctl -qw net.ipv4.conf.all.ignore_routes_with_linkdown=1 &&
         ip netns exec "$ns" iptables -A FORWARD -i veth0 -o veth0 -p tcp -j REJECT --reject-with tcp-reset ||
         echo "netns setup: connections to a stopped VM in $ns are not reset" >&2

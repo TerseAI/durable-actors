@@ -11,13 +11,12 @@ async function runGenericHost(): Promise<never> {
     const settings = parseHostSettings(process.env)
     const socket = await connectSocket(settings.socketPath)
     const warmupArtifact = process.env.DURABLE_ACTORS_EXECUTOR_WARMUP
-    // Only a VM that snapshots are taken of is given the warm-up.
     const random = warmupArtifact ? new KernelRandom().install() : undefined
     await random?.verify()
     await prepareForAssignment()
     if (warmupArtifact) await warmUp(warmupArtifact)
     socket.write(warmLine())
-    const { entrypoint, environment } = await assignment(socket, random)
+    const { entrypoint, environment } = await importUntilAssigned(socket, random)
     random?.drawAhead()
     Object.assign(process.env, environment)
     const session = new ActorSession({ ...settings, actorEntrypoint: entrypoint }, undefined, socket)
@@ -34,11 +33,7 @@ async function reportLoadFailure(socket: Socket, error: unknown): Promise<never>
     throw error
 }
 
-/**
- * The assignment, after importing any module the host asks for ahead of it with the environment it sends. The
- * host is told how often such an import drew randomness: a snapshot would repeat what it drew in every VM.
- */
-async function assignment(socket: Socket, random?: KernelRandom): Promise<z.infer<typeof assignmentSchema>> {
+async function importUntilAssigned(socket: Socket, random?: KernelRandom): Promise<z.infer<typeof assignmentSchema>> {
     for (;;) {
         const message = messageSchema.parse(JSON.parse(await readLine(socket)))
         if (message.type === "load") return message

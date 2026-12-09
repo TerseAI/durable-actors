@@ -1,6 +1,3 @@
-//! The host outlives an executor the kernel killed for memory, so it tells the caller why its
-//! call got no reply.
-
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -20,7 +17,7 @@ pub(super) trait MemoryKills: Send + Sync {
     fn count(&self) -> Option<u64>;
 }
 
-/// Without the executor's cgroup it counts every kill of the kernel; gVisor has neither counter.
+/// Outside a cgroup this counts every OOM kill on the machine; gVisor has neither counter.
 pub(super) struct KernelMemoryKills {
     cgroup: Option<ExecutorCgroup>,
 }

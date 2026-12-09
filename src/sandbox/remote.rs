@@ -19,7 +19,6 @@ pub(crate) struct RemoteSandboxProvider {
     secrets: Arc<dyn SecretResolver>,
     assignment: Arc<dyn HostAssignment>,
     prestarts: Mutex<HashMap<String, Start>>,
-    /// By sandbox name, until the host's sandbox or start takes them.
     secret_fetches: Mutex<HashMap<String, SecretFetch>>,
 }
 
@@ -107,8 +106,6 @@ impl RemoteSandboxProvider {
         Ok(self.start(spare_request(request), self.secret_fetch(request)?))
     }
 
-    /// The sandbox imports the actor's code with its project's secrets before its host is
-    /// assigned, so it is asked for once they resolve.
     fn start(&self, mut request: CreateSpareRequest, secrets: SecretFetch) -> Start {
         let cluster = self.cluster.clone();
         tokio::spawn(async move {

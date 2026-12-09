@@ -9,14 +9,10 @@ use tokio::sync::oneshot;
 use super::jail::Jail;
 
 pub(super) const SOCKET: &str = "uffd.sock";
-/// Every later VM waits on the recorded pages, so the VM that records them cannot make that all
-/// of its memory.
+/// Every later restore loads the recorded pages before it resumes.
 #[cfg(any(target_os = "linux", test))]
 const MAX_HOT_BYTES: u64 = 256 << 20;
 
-/// Serves the snapshot's `memory`, which stays out of the jail. `hot` lists the pages a restore of
-/// this snapshot touches first: they are loaded before the guest resumes, or recorded there on the
-/// snapshot's first restore.
 pub(super) fn serve(
     jail: &Jail,
     memory: &Path,

@@ -1,6 +1,3 @@
-//! A deployment's code as a read-only squashfs image that its VMs mount at `/customer`. What a VM
-//! reads of it is file cache, which the guest can drop and the node shares between VMs.
-
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -13,12 +10,10 @@ use tokio::process::Command;
 use super::config::SandboxdConfig;
 
 pub(super) const NAME: &str = "code.img";
-/// A restored guest keeps the disk size its snapshot saw, so every image has this one.
+/// A restored guest keeps the disk size its snapshot saw, so every image has this size.
 const CAPACITY_BYTES: u64 = 1 << 30;
-/// The guest's host and executor user.
 const GUEST_UID: &str = "10000";
 
-/// Size snapshots boot with it, so every VM has the drive.
 pub(super) fn empty(config: &SandboxdConfig) -> PathBuf {
     config.local_images().join(NAME)
 }
@@ -37,7 +32,7 @@ pub(super) async fn build(files: &Path, image: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Uncompressed, so a VM's import pays for no decompression.
+/// Uncompressed, so imports pay for no decompression.
 async fn pack(files: &Path, image: &Path) -> Result<()> {
     let packed = Command::new("mksquashfs")
         .arg(files)
@@ -57,7 +52,6 @@ async fn pack(files: &Path, image: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Read-only, as it is linked into jails.
 async fn pad(image: &Path) -> Result<()> {
     let file = tokio::fs::File::options().write(true).open(image).await?;
     ensure!(

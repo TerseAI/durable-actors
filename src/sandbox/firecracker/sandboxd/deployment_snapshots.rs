@@ -1,7 +1,5 @@
-//! Per deployment and VM size: a disk image of the deployment's code, and a snapshot of the size
-//! snapshot with that disk mounted and the code imported. The executor imports the code with the
-//! project's secrets in its environment, as an assigned host's does, so the snapshot's memory
-//! holds them: each set of secret values has its own snapshot, and only the sandboxd reads it.
+//! A deployment snapshot's memory holds the project's secrets: one snapshot per set of secret
+//! values, readable only by sandboxd.
 
 use std::{
     collections::HashMap,
@@ -32,29 +30,27 @@ use crate::{
 };
 
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Neither a bundle's key nor a digest's base64 holds it.
 const SECRETS_MARK: char = '.';
 const RETRY_AFTER: Duration = Duration::from_secs(600);
-/// Each snapshot holds a VM's memory, so the least recently used go past this much disk.
 const BUDGET_BYTES: u64 = 20 << 30;
 
 type Snapshots = HashMap<(VmSize, String), Snapshot>;
 
 pub(super) struct DeploymentSnapshots {
     root: PathBuf,
-    /// Keeps a directory's name from saying anything about the secrets' values.
+    /// Directory names must not reveal anything about secret values.
     salt: [u8; 16],
     snapshots: Mutex<Snapshots>,
 }
 
 enum Snapshot {
-    /// Being built, or its build failed: no other VM starts another for [`RETRY_AFTER`].
-    Unavailable { since: Instant },
+    Unavailable {
+        since: Instant,
+    },
     Built {
         directory: PathBuf,
         used: Instant,
         bytes: u64,
-        /// The directory holds only the code's disk; when its snapshot's build last started.
         disk_only_since: Option<Instant>,
     },
 }
@@ -73,8 +69,6 @@ impl DeploymentSnapshots {
         }
     }
 
-    /// Projects that deploy the same files share nothing, and each set of a project's secret
-    /// values has its own key.
     pub fn key(&self, project_id: &str, bundle: &ActorBundle, secrets: &CustomerSecrets) -> String {
         let code = bundle.key_in(project_id);
         if secrets.is_empty() {
@@ -116,7 +110,6 @@ impl DeploymentSnapshots {
         }
     }
 
-    /// Whether the caller is the one to build what the deployment still lacks.
     pub fn claim(&self, size: VmSize, key: &str) -> bool {
         self.claim_at(size, key, Instant::now())
     }
@@ -147,8 +140,6 @@ impl DeploymentSnapshots {
         self.root.join(size.key()).join(key)
     }
 
-    /// Deletes what the deployment's code has under other secret values, so values a project
-    /// replaced leave the node. A build still running for them keeps nothing.
     pub async fn supersede(&self, size: VmSize, key: &str) {
         let superseded = superseded(&mut self.snapshots.lock().unwrap(), size, key);
         for other in superseded {
@@ -156,7 +147,6 @@ impl DeploymentSnapshots {
         }
     }
 
-    /// Records what a build left in the directory, or deletes it when the build's claim is gone.
     pub async fn keep(&self, size: VmSize, key: &str, snapshot: bool) -> Result<()> {
         let directory = self.directory(size, key);
         let bytes = tokio::task::spawn_blocking({
@@ -195,7 +185,6 @@ impl DeploymentSnapshots {
         true
     }
 
-    /// Also forgets builds that failed longer ago than `unused`, and what they left.
     pub async fn collect(&self, unused: Duration) {
         let now = Instant::now();
         let evicted = {
@@ -228,8 +217,6 @@ fn code_of(key: &str) -> &str {
     key.split_once(SECRETS_MARK).map_or(key, |(code, _)| code)
 }
 
-/// Built snapshots unused for `unused`, then the least recently used past `budget`; one being
-/// built stays.
 fn evict(snapshots: &mut Snapshots, now: Instant, unused: Duration, budget: u64) -> Vec<PathBuf> {
     let mut built: Vec<_> = snapshots
         .iter()
@@ -253,7 +240,6 @@ fn evict(snapshots: &mut Snapshots, now: Instant, unused: Duration, budget: u64)
     evicted
 }
 
-/// The memory file and the code's disk are sparse.
 fn disk_bytes(directory: &Path) -> u64 {
     let Ok(files) = std::fs::read_dir(directory) else {
         return 0;
@@ -265,15 +251,13 @@ fn disk_bytes(directory: &Path) -> u64 {
         .sum()
 }
 
-/// Only the sandboxd enters a deployment's directory: its snapshot's memory holds secrets.
 pub(super) async fn create_private(directory: &Path) -> Result<()> {
     tokio::fs::create_dir_all(directory).await?;
     tokio::fs::set_permissions(directory, PermissionsExt::from_mode(0o700)).await?;
     Ok(())
 }
 
-/// Writes the bundle's files, as a running VM's host installed them, under `root`. Each is checked
-/// against the bundle's digest: the guest that hands them over is not trusted.
+/// The guest isn't trusted: every file is checked against the bundle's digest.
 pub(super) async fn read_code(jail: &Jail, bundle: &ActorBundle, root: &Path) -> Result<()> {
     for file in &bundle.files {
         crate::bundle::validate_path(&file.path)?;
@@ -293,7 +277,6 @@ pub(super) async fn read_code(jail: &Jail, bundle: &ActorBundle, root: &Path) ->
     Ok(())
 }
 
-/// What the VM a snapshot is taken from imports, and the memory its executor may hold meanwhile.
 pub(super) struct Code<'a> {
     pub bundle: &'a str,
     pub disk: &'a Path,

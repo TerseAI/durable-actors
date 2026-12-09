@@ -46,7 +46,6 @@ impl SizeSnapshot {
         }
     }
 
-    /// With huge pages the sandboxd serves the memory itself, so it stays out of the jail.
     pub async fn link(&self, config: &SandboxdConfig, jail: &Jail) -> Result<()> {
         jail.link(&self.vmstate, "vmstate").await?;
         if !config.huge_pages {
@@ -139,7 +138,6 @@ async fn boot_and_snapshot(config: &SandboxdConfig, size: VmSize, jail: &Jail) -
     super::disks::dig_holes(&jail.path("memory")).await
 }
 
-/// The memory is readable by VMs' users only when their Firecracker maps it.
 pub(super) async fn publish_snapshot(
     config: &SandboxdConfig,
     jail: &Jail,

@@ -135,7 +135,6 @@ pub(super) fn oom_kills(cgroup: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// What the node has left for VMs, for charts and alerts.
 pub(super) fn node_capacity(inventory: &Inventory, cells: u32, disk: &DiskUse) {
     tracing::info!(
         event = "firecracker_node_capacity",
@@ -153,7 +152,6 @@ pub(super) fn node_capacity(inventory: &Inventory, cells: u32, disk: &DiskUse) {
     );
 }
 
-/// 0 on a node without 2 MiB pages.
 fn huge_pages(counter: &str) -> u64 {
     std::fs::read_to_string(Path::new(HUGE_PAGES).join(counter))
         .ok()

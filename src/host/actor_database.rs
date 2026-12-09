@@ -632,8 +632,7 @@ impl DatabaseService {
     }
 }
 
-/// A VM snapshot clones SQLite's seeded generator into every restored VM, and SQLite never
-/// reseeds on its own.
+/// SQLite seeds its generator once, so VMs restored from one snapshot would share it.
 pub(crate) fn reseed_sqlite() {
     unsafe { rusqlite::ffi::sqlite3_randomness(0, std::ptr::null_mut()) }
 }

@@ -1,6 +1,5 @@
 import { openSync, readSync } from "node:fs"
 
-/** Fills its argument with randomness no other VM has drawn. */
 type Entropy = (bytes: Uint8Array) => void
 
 type Callback<T> = (error: null, value: T) => void
@@ -9,12 +8,8 @@ type UuidEncoding = "hex" | "base64" | "base64url" | "buffer"
 type UuidV7 = (encoding?: UuidEncoding, timestamp?: number | Date) => string | Buffer
 type Uuid = ReturnType<Crypto["randomUUID"]>
 
-/**
- * Serves the randomness JavaScript asks for from the kernel. The engine draws ahead into the process's
- * memory, and every VM restored from one snapshot would hand out the same bytes.
- */
+// Engines buffer random bytes in memory, which a snapshot would copy into every VM.
 class KernelRandom {
-    /** How many times JavaScript has asked for randomness. */
     draws = 0
     readonly #entropy: Entropy
 
@@ -30,14 +25,13 @@ class KernelRandom {
         return this
     }
 
-    /** A module that imported node:crypto before `install` holds the engine's functions for good. */
+    // Modules that imported node:crypto before `install` keep the engine's functions.
     async verify(): Promise<void> {
         const { randomBytes } = await import("node:crypto")
         if (randomBytes !== process.getBuiltinModule("node:crypto").randomBytes)
             throw new Error("node:crypto was imported before its randomness was replaced")
     }
 
-    /** Lets Math.random draw ahead, for a process no snapshot will be taken of. */
     drawAhead(): void {
         const pool = new Uint32Array(1024)
         let next = pool.length
@@ -94,7 +88,6 @@ class KernelRandom {
         return dashed(bytes)
     }
 
-    /** Keeps the engine's timestamp and counter, and replaces the random half. */
     #uuidV7(native: UuidV7, ...options: unknown[]): string | Buffer {
         const encoding = typeof options[0] === "string" ? (options.shift() as UuidEncoding) : "hex"
         const bytes = native("buffer", options[0] as number | Date | undefined) as Buffer
@@ -104,7 +97,6 @@ class KernelRandom {
         return encoding === "hex" ? dashed(bytes) : bytes.toString(encoding)
     }
 
-    /** An integer in the range `randomInt` was given, which the engine's is left to reject. */
     #integer(validate: (min: number, max: number) => unknown, range: unknown[]): number | undefined {
         const callback = typeof range.at(-1) === "function" ? (range.pop() as Callback<number>) : undefined
         validate(...(range as [number, number]))
@@ -112,7 +104,6 @@ class KernelRandom {
         return deliver(min + this.#below(max - min), callback)
     }
 
-    /** An integer below `range`, drawn from 48 bits as node:crypto does, without favouring any. */
     #below(range: number): number {
         const unbiased = 2 ** 48 - (2 ** 48 % range)
         for (;;) {
@@ -141,7 +132,7 @@ function fraction([high = 0, low = 0]: ArrayLike<number> & Iterable<number>): nu
     return ((high >>> 5) * 67_108_864 + (low >>> 6)) / 9_007_199_254_740_992
 }
 
-/** The bytes node:crypto fills, which counts offset and size in the buffer's elements. */
+// node:crypto counts offset and size in elements, not bytes.
 function filled(buffer: Fillable, offset = 0, size?: number): Uint8Array {
     const bytes = ArrayBuffer.isView(buffer) ? bytesOf(buffer) : new Uint8Array(buffer)
     const element = (buffer as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1

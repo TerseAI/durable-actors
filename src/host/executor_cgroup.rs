@@ -1,5 +1,4 @@
-//! A microVM's executor joins the actor's memory cgroup once warm, so the actor's limit leaves out
-//! the executor's start and the host.
+//! The executor joins the actor's memory cgroup once warm, so startup isn't charged to the actor.
 
 use std::path::PathBuf;
 

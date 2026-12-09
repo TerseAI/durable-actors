@@ -19,7 +19,6 @@ export interface RequestTrace {
     queueWaitMs: number | null
     hostState: "cold" | "warm"
     outcome: RequestOutcome
-    /** Why a failed request failed, such as `actor_error` or `out_of_memory`. */
     errorCode?: string
 }
 

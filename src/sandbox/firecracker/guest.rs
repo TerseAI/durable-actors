@@ -40,13 +40,11 @@ const READY: &str = "/tmp/spare-ready";
 const RESUME: &str = "/tmp/spare-resume";
 const PREPARE: &str = "/tmp/spare-prepare";
 const SLOT_MOUNTED: &str = "/tmp/slot-mounted";
-/// Init and the host run in `vm/host`. The executor moves to `vm/actor`, which holds the actor's
-/// memory limit, once warm.
 const CGROUPS: &str = "/sys/fs/cgroup";
 const VM_CGROUP: &str = "/sys/fs/cgroup/vm";
 const HOST_CGROUP: &str = "/sys/fs/cgroup/vm/host";
 const ACTOR_CGROUP: &str = "/sys/fs/cgroup/vm/actor";
-/// In the order size snapshots attach the drives after the root filesystem.
+/// Size snapshots attach the drives in this order.
 const SLOT_DISK: &str = "/dev/vdb";
 const CODE_DISK: &str = "/dev/vdc";
 const HOST_CID: u32 = 2;
@@ -119,9 +117,8 @@ fn mount_filesystems() -> Result<()> {
     Ok(())
 }
 
-/// The host's user may move its executor into `vm/actor`, which takes writing the member lists
-/// of `vm` and `vm/actor`; root keeps the limit and every other file, so nothing the actor runs
-/// can leave the cgroup or raise its limit.
+/// The host's user may only move processes into `vm/actor`. Root keeps the limit, so the actor
+/// can't leave the cgroup or raise it.
 fn create_cgroups() -> Result<()> {
     let enable_memory = |cgroup: &str| {
         fs::write(format!("{cgroup}/cgroup.subtree_control"), "+memory")
@@ -249,7 +246,6 @@ pub(crate) fn exit_reason(code: i32, oom_killed: bool) -> String {
     }
 }
 
-/// The actor's cgroup holds only the executor.
 fn oom_killed() -> bool {
     fs::read_to_string(format!("{ACTOR_CGROUP}/memory.events"))
         .is_ok_and(|events| memory_kills(&events) > 0)
@@ -391,7 +387,6 @@ fn handle(line: &str, host: Pid) -> Result<Value> {
         }
         Some("usage") => usage(),
         Some("stop") => {
-            // The host seals its actor and exits as when idle; `reap` unmounts and powers off.
             kill(host, Signal::SIGTERM).context("stop the host")?;
             Ok(json!({}))
         }
@@ -412,7 +407,6 @@ fn resume(request: &Value) -> Result<Value> {
     fs::write(&pending, token)?;
     give(&pending)?;
     fs::rename(&pending, RESUME)?;
-    // The host looks for its code only once it has seen the slot mounted.
     if request["mount_code"] == true {
         mount_code()?;
     }
@@ -459,15 +453,12 @@ fn prepare(line: String) -> Result<Value> {
     Ok(json!({}))
 }
 
-/// A size snapshot serves every memory limit of its size.
 fn limit_memory(max_bytes: Option<u64>) -> Result<()> {
     let max_bytes = max_bytes.context("memory_max_bytes missing")?;
     fs::write(format!("{ACTOR_CGROUP}/memory.max"), max_bytes.to_string())
         .context("limit the actor's memory")
 }
 
-/// Over the `/customer` a VM without the disk installs its code in. A VM restored from a
-/// snapshot taken after this keeps the mount.
 fn mount_code() -> Result<()> {
     flush(CODE_DISK)?;
     mount(
@@ -480,7 +471,7 @@ fn mount_code() -> Result<()> {
     .context("mount /customer")
 }
 
-/// The actor's code can swap these files, so no link is followed and no read is unbounded.
+/// The actor can swap these files: no links are followed and no read is unbounded.
 fn send_code(connection: &mut VsockStream, line: &str) -> Result<()> {
     use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
     #[derive(serde::Deserialize)]
@@ -510,7 +501,6 @@ fn send_code(connection: &mut VsockStream, line: &str) -> Result<()> {
     Ok(())
 }
 
-/// Memory as the actor's limit counts it.
 fn usage() -> Result<Value> {
     let memory = fs::read_to_string(format!("{ACTOR_CGROUP}/memory.current"))
         .context("read the actor's memory")?;
@@ -619,7 +609,6 @@ fn mount_slot() -> Result<()> {
     give("/slot")
 }
 
-/// Drops whatever the kernel cached of the disk the size snapshot had in `device`'s place.
 fn flush(device: &str) -> Result<()> {
     let disk = File::open(device)?;
     Errno::result(unsafe { libc::ioctl(disk.as_raw_fd(), BLKFLSBUF as _) })

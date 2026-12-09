@@ -81,7 +81,6 @@ impl Jail {
         Ok(())
     }
 
-    /// For a VM whose files no other VM's user may read; the VM itself sees only its chroot.
     pub async fn seclude(&self) -> Result<()> {
         let directory = self.root.parent().context("a jail root has a parent")?;
         tokio::fs::set_permissions(directory, PermissionsExt::from_mode(0o700)).await?;
@@ -241,8 +240,6 @@ impl Jail {
     }
 }
 
-/// Moves a file a VM wrote out of its jail as root's and read-only, so VMs that start from it
-/// cannot change it.
 pub(super) async fn publish(from: PathBuf, to: PathBuf, mode: u32) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         let file = open_guest_file(&from)?;
@@ -253,7 +250,7 @@ pub(super) async fn publish(from: PathBuf, to: PathBuf, mode: u32) -> Result<()>
     .await?
 }
 
-/// The VM's user owns its jail and could have left a link or a pipe under the name.
+/// The VM's user owns the jail and may have left a link or a pipe under this name.
 fn open_guest_file(path: &Path) -> io::Result<File> {
     let file = File::options()
         .read(true)

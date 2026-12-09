@@ -36,7 +36,6 @@ impl VmSize {
     }
 }
 
-/// The warm executor's cgroup in the guest holds the actor to its limit.
 pub(crate) fn executor_memory_max_bytes(resources: &ResourceLimits) -> u64 {
     u64::from(memory_limit_mib(resources)) << 20
 }

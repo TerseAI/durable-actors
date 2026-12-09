@@ -103,7 +103,6 @@ async fn vms(directory: &std::path::Path) -> Result<Arc<Vms>> {
     Ok(Vms::new(Arc::new(config(directory)), telemetry))
 }
 
-/// A VM whose guest never answers.
 fn running(vms: &Arc<Vms>, name: &str) -> Result<()> {
     let reserved = vms
         .reserve(&request(name), vms.size(&Default::default()))

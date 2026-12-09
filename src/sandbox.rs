@@ -110,7 +110,6 @@ pub struct SparePlacement {
     pub actor: crate::actor::ActorKey,
     pub node: Option<String>,
     pub code: Option<String>,
-    /// Filled in for a sandbox that imports the code before its host is assigned.
     pub(crate) secrets: secrets::CustomerSecrets,
 }
 
@@ -280,8 +279,6 @@ pub trait SandboxProvider: Send + Sync {
     async fn retire_spare(&self, _request: &SpareHandle) -> Result<()> {
         anyhow::bail!("provider does not support generic spares")
     }
-    /// Whether a retired sandbox has stopped by the time [`Self::retire_spare`] returns, so its
-    /// host's lease can end at once.
     fn retirement_proves_stop(&self) -> bool {
         false
     }
@@ -293,8 +290,6 @@ pub trait SandboxProvider: Send + Sync {
 
     fn prestart(&self, _request: CreateSpareRequest) {}
     fn abandon_prestart(&self, _name: &str) {}
-    /// Starts resolving the secrets of sandbox `name`'s host; [`Self::prestart`] or
-    /// [`Self::ensure_host`] takes them.
     fn prefetch_secrets(&self, _name: &str, _project_id: &str, _revision: &[String]) {}
 
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle>;

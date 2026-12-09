@@ -29,7 +29,6 @@ impl ActorExecutor for DisconnectedExecutor {
     }
 }
 
-/// Reports one more kill after `kills_after` reads, as the kernel does once it kills the executor.
 struct Kills {
     readable: bool,
     reads: AtomicU64,
