@@ -182,10 +182,7 @@ impl Jail {
     }
 
     async fn ask_guest(&self, message: Value) -> Result<Value> {
-        let cap = match message["op"].as_str() {
-            Some("read") => MAX_CODE_REPLY,
-            _ => MAX_GUEST_REPLY,
-        };
+        let cap = reply_cap(message["op"].as_str());
         let mut reader = BufReader::new(UnixStream::connect(self.path("vsock")).await?);
         reader
             .get_mut()
@@ -238,6 +235,13 @@ impl Jail {
             .ancestors()
             .nth(3)
             .expect("a jail root is <base>/firecracker/<id>/root")
+    }
+}
+
+fn reply_cap(op: Option<&str>) -> u64 {
+    match op {
+        Some("read") => MAX_CODE_REPLY,
+        _ => MAX_GUEST_REPLY,
     }
 }
 

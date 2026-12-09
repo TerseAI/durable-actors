@@ -47,14 +47,10 @@ fn a_retired_vm_whose_host_stopped_parks_its_database() {
 }
 
 fn config(directory: &std::path::Path) -> SandboxdConfig {
-    use super::super::config::{GuestSettings, Images, IoLimits, Limit};
-    let unlimited = Limit {
-        per_second: 0,
-        burst: 0,
-    };
+    use super::super::config::{GuestSettings, Images};
     SandboxdConfig {
         bind: "0.0.0.0:7200".into(),
-        control_plane_account: "actors/control-plane".into(),
+        control_plane_account: "system:serviceaccount:actors:control-plane".into(),
         node: "node-a".into(),
         pod_ip: "10.0.0.7".into(),
         directory: directory.into(),
@@ -69,12 +65,6 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
         parked_retention: Duration::from_secs(1),
         parked_disk_share: 0.8,
         default_resources: Default::default(),
-        io: IoLimits {
-            slot_bytes: unlimited,
-            slot_ops: unlimited,
-            rx_bytes: unlimited,
-            tx_bytes: unlimited,
-        },
         images: Images {
             firecracker: "firecracker".into(),
             jailer: "jailer".into(),

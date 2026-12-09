@@ -183,7 +183,7 @@ async fn forwarded_archive(storage: Option<SlotStorage>) -> Result<Arc<dyn Bucke
         .context("Rapid persistence required")?;
     let credentials = crate::bucket::forwarded_token(storage.access_token);
     Ok(Arc::new(
-        crate::bucket::GcsBucket::for_restore(archive, credentials).await?,
+        crate::bucket::GcsBucket::with_credentials(archive, credentials).await?,
     ))
 }
 

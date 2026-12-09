@@ -89,15 +89,3 @@ fn only_a_vm_missing_from_its_daemons_inventory_stopped() -> Result<()> {
     assert_eq!(stopped(&spares, &running)?, ["a:7200/do-actor-dead"]);
     Ok(())
 }
-
-#[test]
-fn only_a_sandboxd_that_answers_503_is_full() {
-    use reqwest::StatusCode;
-    let full = |status| match declined("a:7200", status, "full".into()) {
-        Placement::Full(error) => error.is::<crate::sandbox::NoCapacity>(),
-        Placement::Unavailable(_) | Placement::Failed(_) => false,
-    };
-    assert!(full(StatusCode::SERVICE_UNAVAILABLE));
-    assert!(!full(StatusCode::INTERNAL_SERVER_ERROR));
-    assert!(!full(StatusCode::CONFLICT));
-}

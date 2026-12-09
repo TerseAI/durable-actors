@@ -23,24 +23,9 @@ pub(super) struct SandboxdConfig {
     pub parked_retention: Duration,
     pub parked_disk_share: f64,
     pub default_resources: ResourceLimits,
-    pub io: IoLimits,
     pub images: Images,
     pub guest: GuestSettings,
     pub telemetry: Option<TelemetryConfig>,
-}
-
-pub(super) struct IoLimits {
-    pub slot_bytes: Limit,
-    pub slot_ops: Limit,
-    pub rx_bytes: Limit,
-    pub tx_bytes: Limit,
-}
-
-/// A rate of 0 is no limit.
-#[derive(Clone, Copy)]
-pub(super) struct Limit {
-    pub per_second: u64,
-    pub burst: u64,
 }
 
 pub(super) struct Images {
@@ -72,12 +57,6 @@ impl SandboxdConfig {
         let var = |name: &str| std::env::var(name).with_context(|| format!("{name} is required"));
         let or = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
         let work = |name: &str, file: &str| PathBuf::from(or(name, &format!("/work/{file}")));
-        let limit = |rate: (&str, &str), burst: (&str, &str), unit: u64| -> Result<Limit> {
-            Ok(Limit {
-                per_second: or(rate.0, rate.1).parse::<u32>()? as u64 * unit,
-                burst: or(burst.0, burst.1).parse::<u32>()? as u64 * unit,
-            })
-        };
         Ok(Self {
             bind: or("SANDBOXD_BIND", "0.0.0.0:7200"),
             control_plane_account: var("SANDBOXD_CONTROL_PLANE_SERVICE_ACCOUNT")?,
@@ -103,29 +82,6 @@ impl SandboxdConfig {
                 Ok(json) => serde_json::from_str(&json)
                     .context("SANDBOXD_DEFAULT_RESOURCES must be resource limits JSON")?,
                 Err(_) => ResourceLimits::default(),
-            },
-            // The bursts let a waking actor restore a database of up to 4 GiB unthrottled.
-            io: IoLimits {
-                slot_bytes: limit(
-                    ("SANDBOXD_SLOT_DISK_MIB_PER_S", "128"),
-                    ("SANDBOXD_SLOT_DISK_BURST_MIB", "4096"),
-                    MIB,
-                )?,
-                slot_ops: limit(
-                    ("SANDBOXD_SLOT_DISK_OPS_PER_S", "32000"),
-                    ("SANDBOXD_SLOT_DISK_BURST_OPS", "1000000"),
-                    1,
-                )?,
-                rx_bytes: limit(
-                    ("SANDBOXD_NET_RX_MIB_PER_S", "128"),
-                    ("SANDBOXD_NET_RX_BURST_MIB", "4096"),
-                    MIB,
-                )?,
-                tx_bytes: limit(
-                    ("SANDBOXD_NET_TX_MIB_PER_S", "64"),
-                    ("SANDBOXD_NET_TX_BURST_MIB", "256"),
-                    MIB,
-                )?,
             },
             images: Images {
                 firecracker: work("SANDBOXD_FIRECRACKER", "firecracker"),
@@ -173,8 +129,6 @@ impl SandboxdConfig {
         self.directory.join("blank-disks")
     }
 }
-
-const MIB: u64 = 1 << 20;
 
 /// Firecracker runs at most 32 vCPUs in a VM.
 fn node_vcpus() -> Result<u32> {

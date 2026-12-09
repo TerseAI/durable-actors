@@ -35,8 +35,8 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
     let config = Arc::new(SandboxdConfig::from_env()?);
     let verifier: Arc<dyn Verifier> = Arc::new(Cached::new(TokenReviews::new(
         kube::Client::try_default().await?,
-        &config.control_plane_account,
-    )?));
+        config.control_plane_account.clone(),
+    )));
     prepare_node(&config).await?;
     let telemetry = telemetry::Telemetry::connect(config.telemetry.as_ref(), &config.node).await?;
     let vms = Vms::new(config.clone(), telemetry);

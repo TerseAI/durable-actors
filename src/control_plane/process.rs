@@ -576,7 +576,7 @@ fn sandboxd_credentials(
     firecracker: &crate::sandbox::firecracker::FirecrackerConfig,
 ) -> Arc<dyn crate::sandbox::firecracker::caller_identity::Credentials> {
     Arc::new(
-        crate::sandbox::firecracker::caller_identity::kubernetes::ProjectedToken::new(
+        crate::sandbox::firecracker::caller_identity::kubernetes::ProjectedToken(
             firecracker.sandboxd_token_file.clone(),
         ),
     )

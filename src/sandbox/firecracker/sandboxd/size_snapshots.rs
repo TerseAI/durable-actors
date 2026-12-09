@@ -9,13 +9,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::OnceCell;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{
     code_disk,
-    config::{IoLimits, Limit, SandboxdConfig},
+    config::SandboxdConfig,
     jail::{Jail, Limits, publish},
     vms::{MemoryBudget, MemoryLease},
 };
@@ -24,6 +24,7 @@ use crate::sandbox::firecracker::size::VmSize;
 /// VMs use cells 1 and up.
 pub(super) const SNAPSHOT_CELL: u32 = 0;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+const MIB: u64 = 1 << 20;
 
 pub(super) struct SizeSnapshots {
     built: Mutex<HashMap<VmSize, Arc<OnceCell<PathBuf>>>>,
@@ -128,7 +129,7 @@ async fn boot_and_snapshot(config: &SandboxdConfig, size: VmSize, jail: &Jail) -
     let mut vmm = jail.spawn(&config.images, SNAPSHOT_CELL, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
     let _logs = AbortOnDropHandle::new(super::logs::relay_host_logs(jail, exit, None)?);
-    configure(jail, size, config, &boot_args(config).await?).await?;
+    configure(jail, size, config.huge_pages, &boot_args(config).await?).await?;
     let started = Instant::now();
     while jail.guest(json!({"op": "status"})).await.is_err() {
         if let Some(status) = vmm.try_wait()? {
@@ -180,13 +181,9 @@ pub(super) async fn link_images(
     jail.adopt(&slot, "slot.img").await
 }
 
-async fn configure(
-    jail: &Jail,
-    size: VmSize,
-    config: &SandboxdConfig,
-    boot_args: &str,
-) -> Result<()> {
-    let huge_pages = if config.huge_pages { "2M" } else { "None" };
+/// Snapshots keep their rate limiters, so each restored VM is limited from its first request.
+async fn configure(jail: &Jail, size: VmSize, huge_pages: bool, boot_args: &str) -> Result<()> {
+    let huge_pages = if huge_pages { "2M" } else { "None" };
     for (method, path, body) in [
         (
             "PUT",
@@ -203,7 +200,20 @@ async fn configure(
             "/drives/rootfs",
             json!({"drive_id": "rootfs", "path_on_host": "rootfs.ext4", "is_root_device": true, "is_read_only": true}),
         ),
-        ("PUT", "/drives/slot", slot_drive(&config.io)),
+        (
+            "PUT",
+            "/drives/slot",
+            json!({
+                "drive_id": "slot",
+                "path_on_host": "slot.img",
+                "is_root_device": false,
+                "is_read_only": false,
+                "rate_limiter": {
+                    "bandwidth": {"size": 128 * MIB, "one_time_burst": 4096 * MIB, "refill_time": 1000},
+                    "ops": {"size": 32_000, "one_time_burst": 1_000_000, "refill_time": 1000},
+                },
+            }),
+        ),
         (
             "PUT",
             "/drives/code",
@@ -212,7 +222,17 @@ async fn configure(
         (
             "PUT",
             "/network-interfaces/eth0",
-            network_interface(&config.io),
+            json!({
+                "iface_id": "eth0",
+                "host_dev_name": "tap0",
+                "guest_mac": "06:00:ac:10:00:02",
+                "rx_rate_limiter": {
+                    "bandwidth": {"size": 128 * MIB, "one_time_burst": 4096 * MIB, "refill_time": 1000},
+                },
+                "tx_rate_limiter": {
+                    "bandwidth": {"size": 64 * MIB, "one_time_burst": 256 * MIB, "refill_time": 1000},
+                },
+            }),
         ),
         (
             "PUT",
@@ -225,41 +245,6 @@ async fn configure(
         jail.api(method, path, body).await?;
     }
     Ok(())
-}
-
-fn slot_drive(io: &IoLimits) -> Value {
-    json!({
-        "drive_id": "slot",
-        "path_on_host": "slot.img",
-        "is_root_device": false,
-        "is_read_only": false,
-        "rate_limiter": rate_limiter(io.slot_bytes, Some(io.slot_ops)),
-    })
-}
-
-fn network_interface(io: &IoLimits) -> Value {
-    json!({
-        "iface_id": "eth0",
-        "host_dev_name": "tap0",
-        "guest_mac": "06:00:ac:10:00:02",
-        "rx_rate_limiter": rate_limiter(io.rx_bytes, None),
-        "tx_rate_limiter": rate_limiter(io.tx_bytes, None),
-    })
-}
-
-/// Snapshots keep their limiters, so each restored VM is limited from its first request.
-fn rate_limiter(bytes: Limit, ops: Option<Limit>) -> Value {
-    let buckets = [("bandwidth", Some(bytes)), ("ops", ops)];
-    let limited = buckets
-        .into_iter()
-        .filter_map(|(kind, limit)| Some((kind.to_owned(), bucket(limit?)?)));
-    Value::Object(limited.collect())
-}
-
-fn bucket(limit: Limit) -> Option<Value> {
-    (limit.per_second > 0).then(
-        || json!({"size": limit.per_second, "one_time_burst": limit.burst, "refill_time": 1000}),
-    )
 }
 
 async fn boot_args(config: &SandboxdConfig) -> Result<String> {
@@ -280,7 +265,3 @@ async fn boot_args(config: &SandboxdConfig) -> Result<String> {
     }
     Ok(args)
 }
-
-#[cfg(test)]
-#[path = "../../../../tests/unit/sandbox/firecracker/size_snapshots.rs"]
-mod tests;

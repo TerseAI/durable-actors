@@ -780,10 +780,21 @@ async fn an_actor_on_replaced_code_keeps_its_host_until_that_host_retires() -> R
     Ok(())
 }
 
-/// Fails every host it starts.
+/// Fails the first `failures` hosts it starts, then starts one.
 struct FailingProvisioner {
     failure: fn() -> anyhow::Error,
+    failures: usize,
     hosts: std::sync::atomic::AtomicUsize,
+}
+
+impl FailingProvisioner {
+    fn new(failure: fn() -> anyhow::Error, failures: usize) -> Arc<Self> {
+        Arc::new(Self {
+            failure,
+            failures,
+            hosts: Default::default(),
+        })
+    }
 }
 
 #[async_trait]
@@ -805,12 +816,19 @@ impl HostProvisioner for FailingProvisioner {
         _spec: &HostLaunchSpec,
         _region: &str,
         _actor: &ActorKey,
-        _claim: &crate::ownership::ActorClaim,
+        claim: &crate::ownership::ActorClaim,
         _node: Option<&str>,
         _: Option<&crate::sandbox::assignment::InitialOperation>,
     ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
-        self.hosts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Err((self.failure)())
+        let host = self.hosts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if host < self.failures {
+            return Err((self.failure)());
+        }
+        Ok((
+            crate::ownership::testing::ready_lease(claim, "https://host.example.com"),
+            claim.record.epoch,
+            None,
+        ))
     }
 
     async fn terminate_hosts(
@@ -838,49 +856,11 @@ async fn a_request_starts_few_hosts_for_an_actor_whose_hosts_fail() -> Result<()
     };
     let retired: fn() -> anyhow::Error = || SandboxRetired.into();
     for (failure, hosts) in [(declined, 1), (retired, MAX_HOSTS_PER_REQUEST as usize)] {
-        let issuer = test_issuer()?;
-        let auth = ActorJwtVerifier::for_scope(
-            issuer.verifier_keys_json()?,
-            "issuer",
-            "invocation",
-            ActorTokenPurpose::Invocation,
-            Duration::from_secs(60),
-        )?;
-        let registry = Arc::new(LocalAdminRegistry::default());
-        registry
-            .register_test_deployment(&HostLaunchSpec {
-                image_policy: Default::default(),
-                organization_id: "org-test".into(),
-                sandboxes: Default::default(),
-                project_id: "default".into(),
-                source: None,
-                code_snapshot: None,
-                image_ref: "image".into(),
-                working_directory: "/app".into(),
-                actor_entrypoint: None,
-                secret_refs: vec![],
-            })
-            .await?;
-        let placements = TestOwnership::default();
-        let actor = ActorKey {
-            project_id: "default".into(),
-            actor_name: "Counter".into(),
-            actor_id: "one".into(),
-        };
-        let provisioner = Arc::new(FailingProvisioner {
-            failure,
-            hosts: Default::default(),
-        });
-        let service = ControlPlaneService::new(
-            placements.ownerships.clone(),
-            auth,
-            registry,
-            issuer,
-            provisioner.clone(),
-        );
+        let provisioner = FailingProvisioner::new(failure, usize::MAX);
+        let service = routing_service(provisioner.clone(), vec![]).await?;
 
         let failed = service
-            .route_actor_when_ready(&actor, "north-america-east", None, None, None)
+            .route_actor_when_ready(&counter(), "north-america-east", None, None, None)
             .await
             .err()
             .context("an actor whose hosts fail must not be routed")?;
@@ -901,50 +881,10 @@ async fn a_request_starts_few_hosts_for_an_actor_whose_hosts_fail() -> Result<()
     Ok(())
 }
 
-/// Fails every host for want of its project's secrets.
-#[derive(Default)]
-struct SecretlessProvisioner {
-    hosts: std::sync::atomic::AtomicUsize,
-}
-
-#[async_trait]
-impl HostProvisioner for SecretlessProvisioner {
-    async fn prepare_deployment(
-        &self,
-        source: &HostLaunchSpec,
-        _previous: Option<&HostLaunchSpec>,
-        _region: &str,
-    ) -> Result<(
-        HostLaunchSpec,
-        Option<crate::control_plane::contracts::PublicActorContract>,
-    )> {
-        Ok((source.clone(), None))
-    }
-
-    async fn ensure_actor_host(
-        &self,
-        _spec: &HostLaunchSpec,
-        _region: &str,
-        _actor: &ActorKey,
-        _claim: &crate::ownership::ActorClaim,
-        _node: Option<&str>,
-        _: Option<&crate::sandbox::assignment::InitialOperation>,
-    ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
-        self.hosts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Err(anyhow::Error::new(SecretsUnavailable).context(Unassigned))
-    }
-
-    async fn terminate_hosts(
-        &self,
-        _spec: &HostLaunchSpec,
-        _regions: &[String],
-    ) -> Result<HostTermination> {
-        unreachable!()
-    }
-}
-
-#[tokio::test]
-async fn a_wake_without_its_secrets_fails_at_once_and_keeps_no_claim() -> Result<()> {
+async fn routing_service(
+    provisioner: Arc<FailingProvisioner>,
+    secret_refs: Vec<String>,
+) -> Result<ControlPlaneService> {
     let issuer = test_issuer()?;
     let auth = ActorJwtVerifier::for_scope(
         issuer.verifier_keys_json()?,
@@ -965,27 +905,35 @@ async fn a_wake_without_its_secrets_fails_at_once_and_keeps_no_claim() -> Result
             image_ref: "image".into(),
             working_directory: "/app".into(),
             actor_entrypoint: None,
-            secret_refs: vec!["revision".into()],
+            secret_refs,
         })
         .await?;
-    let placements = TestOwnership::default();
-    let actor = ActorKey {
-        project_id: "default".into(),
-        actor_name: "Counter".into(),
-        actor_id: "one".into(),
-    };
-    let provisioner = Arc::new(SecretlessProvisioner::default());
-    let service = ControlPlaneService::new(
-        placements.ownerships.clone(),
+    Ok(ControlPlaneService::new(
+        TestOwnership::default().ownerships,
         auth,
         registry,
         issuer,
-        provisioner.clone(),
-    );
+        provisioner,
+    ))
+}
+
+fn counter() -> ActorKey {
+    ActorKey {
+        project_id: "default".into(),
+        actor_name: "Counter".into(),
+        actor_id: "one".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_wake_without_its_secrets_fails_at_once_and_keeps_no_claim() -> Result<()> {
+    let unavailable = || anyhow::Error::new(SecretsUnavailable).context(Unassigned);
+    let provisioner = FailingProvisioner::new(unavailable, usize::MAX);
+    let service = routing_service(provisioner.clone(), vec!["revision".into()]).await?;
 
     for _ in 0..2 {
         let failed = service
-            .route_actor_when_ready(&actor, "north-america-east", None, None, None)
+            .route_actor_when_ready(&counter(), "north-america-east", None, None, None)
             .await
             .err()
             .context("a wake without secrets must fail")?;
@@ -1001,102 +949,18 @@ async fn a_wake_without_its_secrets_fails_at_once_and_keeps_no_claim() -> Result
     Ok(())
 }
 
-struct FullProvisioner {
-    full: usize,
-    asked: std::sync::atomic::AtomicUsize,
-}
-
-#[async_trait]
-impl HostProvisioner for FullProvisioner {
-    async fn prepare_deployment(
-        &self,
-        source: &HostLaunchSpec,
-        _previous: Option<&HostLaunchSpec>,
-        _region: &str,
-    ) -> Result<(
-        HostLaunchSpec,
-        Option<crate::control_plane::contracts::PublicActorContract>,
-    )> {
-        Ok((source.clone(), None))
-    }
-
-    async fn ensure_actor_host(
-        &self,
-        _spec: &HostLaunchSpec,
-        _region: &str,
-        _actor: &ActorKey,
-        claim: &crate::ownership::ActorClaim,
-        _node: Option<&str>,
-        _: Option<&crate::sandbox::assignment::InitialOperation>,
-    ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
-        let asked = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if asked < self.full {
-            return Err(anyhow::Error::new(NoCapacity).context(Unassigned));
-        }
-        Ok((
-            crate::ownership::testing::ready_lease(claim, "https://host.example.com"),
-            claim.record.epoch,
-            None,
-        ))
-    }
-
-    async fn terminate_hosts(
-        &self,
-        _spec: &HostLaunchSpec,
-        _regions: &[String],
-    ) -> Result<HostTermination> {
-        unreachable!()
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_request_waits_for_room_until_its_deadline() -> Result<()> {
-    for full in [2, usize::MAX] {
-        let issuer = test_issuer()?;
-        let auth = ActorJwtVerifier::for_scope(
-            issuer.verifier_keys_json()?,
-            "issuer",
-            "invocation",
-            ActorTokenPurpose::Invocation,
-            Duration::from_secs(60),
-        )?;
-        let registry = Arc::new(LocalAdminRegistry::default());
-        registry
-            .register_test_deployment(&HostLaunchSpec {
-                image_policy: Default::default(),
-                organization_id: "org-test".into(),
-                sandboxes: Default::default(),
-                project_id: "default".into(),
-                source: None,
-                code_snapshot: None,
-                image_ref: "image".into(),
-                working_directory: "/app".into(),
-                actor_entrypoint: None,
-                secret_refs: vec![],
-            })
-            .await?;
-        let actor = ActorKey {
-            project_id: "default".into(),
-            actor_name: "Counter".into(),
-            actor_id: "one".into(),
-        };
-        let provisioner = Arc::new(FullProvisioner {
-            full,
-            asked: Default::default(),
-        });
-        let service = ControlPlaneService::new(
-            TestOwnership::default().ownerships,
-            auth,
-            registry,
-            issuer,
-            provisioner.clone(),
-        );
+    for failures in [2, usize::MAX] {
+        let full = || anyhow::Error::new(NoCapacity).context(Unassigned);
+        let provisioner = FailingProvisioner::new(full, failures);
+        let service = routing_service(provisioner, vec![]).await?;
 
         let started = tokio::time::Instant::now();
         let routed = service
-            .route_actor_when_ready(&actor, "north-america-east", None, None, None)
+            .route_actor_when_ready(&counter(), "north-america-east", None, None, None)
             .await;
-        if full == 2 {
+        if failures == 2 {
             routed?;
             assert_eq!(started.elapsed(), CAPACITY_RETRY_INTERVAL * 2);
             continue;
