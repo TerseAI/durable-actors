@@ -529,6 +529,7 @@ async fn echo_websocket(upgrade: yawc::IncomingUpgrade) -> Response {
 fn process_environment() -> HashMap<&'static str, &'static str> {
     HashMap::from([
         ("DURABLE_ACTORS_PERSISTENCE", "rapid"),
+        ("DURABLE_ACTORS_SANDBOX_PROVIDER", "gke"),
         ("DURABLE_ACTORS_JWT_SIGNING_KEY", "c2lnbmluZw=="),
         ("DURABLE_ACTORS_SECRET", "api-key"),
         ("DURABLE_ACTORS_BUCKET", "actor-state-test"),
@@ -880,5 +881,30 @@ fn modal_configuration_does_not_require_kubernetes() -> Result<()> {
         invalid.insert(key, value);
         assert!(parse(&invalid).is_err(), "accepted {key}={value}");
     }
+    Ok(())
+}
+
+#[test]
+fn an_unset_sandbox_provider_selects_firecracker() -> Result<()> {
+    let mut values = process_environment();
+    values.remove("DURABLE_ACTORS_SANDBOX_PROVIDER");
+    values.extend([
+        ("DURABLE_ACTORS_FIRECRACKER_NAMESPACE", "actors"),
+        (
+            "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_SELECTOR",
+            "app=sandboxd",
+        ),
+        (
+            "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN_FILE",
+            "/var/run/secrets/sandboxd/token",
+        ),
+    ]);
+    let config = ControlPlaneProcessConfig::from_lookup(|name| {
+        values.get(name).map(|value| (*value).into())
+    })?;
+    assert!(matches!(
+        config.sandbox_provider.backend,
+        SandboxBackend::Firecracker(_)
+    ));
     Ok(())
 }

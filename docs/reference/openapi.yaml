@@ -1533,7 +1533,7 @@ components:
                   properties:
                       metadata: { $ref: "#/components/schemas/ActorInvocationMetadata" }
                       type: { const: failed }
-                      code: { type: string, minLength: 1, description: "Includes actor_error, unavailable and outcome_unknown." }
+                      code: { type: string, minLength: 1, description: "Includes actor_error, out_of_memory, unavailable and outcome_unknown." }
                       message: { type: string }
                       details: { $ref: "#/components/schemas/ActorStartFailure" }
                 - type: object
@@ -1868,6 +1868,7 @@ components:
                 queueWaitMs: { type: [number, "null"], minimum: 0 }
                 hostState: { type: string, enum: [cold, warm], description: "Whether routing required host startup. Defaults to warm for historical traces without this field." }
                 outcome: { type: string, enum: [completed, failed, rejected, rerouted, interrupted] }
+                errorCode: { type: string, description: "Why a failed request failed, such as actor_error or out_of_memory." }
         Error:
             type: object
             required: [error]

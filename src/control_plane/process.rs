@@ -1328,7 +1328,7 @@ fn sandbox_backend(
 ) -> Result<(SandboxBackend, Vec<String>)> {
     match get("DURABLE_ACTORS_SANDBOX_PROVIDER")
         .as_deref()
-        .unwrap_or("gke")
+        .unwrap_or("firecracker")
     {
         "gke" => {
             let zones = placement_zones(get)?;

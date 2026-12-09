@@ -124,6 +124,8 @@ Every deployment must have a valid `organization_id`; local development uses `lo
 
 ## Kubernetes hosting
 
+Deprecated: actors in GKE Sandbox pods (`DURABLE_ACTORS_SANDBOX_PROVIDER=gke`); use the [Firecracker data plane](#firecracker-data-plane). The other settings in this section apply to every provider.
+
 Use the [self-hosting guide](../self-hosting.md) and [Helm chart](../../charts/durable-actors/README.md) to run on GKE Sandbox with PostgreSQL and one Standard GCS bucket. One controller handles HTTP and WebSockets, and actor pods start on demand. The chart sets `DURABLE_ACTORS_SPARE_IDLE=0`, or `DURABLE_ACTORS_SPARE_TIERS` from `actors.tiers`; the runtime's standalone default above remains 64.
 
 | Variable | Description |
@@ -267,12 +269,14 @@ Names starting with `DURABLE_ACTORS_`, `DURABLE_OBJECT_`, `MODAL_`, `LD_` or `DY
 
 ## Modal data plane
 
-Set `DURABLE_ACTORS_SANDBOX_PROVIDER=modal` to run hosts on Modal. The default is `gke`.
+Deprecated: use the [Firecracker data plane](#firecracker-data-plane).
+
+Set `DURABLE_ACTORS_SANDBOX_PROVIDER=modal` to run hosts on Modal.
 Both providers use the same PostgreSQL spare pool, deployment API, actor runtime, and GCS storage.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DURABLE_ACTORS_SANDBOX_PROVIDER` | `gke` | `gke` or `modal`. |
+| `DURABLE_ACTORS_SANDBOX_PROVIDER` | `firecracker` | `firecracker`, the provider for new deployments (see [Firecracker data plane](#firecracker-data-plane)), or the deprecated `gke` and `modal`. |
 | `DURABLE_ACTORS_MODAL_APP` | Required for Modal | Dedicated Modal App for this control-plane installation. |
 | `DURABLE_ACTORS_MODAL_REGIONS` | Required for Modal | JSON mapping of canonical actor regions to Modal regions, e.g. `{"north-america-west":"us-west"}`. |
 | `DURABLE_ACTORS_MODAL_TIMEOUT_SECONDS` | `3600` | Maximum sandbox lifetime, 120–86400 seconds, including time spent as a spare. |
@@ -289,3 +293,30 @@ accessible without private registry credentials.
 
 Modal hosts receive a project's secrets from the configured [secret store](#secrets), like
 every other host.
+
+## Firecracker data plane
+
+Set `DURABLE_ACTORS_SANDBOX_PROVIDER=firecracker` to run each actor in its own Firecracker microVM on GKE nodes with nested virtualization. A sandboxd pod on every node, a DaemonSet of the runtime image with `DURABLE_ACTORS_PROCESS_ROLE=sandboxd`, starts and stops the node's VMs.
+
+```
+control plane, pool manager ── service-account token ──► sandboxd (one per node)
+                                                            └── one microVM per actor
+```
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DURABLE_ACTORS_FIRECRACKER_NAMESPACE` | Required | Namespace of the sandboxd pods. |
+| `DURABLE_ACTORS_FIRECRACKER_SANDBOXD_SELECTOR` | Required | Label selector of the sandboxd pods. |
+| `DURABLE_ACTORS_FIRECRACKER_SANDBOXD_PORT` | `7200` | Port of sandboxd's API. |
+| `DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN_FILE` | Required | Projected service-account token for the audience `durable-actors-sandboxd`, sent to sandboxd. |
+| `DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_DEPLOYMENT` | Unset | Deployment with one placeholder pod per node that the pool manager scales to size the node pool. Unset, the node pool's size is left alone. |
+| `DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_NAMESPACE` | sandboxd's namespace | Namespace of the placeholder Deployment. |
+| `DURABLE_ACTORS_FIRECRACKER_MIN_NODES` | `2` | Fewest nodes the pool manager sizes the pool to; 1–1000. |
+| `DURABLE_ACTORS_FIRECRACKER_MAX_NODES` | `24` | Most nodes the pool manager sizes the pool to; 1–1000 and at least the minimum. |
+| `DURABLE_ACTORS_FIRECRACKER_SNAPSHOT_BUCKET` | Unset | Pool manager: the bucket of shared deployment snapshots, the same one sandboxd uses. Unset, no deployment snapshots are built. |
+
+- Set `DURABLE_ACTORS_SPARE_IDLE=0`: each VM starts for one actor. `DURABLE_ACTORS_GKE_ZONE` or `DURABLE_ACTORS_GKE_ZONES` name where actors run.
+- sandboxd admits only the control plane's service account, checked with the Kubernetes TokenReview API. Give sandboxd's service account the `system:auth-delegator` role.
+- Deployment snapshots hold the project's secrets: sandboxd alone reads and writes them, and the pool manager may only list and delete them.
+- With a snapshot bucket, the pool manager reads project secrets for builds, so give it the same [secret store](#secrets) settings and key as the control plane.
+- sandboxd drains its VMs when its pod stops. Give the pod a termination grace period longer than the drain, 15 minutes by default.
