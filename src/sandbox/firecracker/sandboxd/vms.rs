@@ -401,7 +401,7 @@ impl Vms {
             .ok_or(CreateError::Unavailable("the node's VM memory is full"))?;
         let cpu = self
             .cpu
-            .take(u64::from(request.resources.cpu_millis))
+            .take(request.reserved_cpu_millis())
             .ok_or(CreateError::Unavailable(
                 "the node's VM CPU is all reserved",
             ))?;
@@ -521,7 +521,7 @@ impl Vms {
         cell: u32,
         size: VmSize,
     ) -> Result<Child> {
-        let limits = Limits::actor(&request.resources, size.memory_mib + VMM_OVERHEAD_MIB);
+        let limits = Limits::actor(request, size.memory_mib + VMM_OVERHEAD_MIB);
         match standby_vmm {
             Some(vmm) => {
                 jail.limit(&limits).await?;

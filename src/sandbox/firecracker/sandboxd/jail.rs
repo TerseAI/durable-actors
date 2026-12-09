@@ -18,7 +18,7 @@ use tokio::{
 };
 
 use super::config::Images;
-use crate::sandbox::ResourceLimits;
+use crate::sandbox::firecracker::api::CreateVm;
 
 /// The parent cgroup of every VM, outside the sandboxd pod's, so the kubelet never counts VM memory
 /// against the sandboxd.
@@ -57,10 +57,14 @@ impl Limits {
         }
     }
 
-    pub fn actor(resources: &ResourceLimits, memory_mib: u32) -> Self {
+    pub fn actor(request: &CreateVm, memory_mib: u32) -> Self {
+        let cpu_weight = match request.reserved_cpu_millis() {
+            0 => 100,
+            millis => millis.clamp(1, 10_000) as u32,
+        };
         Self {
-            cpu_millis: resources.cpu_limit_millis,
-            cpu_weight: resources.cpu_millis.clamp(1, 10_000),
+            cpu_millis: request.resources.cpu_limit_millis,
+            cpu_weight,
             memory_mib,
         }
     }

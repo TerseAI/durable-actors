@@ -108,6 +108,8 @@ pub struct CreateSpareRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SparePlacement {
     pub actor: crate::actor::ActorKey,
+    /// The actor set its CPU request, so its node reserves it; a default request bursts instead.
+    pub reserve_cpu: bool,
     pub node: Option<String>,
     pub code: Option<String>,
     pub(crate) secrets: secrets::CustomerSecrets,
@@ -137,6 +139,8 @@ pub struct EnsureHostRequest {
     pub slot_token: Option<SlotToken>,
     #[serde(skip)]
     pub preferred_node: Option<String>,
+    #[serde(skip)]
+    pub reserve_cpu: bool,
     pub jwt_public_keys: String,
     pub control_plane_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]

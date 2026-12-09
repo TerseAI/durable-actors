@@ -11,10 +11,21 @@ pub(crate) struct CreateVm {
     pub name: String,
     pub actor: ActorKey,
     pub resources: ResourceLimits,
+    #[serde(default)]
+    pub reserve_cpu: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "CustomerSecrets::is_empty")]
     pub secrets: CustomerSecrets,
+}
+
+impl CreateVm {
+    pub fn reserved_cpu_millis(&self) -> u64 {
+        match self.reserve_cpu {
+            true => u64::from(self.resources.cpu_millis),
+            false => 0,
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

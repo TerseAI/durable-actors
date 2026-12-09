@@ -238,14 +238,15 @@ impl SandboxCluster for Arc<Fleet> {
             .placement
             .as_ref()
             .context("Firecracker VMs start for one actor; set the spare pool's idle count to 0")?;
-        let size = Size::of(&request.resources);
         let vm = CreateVm {
             name: request.name.clone(),
             actor: placement.actor.clone(),
             resources: request.resources.clone(),
+            reserve_cpu: placement.reserve_cpu,
             code: placement.code.clone(),
             secrets: placement.secrets.clone(),
         };
+        let size = Size::of(&vm);
         let mut last =
             anyhow::Error::new(super::NoCapacity).context("no sandboxd has room for the VM");
         for sandboxd in self.candidates(placement.node.as_deref(), size).await? {
@@ -385,10 +386,10 @@ struct Size {
 }
 
 impl Size {
-    fn of(resources: &super::ResourceLimits) -> Self {
+    fn of(vm: &CreateVm) -> Self {
         Self {
-            memory_mib: u64::from(VmSize::of(resources).memory_mib),
-            cpu_millis: u64::from(resources.cpu_millis),
+            memory_mib: u64::from(VmSize::of(&vm.resources).memory_mib),
+            cpu_millis: vm.reserved_cpu_millis(),
         }
     }
 }
