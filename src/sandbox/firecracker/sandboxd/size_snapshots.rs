@@ -131,7 +131,7 @@ async fn boot_and_snapshot(config: &SandboxdConfig, size: VmSize, jail: &Jail) -
     )
     .await?;
     vmm.kill().await?;
-    super::memory::drop_zero_pages(jail.path("memory")).await
+    super::disks::dig_holes(&jail.path("memory")).await
 }
 
 /// Every path is relative to the jail, so VMs restored in their own jails open their own copies.

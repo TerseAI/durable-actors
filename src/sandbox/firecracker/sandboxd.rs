@@ -18,7 +18,6 @@ mod deployment_snapshots;
 mod disks;
 mod jail;
 mod logs;
-mod memory;
 mod page_faults;
 mod parked;
 mod size_snapshots;

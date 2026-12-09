@@ -77,3 +77,15 @@ pub(super) async fn copy_sparse(from: &Path, to: &Path) -> Result<()> {
     ensure!(status.success(), "copy of {} failed", from.display());
     Ok(())
 }
+
+/// A full snapshot writes every page; runs of zeros become holes, in place.
+pub(super) async fn dig_holes(path: &Path) -> Result<()> {
+    let status = tokio::process::Command::new("fallocate")
+        .arg("--dig-holes")
+        .arg(path)
+        .status()
+        .await
+        .context("dig holes in a snapshot")?;
+    ensure!(status.success(), "fallocate on {} failed", path.display());
+    Ok(())
+}

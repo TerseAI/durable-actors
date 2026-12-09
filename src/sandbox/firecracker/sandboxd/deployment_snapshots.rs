@@ -196,5 +196,5 @@ async fn restore_and_snapshot(
     )
     .await?;
     vmm.kill().await?;
-    super::memory::drop_zero_pages(jail.path("code.memory")).await
+    super::disks::dig_holes(&jail.path("code.memory")).await
 }
