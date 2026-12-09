@@ -9,13 +9,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{
     code_disk,
     config::SandboxdConfig,
+    disks::{SCRATCH, SCRATCH_IMAGE, SLOT_IMAGE},
     jail::{Jail, Limits, publish},
     vms::{MemoryBudget, MemoryLease},
 };
@@ -176,9 +177,12 @@ pub(super) async fn link_images(
     jail.link(&local.join("vmlinux"), "vmlinux")?;
     jail.link(&local.join("rootfs.ext4"), "rootfs.ext4")?;
     jail.link(code_disk, code_disk::NAME)?;
-    let slot = jail.path("slot.pending");
-    super::disks::copy_sparse(&local.join("slot.ext4"), &slot).await?;
-    jail.adopt(&slot, "slot.img").await
+    for (image, name) in [(SLOT_IMAGE, "slot.img"), (SCRATCH_IMAGE, SCRATCH)] {
+        let pending = jail.path(&format!("{name}.pending"));
+        super::disks::copy_sparse(&local.join(image), &pending).await?;
+        jail.adopt(&pending, name).await?;
+    }
+    Ok(())
 }
 
 /// Snapshots keep their rate limiters, so each restored VM is limited from its first request.
@@ -200,25 +204,13 @@ async fn configure(jail: &Jail, size: VmSize, huge_pages: bool, boot_args: &str)
             "/drives/rootfs",
             json!({"drive_id": "rootfs", "path_on_host": "rootfs.ext4", "is_root_device": true, "is_read_only": true}),
         ),
-        (
-            "PUT",
-            "/drives/slot",
-            json!({
-                "drive_id": "slot",
-                "path_on_host": "slot.img",
-                "is_root_device": false,
-                "is_read_only": false,
-                "rate_limiter": {
-                    "bandwidth": {"size": 128 * MIB, "one_time_burst": 4096 * MIB, "refill_time": 1000},
-                    "ops": {"size": 32_000, "one_time_burst": 1_000_000, "refill_time": 1000},
-                },
-            }),
-        ),
+        ("PUT", "/drives/slot", disk_drive("slot", "slot.img")),
         (
             "PUT",
             "/drives/code",
             json!({"drive_id": "code", "path_on_host": code_disk::NAME, "is_root_device": false, "is_read_only": true}),
         ),
+        ("PUT", "/drives/scratch", disk_drive("scratch", SCRATCH)),
         (
             "PUT",
             "/network-interfaces/eth0",
@@ -247,11 +239,24 @@ async fn configure(jail: &Jail, size: VmSize, huge_pages: bool, boot_args: &str)
     Ok(())
 }
 
+fn disk_drive(id: &str, path: &str) -> Value {
+    json!({
+        "drive_id": id,
+        "path_on_host": path,
+        "is_root_device": false,
+        "is_read_only": false,
+        "rate_limiter": {
+            "bandwidth": {"size": 128 * MIB, "one_time_burst": 4096 * MIB, "refill_time": 1000},
+            "ops": {"size": 32_000, "one_time_burst": 1_000_000, "refill_time": 1000},
+        },
+    })
+}
 async fn boot_args(config: &SandboxdConfig) -> Result<String> {
     let mut args = format!(
         "console=ttyS0 reboot=k panic=1 ro quiet init=/usr/local/bin/durable-actors \
          DURABLE_ACTORS_PROCESS_ROLE=firecracker_init ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off \
-         fc_dns={} fc_cp={}",
+         sysctl.fs.protected_symlinks=1 sysctl.fs.protected_hardlinks=1 \
+         sysctl.fs.protected_regular=2 fc_dns={} fc_cp={}",
         config.guest.dns, config.guest.control_plane_url
     );
     if let Some(endpoint) = &config.guest.otlp_endpoint {

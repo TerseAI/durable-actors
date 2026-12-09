@@ -44,14 +44,17 @@ impl ParkedDatabases {
     }
 
     /// Whatever else the VM left under the disk's name is deleted.
-    pub async fn park(&self, actor: &ActorKey, disk: &Path) -> Result<()> {
+    pub async fn park(&self, actor: &ActorKey, disk: &Path) -> Result<Option<PathBuf>> {
         let parked = self.fresh(actor).await?.join(DISK);
         tokio::fs::rename(disk, &parked).await?;
         match open_disk(&parked) {
             Some(disk) => disk.set_modified(SystemTime::now())?,
-            None => self.discard(actor).await,
+            None => {
+                self.discard(actor).await;
+                return Ok(None);
+            }
         }
-        Ok(())
+        Ok(Some(parked))
     }
 
     pub async fn collect(&self) -> Result<DiskUse> {
@@ -93,10 +96,7 @@ impl ParkedDatabases {
     }
 
     fn path(&self, actor: &ActorKey) -> PathBuf {
-        use aws_lc_rs::digest::{SHA256, digest};
-        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-        self.directory
-            .join(URL_SAFE_NO_PAD.encode(digest(&SHA256, actor.storage_key().as_str().as_bytes())))
+        self.directory.join(crate::node_cache::actor_digest(actor))
     }
 }
 

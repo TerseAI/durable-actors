@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
-    os::{fd::AsRawFd, unix::process::CommandExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{OpenOptionsExt, PermissionsExt},
+    },
     path::Path,
     process::{Command, Stdio},
     sync::{
@@ -33,7 +36,7 @@ use nix::{
 use serde_json::{Value, json};
 use vsock::{VMADDR_CID_ANY, VsockListener, VsockStream};
 
-const UID: u32 = 10000;
+const EXECUTOR_UID: u32 = 10001;
 const READY: &str = "/tmp/spare-ready";
 const RESUME: &str = "/tmp/spare-resume";
 const PREPARE: &str = "/tmp/spare-prepare";
@@ -45,6 +48,7 @@ const ACTOR_CGROUP: &str = "/sys/fs/cgroup/vm/actor";
 /// Size snapshots attach the drives in this order.
 const SLOT_DISK: &str = "/dev/vdb";
 const CODE_DISK: &str = "/dev/vdc";
+const SCRATCH_DISK: &str = "/dev/vdd";
 const HOST_CID: u32 = 2;
 const INIT_PORT: u32 = 9000;
 const LOG_PORT: u32 = 9001;
@@ -55,10 +59,18 @@ const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
 const MAX_LOG_LINE: u64 = 1 << 20;
 const MAX_QUEUED_LOGS: usize = 8 << 20;
 const LOG_BATCH_BYTES: usize = 64 << 10;
+/// A restore holds a file open for each stretch of history it stages.
+const OPEN_FILES: u64 = 65_536;
 
 pub fn run() -> Result<()> {
     mount_filesystems()?;
     open_missing_stdio();
+    nix::sys::resource::setrlimit(
+        nix::sys::resource::Resource::RLIMIT_NOFILE,
+        OPEN_FILES,
+        OPEN_FILES,
+    )
+    .context("raise the open file limit")?;
     create_cgroups()?;
     let options = boot_options(&fs::read_to_string("/proc/cmdline")?);
     let dns = options.get("fc_dns").context("fc_dns missing")?;
@@ -69,7 +81,7 @@ pub fn run() -> Result<()> {
         format!("nameserver {dns}\noptions single-request timeout:1 attempts:3\n"),
     )?;
     fs::create_dir_all("/tmp/home")?;
-    give("/tmp/home")?;
+    give("/tmp/home", EXECUTOR_UID)?;
     set_mtu("eth0", MTU)?;
     let (output, host) = start_host(&options)?;
     thread::spawn(move || reap(host));
@@ -96,15 +108,14 @@ fn open_missing_stdio() {
 }
 
 fn mount_filesystems() -> Result<()> {
-    let owned = format!("mode=0755,uid={UID},gid={UID}");
     for (source, target, kind, data) in [
         ("proc", "/proc", "proc", None),
         ("sysfs", "/sys", "sysfs", None),
         ("devtmpfs", "/dev", "devtmpfs", None),
         ("cgroup2", CGROUPS, "cgroup2", None),
         ("tmpfs", "/tmp", "tmpfs", Some("mode=1777")),
-        ("tmpfs", "/customer", "tmpfs", Some(owned.as_str())),
-        ("tmpfs", "/run", "tmpfs", Some(owned.as_str())),
+        ("tmpfs", "/customer", "tmpfs", Some("mode=0755")),
+        ("tmpfs", "/run", "tmpfs", Some("mode=0755")),
     ] {
         match mount(Some(source), target, Some(kind), MsFlags::empty(), data) {
             Ok(()) | Err(Errno::EBUSY) => {}
@@ -114,8 +125,6 @@ fn mount_filesystems() -> Result<()> {
     Ok(())
 }
 
-/// The host's user may only move processes into `vm/actor`. Root keeps the limit, so the actor
-/// can't leave the cgroup or raise it.
 fn create_cgroups() -> Result<()> {
     let enable_memory = |cgroup: &str| {
         fs::write(format!("{cgroup}/cgroup.subtree_control"), "+memory")
@@ -126,8 +135,6 @@ fn create_cgroups() -> Result<()> {
         fs::create_dir(cgroup).with_context(|| format!("create {cgroup}"))?;
     }
     enable_memory(VM_CGROUP)?;
-    give(&format!("{VM_CGROUP}/cgroup.procs"))?;
-    give(&format!("{ACTOR_CGROUP}/cgroup.procs"))?;
     fs::write(format!("{ACTOR_CGROUP}/memory.oom.group"), "1").context("group memory kills")?;
     fs::write(format!("{HOST_CGROUP}/cgroup.procs"), "0").context("join the host cgroup")
 }
@@ -159,6 +166,7 @@ fn set_mtu(interface: &str, mtu: i32) -> Result<()> {
 
 fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + 'static, Pid)> {
     let control_plane = options.get("fc_cp").context("fc_cp missing")?;
+    let executor_uid = EXECUTOR_UID.to_string();
     let mut environment = vec![
         ("PATH", "/usr/local/bin:/usr/bin:/bin"),
         ("HOME", "/tmp/home"),
@@ -170,6 +178,7 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
         ("DURABLE_ACTORS_GUEST_SLOT_MOUNTED", SLOT_MOUNTED),
         ("DURABLE_ACTORS_EXECUTOR_SOCKET", "/tmp/executor.sock"),
         ("DURABLE_ACTORS_EXECUTOR_CGROUP", ACTOR_CGROUP),
+        ("DURABLE_ACTORS_EXECUTOR_UID", executor_uid.as_str()),
         ("DURABLE_ACTORS_EXECUTOR_RUNTIME", "typescript"),
         ("DURABLE_ACTORS_BUN", "/usr/local/bin/bun"),
         (
@@ -199,8 +208,6 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
         .stdin(Stdio::null())
         .stdout(input.try_clone()?)
         .stderr(input)
-        .uid(UID)
-        .gid(UID)
         .spawn()
         .context("start the host")?;
     Ok((output, Pid::from_raw(i32::try_from(host.id())?)))
@@ -390,15 +397,13 @@ fn resume(request: &Value) -> Result<Value> {
     limit_memory(request["memory_max_bytes"].as_u64())?;
     let limited_ms = elapsed_ms(started);
     let token = request["token"].as_str().context("token missing")?;
-    let pending = format!("{RESUME}.pending");
-    fs::write(&pending, token)?;
-    give(&pending)?;
-    fs::rename(&pending, RESUME)?;
+    hand_to_host(RESUME, token.as_bytes())?;
     if request["mount_code"] == true {
         mount_code()?;
     }
     let code_ms = elapsed_ms(started);
     mount_slot()?;
+    mount_scratch()?;
     fs::write(SLOT_MOUNTED, "")?;
     let mounted_ms = elapsed_ms(started);
     let timeout = request["await_s"].as_f64().context("await_s missing")?;
@@ -430,12 +435,9 @@ fn prepare(line: String) -> Result<Value> {
     )?;
     limit_memory(Some(request.memory_max_bytes))?;
     mount_code()?;
-    let pending = format!("{PREPARE}.pending");
-    fs::write(&pending, request.code.get())?;
+    hand_to_host(PREPARE, request.code.get().as_bytes())?;
     let timeout = Duration::from_secs_f64(request.await_s);
     drop(line);
-    give(&pending)?;
-    fs::rename(&pending, PREPARE)?;
     await_state(&["prepared"], timeout)?;
     Ok(json!({}))
 }
@@ -581,9 +583,25 @@ fn mount_slot() -> Result<()> {
         None::<&str>,
     )
     .context("mount /slot")?;
-    fs::create_dir_all("/slot/active")?;
-    give("/slot/active")?;
-    give("/slot")
+    // An earlier VM's host may have left them unparked.
+    for directory in ["/slot/active", "/slot/spool"] {
+        let _ = fs::remove_dir_all(directory);
+        fs::create_dir(directory)?;
+    }
+    fs::set_permissions("/slot", fs::Permissions::from_mode(0o700)).context("close /slot")
+}
+
+/// The executor may run what it writes here.
+fn mount_scratch() -> Result<()> {
+    flush(SCRATCH_DISK)?;
+    mount(
+        Some(SCRATCH_DISK),
+        "/scratch",
+        Some("ext4"),
+        MsFlags::MS_NOATIME | MsFlags::MS_NODEV | MsFlags::MS_NOSUID,
+        None::<&str>,
+    )
+    .context("mount /scratch")
 }
 
 fn flush(device: &str) -> Result<()> {
@@ -625,8 +643,21 @@ fn read_state() -> Option<String> {
         .map(|state| state.trim().to_owned())
 }
 
-fn give(path: &str) -> Result<()> {
-    chown(path, Some(Uid::from_raw(UID)), Some(Gid::from_raw(UID)))
+/// Only the host may read what goes to it, and the executor writes `/tmp` too.
+fn hand_to_host(path: &str, contents: &[u8]) -> Result<()> {
+    let pending = format!("{path}.pending");
+    File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&pending)
+        .with_context(|| format!("create {pending}"))?
+        .write_all(contents)?;
+    fs::rename(&pending, path).with_context(|| format!("place {path}"))
+}
+
+fn give(path: &str, uid: u32) -> Result<()> {
+    chown(path, Some(Uid::from_raw(uid)), Some(Gid::from_raw(uid)))
         .with_context(|| format!("chown {path}"))
 }
 

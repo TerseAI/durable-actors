@@ -18,10 +18,11 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use super::{
+    bases::ParkedBases,
     code_disk,
     config::SandboxdConfig,
     deployment_snapshots::{self, Code, DeploymentSnapshots},
-    disks::BlankDisks,
+    disks::{BlankDisks, SCRATCH, SCRATCH_IMAGE, SLOT_IMAGE},
     jail::{Jail, Limits},
     logs::{ExitNote, LogSource, relay_console, relay_host_logs},
     parked::ParkedDatabases,
@@ -62,6 +63,9 @@ pub(super) struct Vms {
     code: DeploymentSnapshots,
     parked: ParkedDatabases,
     disks: Arc<BlankDisks>,
+    scratch: Arc<BlankDisks>,
+    bases: ParkedBases,
+    base_uploads: tokio_util::task::TaskTracker,
     restores: Semaphore,
     telemetry: Telemetry,
     state: Mutex<State>,
@@ -126,12 +130,12 @@ pub(super) enum Exit {
 }
 
 impl Vms {
-    pub fn new(config: Arc<SandboxdConfig>, telemetry: Telemetry) -> Arc<Self> {
-        let disks = BlankDisks::new(
-            config.local_images().join("slot.ext4"),
-            config.blank_disks(),
-            config.standby_vmms,
-        );
+    pub fn new(config: Arc<SandboxdConfig>, telemetry: Telemetry, bases: ParkedBases) -> Arc<Self> {
+        let blank = |image: &str| {
+            let image = config.local_images().join(image);
+            BlankDisks::new(image, config.blank_disks(), config.standby_vmms)
+        };
+        let (disks, scratch) = (blank(SLOT_IMAGE), blank(SCRATCH_IMAGE));
         let memory = MemoryBudget::new(config.memory_mib);
         Arc::new(Self {
             size_snapshots: Arc::new(SizeSnapshots::new(memory.clone())),
@@ -143,6 +147,9 @@ impl Vms {
                 config.parked_disk_share,
             ),
             disks,
+            scratch,
+            bases,
+            base_uploads: tokio_util::task::TaskTracker::new(),
             restores: Semaphore::new(config.restore_concurrency.max(1)),
             telemetry,
             state: Mutex::new(State {
@@ -163,6 +170,7 @@ impl Vms {
             (1..=self.config.cells).collect(),
         ));
         tokio::spawn(self.disks.clone().refill());
+        tokio::spawn(self.scratch.clone().refill());
         self.size_snapshots
             .get(&self.config, self.size(&self.config.default_resources))
             .await?;
@@ -174,11 +182,21 @@ impl Vms {
         Inventory {
             node: self.config.node.clone(),
             memory_mib: self.config.memory_mib,
-            used_mib: self.memory.used_mib(),
+            used_mib: match self.disk_short() {
+                true => self.config.memory_mib,
+                false => self.memory.used_mib(),
+            },
             vms: state.vms.keys().cloned().collect(),
             draining: state.draining,
             stopping: state.stopping,
         }
+    }
+
+    fn disk_short(&self) -> bool {
+        nix::sys::statvfs::statvfs(&self.config.directory).is_ok_and(|disk| {
+            (disk.blocks_available() as f64)
+                < disk.blocks() as f64 * self.config.min_free_disk_share
+        })
     }
 
     pub async fn create(self: &Arc<Self>, request: CreateVm) -> Result<SpareHandle, CreateError> {
@@ -239,6 +257,21 @@ impl Vms {
     }
 
     async fn drain(&self) {
+        let deadline = tokio::time::Instant::now() + self.config.drain_deadline;
+        self.drain_vms().await;
+        self.base_uploads.close();
+        if tokio::time::timeout_at(deadline, self.base_uploads.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                event = "sandboxd_drain_incomplete",
+                "base uploads outlived the drain"
+            );
+        }
+    }
+
+    async fn drain_vms(&self) {
         let deadline = self.config.drain_deadline;
         tracing::info!(event = "sandboxd_draining", deadline_s = deadline.as_secs());
         if self.emptied(deadline).await {
@@ -308,6 +341,9 @@ impl Vms {
         let mut state = self.state.lock().unwrap();
         if state.draining {
             return Err(CreateError::Unavailable("the node is draining"));
+        }
+        if self.disk_short() {
+            return Err(CreateError::Unavailable("the node's disk is nearly full"));
         }
         if let Some(existing) = state.vms.get(&request.name) {
             if !existing.retiring {
@@ -533,6 +569,7 @@ impl Vms {
             None => self.disks.take().await?,
         };
         jail.adopt(&disk, "slot.img").await?;
+        jail.adopt(&self.scratch.take().await?, SCRATCH).await?;
         Ok(Furnished {
             memory: snapshot.memory,
             hot: snapshot.hot,
@@ -645,6 +682,18 @@ impl Vms {
     }
 
     async fn exclusively<T>(&self, actor: &ActorKey, work: impl Future<Output = T>) -> T {
+        let result = {
+            let _held = self.lock_actor(actor).await;
+            work.await
+        };
+        self.actors
+            .lock()
+            .unwrap()
+            .retain(|_, lock| Arc::strong_count(lock) > 1);
+        result
+    }
+
+    async fn lock_actor(&self, actor: &ActorKey) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = self
             .actors
             .lock()
@@ -652,16 +701,7 @@ impl Vms {
             .entry(actor.clone())
             .or_default()
             .clone();
-        let result = {
-            let _held = lock.lock().await;
-            work.await
-        };
-        drop(lock);
-        self.actors
-            .lock()
-            .unwrap()
-            .retain(|_, lock| Arc::strong_count(lock) > 1);
-        result
+        lock.lock_owned().await
     }
 
     /// The actor's parked files went into the jail and go with it; its next wake restores from GCS.
@@ -735,20 +775,27 @@ impl Vms {
     }
 
     async fn park(&self, vm: &Vm, sandbox: &str) -> Result<()> {
-        self.exclusively(&vm.actor, async {
-            ensure!(
-                !self.superseded(sandbox, &vm.actor),
-                "a newer VM of the actor started"
-            );
-            self.parked.park(&vm.actor, &vm.jail.path("slot.img")).await
-        })
-        .await
+        let held = self.lock_actor(&vm.actor).await;
+        ensure!(
+            !self.superseded(sandbox, &vm.actor),
+            "a newer VM of the actor started"
+        );
+        let parked = self
+            .parked
+            .park(&vm.actor, &vm.jail.path("slot.img"))
+            .await?;
+        if let Some(disk) = parked {
+            self.bases
+                .upload(&self.base_uploads, vm.actor.clone(), disk, held);
+        }
+        Ok(())
     }
 
     /// Runs once the VM's VMM has exited.
     async fn dispose(&self, mut vm: Vm) {
         vm.tasks.clear();
         vm.jail.remove().await;
+        super::jail::forget_connections(vm.cell).await;
         self.state.lock().unwrap().free_cells.push_back(vm.cell);
         self.standby_wanted.notify_one();
     }

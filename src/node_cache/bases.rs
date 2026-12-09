@@ -2,20 +2,16 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use tokio_util::task::AbortOnDropHandle;
 
-use super::restores::SlotStorage;
 use crate::{actor::ActorKey, bucket::Bucket, storage::SnapshotRef};
 
 /// Uploads at once per node, so a wave of sleeping actors shares the node's network.
 const CONCURRENT_UPLOADS: usize = 4;
-/// A cache inside a VM stops with its host, so it uploads within the park the host waits 10 s for.
-const HOST_UPLOAD_BUDGET: Duration = Duration::from_secs(8);
-const HOST_UPLOAD_MAX_BYTES: u64 = 256 << 20;
 
 /// Uploads parked databases as bases, after their hosts have exited and outside any sandbox.
 /// Each upload reads its own copy, made once it has an upload permit so waiting uploads hold no
@@ -23,7 +19,6 @@ const HOST_UPLOAD_MAX_BYTES: u64 = 256 << 20;
 /// actor that wakes more often than its base takes to upload would otherwise never get one.
 pub(super) struct BaseUploads {
     bucket: Option<Arc<dyn Bucket>>,
-    with_host: bool,
     staging: PathBuf,
     running: tokio::sync::Mutex<HashMap<String, Upload>>,
     permits: Arc<tokio::sync::Semaphore>,
@@ -46,34 +41,15 @@ impl BaseUploads {
     pub fn new(bucket: Option<Arc<dyn Bucket>>, staging: PathBuf) -> Self {
         Self {
             bucket,
-            with_host: false,
             staging,
             running: tokio::sync::Mutex::new(HashMap::new()),
             permits: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_UPLOADS)),
         }
     }
 
-    pub fn with_host(staging: PathBuf) -> Self {
-        Self {
-            with_host: true,
-            ..Self::new(None, staging)
-        }
-    }
-
     /// Uploads the database parked at `path` as the actor's base at `snapshot`, unless an earlier
     /// base of the actor's is still uploading from its copy.
-    pub async fn start(
-        &self,
-        actor: &ActorKey,
-        path: PathBuf,
-        snapshot: SnapshotRef,
-        txid: u64,
-        storage: Option<SlotStorage>,
-    ) {
-        if self.with_host {
-            let archive = forwarded_archive(storage);
-            return upload_within(HOST_UPLOAD_BUDGET, archive, &path, &snapshot, txid).await;
-        }
+    pub async fn start(&self, actor: &ActorKey, path: PathBuf, snapshot: SnapshotRef, txid: u64) {
         let Some(bucket) = self.bucket.clone() else {
             tracing::warn!(event = "sqlite_base_skipped", "no base bucket configured");
             return;
@@ -141,52 +117,6 @@ impl BaseUploads {
     }
 }
 
-async fn upload_within(
-    budget: Duration,
-    archive: impl std::future::Future<Output = Result<Arc<dyn Bucket>>>,
-    path: &Path,
-    snapshot: &SnapshotRef,
-    txid: u64,
-) {
-    let bytes = tokio::fs::metadata(path).await.map_or(0, |file| file.len());
-    if bytes > HOST_UPLOAD_MAX_BYTES {
-        tracing::warn!(
-            event = "sqlite_base_skipped",
-            bytes,
-            "database is too large to upload before its host stops"
-        );
-        return;
-    }
-    let uploading = async {
-        match archive.await {
-            Ok(bucket) => upload(bucket.as_ref(), path, snapshot, txid).await,
-            Err(error) => {
-                tracing::warn!(event = "sqlite_base_upload_failed", error = %format!("{error:#}"))
-            }
-        }
-    };
-    if tokio::time::timeout(budget, uploading).await.is_err() {
-        tracing::warn!(
-            event = "sqlite_base_upload_failed",
-            state_version = snapshot.state_version,
-            bytes,
-            "base upload timed out"
-        );
-    }
-}
-
-async fn forwarded_archive(storage: Option<SlotStorage>) -> Result<Arc<dyn Bucket>> {
-    let storage = storage.context("the host forwarded no storage access")?;
-    let (_, archive) = storage
-        .persistence
-        .rapid_settings()
-        .context("Rapid persistence required")?;
-    let credentials = crate::bucket::forwarded_token(storage.access_token);
-    Ok(Arc::new(
-        crate::bucket::GcsBucket::with_credentials(archive, credentials).await?,
-    ))
-}
-
 /// The parked database, opened only as a regular file: a host may have left a symlink there.
 fn parked_file(path: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -213,7 +143,7 @@ async fn copy(mut source: std::fs::File, staging: &Path) -> Result<tempfile::Tem
     .await?
 }
 
-async fn upload(bucket: &dyn Bucket, copy: &Path, snapshot: &SnapshotRef, txid: u64) {
+pub(crate) async fn upload(bucket: &dyn Bucket, copy: &Path, snapshot: &SnapshotRef, txid: u64) {
     let started = Instant::now();
     let (uploaded, resources) = crate::process_usage::measure(crate::bucket::upload_sqlite_base(
         bucket, snapshot, txid, copy,

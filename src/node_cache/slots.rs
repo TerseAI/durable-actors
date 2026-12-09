@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bases::{BaseUploads, Stage},
-    restores::SlotStorage,
     store::{DiskStore, PARKED},
 };
 use crate::{actor::ActorKey, control_plane::ActorPrincipal, storage::SnapshotRef};
@@ -46,8 +45,6 @@ pub(crate) struct SlotPark {
     /// Whether the node should also upload the parked database as the actor's base.
     #[serde(default)]
     pub base: bool,
-    #[serde(default)]
-    pub storage: Option<SlotStorage>,
 }
 
 /// The actor a parked database belongs to and the committed snapshot and transaction it was
@@ -57,6 +54,34 @@ struct CleanRecord {
     actor: String,
     snapshot: SnapshotRef,
     txid: u64,
+    /// sandboxd uploads it from the parked disk.
+    #[serde(default)]
+    base: bool,
+}
+
+/// The guest wrote the record, so it must name `actor`.
+pub(crate) fn due_base(
+    actor: &ActorKey,
+    read: impl Fn(&str) -> Result<Option<Vec<u8>>>,
+) -> Result<Option<(String, SnapshotRef, u64)>> {
+    let parked = format!(
+        "/{}/{PARKED}/{}",
+        super::GUEST_CACHE,
+        super::actor_digest(actor)
+    );
+    let Some(record) = read(&format!("{parked}/{RECORD}"))? else {
+        return Ok(None);
+    };
+    let record: CleanRecord = serde_json::from_slice(&record)?;
+    if !record.base {
+        return Ok(None);
+    }
+    ensure!(
+        crate::storage_paths::actor_from_snapshot(&record.snapshot.object)? == *actor,
+        "the parked record names another actor"
+    );
+    let database = format!("{parked}/{DATABASE}/{DATABASE_FILE}");
+    Ok(Some((database, record.snapshot, record.txid)))
 }
 
 /// Moves actor databases between hosts' slots and parked directories (`actors/<actor>/db`) by
@@ -140,7 +165,6 @@ impl SqliteSlots {
         snapshot: SnapshotRef,
         txid: u64,
         base: bool,
-        storage: Option<SlotStorage>,
     ) -> Result<SlotFile> {
         ensure!(
             crate::storage_paths::actor_from_snapshot(&snapshot.object)? == *actor,
@@ -153,15 +177,14 @@ impl SqliteSlots {
             actor: actor_name(actor),
             snapshot: snapshot.clone(),
             txid,
+            base,
         };
         let _moving = self.moving(actor, false).await;
         self.store.forget(&key).await;
         let file = blocking(move || park(&source, &parked, &record)).await?;
         self.store.track(&key, file.bytes).await;
-        if base {
-            self.uploads
-                .start(actor, database, snapshot, txid, storage)
-                .await;
+        if base && !matches!(self.layout, Some(SlotLayout::Guest(_))) {
+            self.uploads.start(actor, database, snapshot, txid).await;
         }
         Ok(file)
     }

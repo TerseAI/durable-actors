@@ -64,13 +64,14 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
         drain_deadline: Duration::from_secs(900),
         parked_retention: Duration::from_secs(1),
         parked_disk_share: 0.8,
+        min_free_disk_share: 0.0,
+        base_bucket: None,
         default_resources: Default::default(),
         images: Images {
             firecracker: "firecracker".into(),
             jailer: "jailer".into(),
             kernel: "vmlinux".into(),
             rootfs: "rootfs.ext4".into(),
-            slot: "slot.ext4".into(),
             netns_script: "netns.sh".into(),
         },
         guest: GuestSettings {
@@ -100,7 +101,8 @@ fn request(name: &str) -> CreateVm {
 
 async fn vms(directory: &std::path::Path) -> Result<Arc<Vms>> {
     let telemetry = Telemetry::connect(None, "node-a").await?;
-    Ok(Vms::new(Arc::new(config(directory)), telemetry))
+    let bases = ParkedBases::connect(None, directory.join("bases")).await?;
+    Ok(Vms::new(Arc::new(config(directory)), telemetry, bases))
 }
 
 fn running(vms: &Arc<Vms>, name: &str) -> Result<()> {
@@ -112,6 +114,25 @@ fn running(vms: &Arc<Vms>, name: &str) -> Result<()> {
         .kill_on_drop(true)
         .spawn()?;
     vms.attach(reserved.id, process, ExitNote::default(), Vec::new())
+}
+
+#[tokio::test]
+async fn a_sandboxd_short_of_disk_reports_itself_full() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let config = SandboxdConfig {
+        min_free_disk_share: 1.0,
+        ..config(directory.path())
+    };
+    let telemetry = Telemetry::connect(None, "node-a").await?;
+    let bases = ParkedBases::connect(None, directory.path().join("bases")).await?;
+    let vms = Vms::new(Arc::new(config), telemetry, bases);
+
+    assert_eq!(vms.inventory().free_mib(), 0);
+    assert!(
+        vms.reserve(&request("do-actor-one"), vms.size(&Default::default()))
+            .is_err()
+    );
+    Ok(())
 }
 
 #[tokio::test]

@@ -98,7 +98,8 @@ ENV DURABLE_ACTORS_PROCESS_ROLE=control_plane
 
 FROM typescript AS firecracker-guest
 USER root
-RUN mkdir /slot
+RUN mkdir /slot /scratch \
+    && useradd --uid 10001 --no-create-home --home-dir /tmp/home executor
 COPY --from=sdk-warmup /out/warmup /node_modules/durable-actors/warmup
 
 FROM debian:bookworm-slim AS firecracker-images
@@ -116,15 +117,13 @@ RUN curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o /tmp/firecracker.
     && chmod 755 /firecracker /jailer
 COPY --from=firecracker-guest / /rootfs/
 RUN rm -f /rootfs/etc/resolv.conf && ln -s /tmp/resolv.conf /rootfs/etc/resolv.conf \
-    && mke2fs -q -t ext4 -L rootfs -d /rootfs /rootfs.ext4 "$(( $(du -sm /rootfs | cut -f1) * 3 / 2 + 64 ))M" \
-    && truncate -s 12G /slot.ext4 \
-    && mke2fs -q -t ext4 -F -L slot -E root_owner=10000:10000,lazy_itable_init=1,lazy_journal_init=1 /slot.ext4
+    && mke2fs -q -t ext4 -L rootfs -d /rootfs /rootfs.ext4 "$(( $(du -sm /rootfs | cut -f1) * 3 / 2 + 64 ))M"
 
 FROM debian:bookworm-slim AS sandboxd
 RUN apt-get update -qq \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates iproute2 iptables procps squashfs-tools \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates conntrack e2fsprogs iproute2 iptables procps squashfs-tools \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=firecracker-images /firecracker /jailer /vmlinux /rootfs.ext4 /slot.ext4 /work/
+COPY --from=firecracker-images /firecracker /jailer /vmlinux /rootfs.ext4 /work/
 COPY --from=builder /out/durable-actors /usr/local/bin/durable-actors
 COPY --chmod=755 firecracker/netns.sh /work/netns.sh
 ENV DURABLE_ACTORS_PROCESS_ROLE=sandboxd RUST_LOG=warn,durable_actors=info

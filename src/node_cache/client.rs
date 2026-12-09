@@ -206,13 +206,11 @@ impl NodeCacheClient {
         snapshot: &SnapshotRef,
         txid: u64,
         base: bool,
-        storage: Option<SlotStorage>,
     ) -> Result<SlotFile> {
         let request = SlotPark {
             snapshot: snapshot.clone(),
             txid,
             base,
-            storage,
         };
         self.slot_call("park", &request).await
     }

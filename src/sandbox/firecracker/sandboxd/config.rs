@@ -22,6 +22,9 @@ pub(super) struct SandboxdConfig {
     pub drain_deadline: Duration,
     pub parked_retention: Duration,
     pub parked_disk_share: f64,
+    /// Sparse VM disks grow as guests write.
+    pub min_free_disk_share: f64,
+    pub base_bucket: Option<String>,
     pub default_resources: ResourceLimits,
     pub images: Images,
     pub guest: GuestSettings,
@@ -33,7 +36,6 @@ pub(super) struct Images {
     pub jailer: PathBuf,
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
-    pub slot: PathBuf,
     pub netns_script: PathBuf,
 }
 
@@ -78,6 +80,8 @@ impl SandboxdConfig {
                 or("SANDBOXD_PARKED_RETENTION_SECONDS", "259200").parse()?,
             ),
             parked_disk_share: or("SANDBOXD_PARKED_DISK_SHARE", "0.8").parse()?,
+            min_free_disk_share: or("SANDBOXD_MIN_FREE_DISK_SHARE", "0.1").parse()?,
+            base_bucket: std::env::var("SANDBOXD_BASE_BUCKET").ok(),
             default_resources: match std::env::var("SANDBOXD_DEFAULT_RESOURCES") {
                 Ok(json) => serde_json::from_str(&json)
                     .context("SANDBOXD_DEFAULT_RESOURCES must be resource limits JSON")?,
@@ -88,7 +92,6 @@ impl SandboxdConfig {
                 jailer: work("SANDBOXD_JAILER", "jailer"),
                 kernel: work("SANDBOXD_KERNEL", "vmlinux"),
                 rootfs: work("SANDBOXD_ROOTFS", "rootfs.ext4"),
-                slot: work("SANDBOXD_SLOT", "slot.ext4"),
                 netns_script: work("SANDBOXD_NETNS_SCRIPT", "netns.sh"),
             },
             guest: GuestSettings {
@@ -123,6 +126,10 @@ impl SandboxdConfig {
 
     pub fn local_images(&self) -> PathBuf {
         self.directory.join("images")
+    }
+
+    pub fn base_staging(&self) -> PathBuf {
+        self.directory.join("bases")
     }
 
     pub fn blank_disks(&self) -> PathBuf {
