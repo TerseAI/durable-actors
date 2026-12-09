@@ -111,8 +111,6 @@ impl Telemetry {
     }
 }
 
-/// How many processes the cgroup's memory limit has killed; cells reuse their cgroup, so a VM
-/// compares this with the count when it started.
 pub(super) fn cpu_usec(cgroup: &Path) -> Option<u64> {
     std::fs::read_to_string(cgroup.join("cpu.stat"))
         .ok()?
@@ -123,7 +121,7 @@ pub(super) fn cpu_usec(cgroup: &Path) -> Option<u64> {
         .ok()
 }
 
-pub(super) fn node_capacity(inventory: &Inventory, cells: u32, disk: &DiskUse) {
+pub(super) fn node_capacity(inventory: &Inventory, cells: u32, disk: &DiskUse, disk_short: bool) {
     tracing::info!(
         event = "firecracker_node_capacity",
         node = %inventory.node,
@@ -139,6 +137,8 @@ pub(super) fn node_capacity(inventory: &Inventory, cells: u32, disk: &DiskUse) {
         disk_used_bytes = disk.used_bytes,
         parked_bytes = disk.parked_bytes,
         draining = inventory.draining,
+        stopping = inventory.stopping,
+        disk_short,
     );
 }
 

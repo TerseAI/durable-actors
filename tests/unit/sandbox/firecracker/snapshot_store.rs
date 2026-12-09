@@ -33,7 +33,8 @@ async fn a_snapshot_comes_back_with_the_same_bytes() -> Result<()> {
         .await?;
     let into = directory.path().join("downloaded");
     std::fs::create_dir(&into)?;
-    assert!(store.download(SIZE, "key", &into).await?);
+    let bytes = store.download(SIZE, "key", &into).await?;
+    assert!(bytes.is_some_and(|bytes| bytes > 0));
 
     for name in FILES {
         let built = std::fs::read(directory.path().join("built").join(name))?;
@@ -50,6 +51,6 @@ async fn an_unsnapshottable_deployment_is_known_and_has_nothing_to_download() ->
     store.mark_unsnapshottable(SIZE, "key").await?;
 
     assert!(store.has(SIZE, "key").await?);
-    assert!(!store.download(SIZE, "key", directory.path()).await?);
+    assert_eq!(store.download(SIZE, "key", directory.path()).await?, None);
     Ok(())
 }
