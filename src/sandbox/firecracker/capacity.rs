@@ -233,10 +233,7 @@ impl Observed {
     }
 
     fn used_mib(&self) -> u64 {
-        self.daemons
-            .values()
-            .map(|sandboxd| sandboxd.used_mib)
-            .sum()
+        self.daemons.values().map(Inventory::load_mib).sum()
     }
 }
 

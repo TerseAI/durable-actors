@@ -33,6 +33,14 @@ pub(crate) struct Inventory {
 }
 
 impl Inventory {
+    /// A node short of disk takes no VM, so all its memory counts as used.
+    pub fn load_mib(&self) -> u64 {
+        match self.disk_short {
+            true => self.memory_mib,
+            false => self.used_mib,
+        }
+    }
+
     pub fn free_mib(&self) -> u64 {
         match self.draining || self.disk_short {
             true => 0,

@@ -62,14 +62,18 @@ impl BaseUploads {
         }
     }
 
+    pub fn try_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.permits.clone().try_acquire_owned().ok()
+    }
+
     pub async fn start_staged(
         &self,
         actor: &ActorKey,
-        copy: tempfile::TempPath,
+        (copy, permit): (tempfile::TempPath, tokio::sync::OwnedSemaphorePermit),
         snapshot: SnapshotRef,
         txid: u64,
     ) {
-        self.queue(actor, Source::Staged(copy), snapshot, txid)
+        self.queue(actor, Source::Staged(copy, permit), snapshot, txid)
             .await
     }
 
@@ -94,13 +98,15 @@ impl BaseUploads {
         let (stage, watching) = tokio::sync::watch::channel(Stage::Waiting);
         let (staging, permits) = (self.staging.clone(), self.permits.clone());
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
-            let Ok(_permit) = permits.acquire_owned().await else {
-                return;
-            };
-            stage.send_replace(Stage::Copying);
-            let copy = match source {
-                Source::Parked(source) => copy(source, &staging).await,
-                Source::Staged(copy) => Ok(copy),
+            let (copy, _permit) = match source {
+                Source::Parked(source) => {
+                    let Ok(permit) = permits.acquire_owned().await else {
+                        return;
+                    };
+                    stage.send_replace(Stage::Copying);
+                    (copy(source, &staging).await, permit)
+                }
+                Source::Staged(copy, permit) => (Ok(copy), permit),
             };
             stage.send_replace(Stage::Copied);
             match copy {
@@ -138,7 +144,7 @@ impl BaseUploads {
 
 enum Source {
     Parked(std::fs::File),
-    Staged(tempfile::TempPath),
+    Staged(tempfile::TempPath, tokio::sync::OwnedSemaphorePermit),
 }
 
 /// The parked database, opened only as a regular file: a host may have left a symlink there.

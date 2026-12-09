@@ -52,6 +52,23 @@ fn does_not_grow_again_while_nodes_boot() {
 }
 
 #[test]
+fn nodes_short_of_disk_count_as_full() {
+    let short = |node| {
+        let (address, inventory) = sandboxd(node, 0, 0);
+        let disk_short = true;
+        (
+            address,
+            Inventory {
+                disk_short,
+                ..inventory
+            },
+        )
+    };
+    let fleet = observed([short("a"), short("b")], 2);
+    assert_eq!(fleet.step(LIMITS, Duration::ZERO), Step::Grow(4));
+}
+
+#[test]
 fn keeps_the_nodes_within_the_minimum_and_maximum() {
     let fleet = observed([sandboxd("a", 0, 0)], 1);
     assert_eq!(fleet.step(LIMITS, Duration::ZERO), Step::Grow(2));

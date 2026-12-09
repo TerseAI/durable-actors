@@ -45,6 +45,11 @@ impl ParkedBases {
         let Some(uploads) = &self.uploads else {
             return;
         };
+        // A permit bounds the copies on disk; without one, this base waits for the actor's next park.
+        let Some(permit) = uploads.try_permit() else {
+            tracing::info!(event = "sqlite_base_skipped", "every base upload is in use");
+            return;
+        };
         let (owner, staging) = (actor.clone(), self.staging.clone());
         let copied = tokio::task::spawn_blocking(move || copy_out(&owner, &disk, &staging)).await;
         match copied
@@ -52,7 +57,9 @@ impl ParkedBases {
             .and_then(|copied| copied)
         {
             Ok(Some((copy, snapshot, txid))) => {
-                uploads.start_staged(actor, copy, snapshot, txid).await
+                uploads
+                    .start_staged(actor, (copy, permit), snapshot, txid)
+                    .await
             }
             Ok(None) => {}
             Err(error) => {
