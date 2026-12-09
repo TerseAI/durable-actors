@@ -64,13 +64,13 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
         drain_deadline: Duration::from_secs(900),
         parked_retention: Duration::from_secs(1),
         parked_disk_share: 0.8,
+        min_free_disk_share: 0.0,
         default_resources: Default::default(),
         images: Images {
             firecracker: "firecracker".into(),
             jailer: "jailer".into(),
             kernel: "vmlinux".into(),
             rootfs: "rootfs.ext4".into(),
-            slot: "slot.ext4".into(),
             netns_script: "netns.sh".into(),
         },
         guest: GuestSettings {

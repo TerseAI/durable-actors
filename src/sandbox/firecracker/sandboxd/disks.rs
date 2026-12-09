@@ -8,6 +8,10 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
+pub(super) const SLOT_IMAGE: &str = "slot.ext4";
+pub(super) const SCRATCH_IMAGE: &str = "scratch.ext4";
+pub(super) const SCRATCH: &str = "scratch.img";
+
 pub(super) struct BlankDisks {
     image: PathBuf,
     directory: PathBuf,
@@ -56,13 +60,42 @@ impl BlankDisks {
 
     async fn copy(&self) -> Result<PathBuf> {
         tokio::fs::create_dir_all(&self.directory).await?;
+        let kind = self.image.file_stem().unwrap_or_default().to_string_lossy();
         let disk = self.directory.join(format!(
-            "slot-{}.img",
+            "{kind}-{}.img",
             self.next.fetch_add(1, Ordering::Relaxed)
         ));
         copy_sparse(&self.image, &disk).await?;
         Ok(disk)
     }
+}
+
+/// A database disk holds a 10 GB database beside its downloads and an export. Nothing on a scratch
+/// disk outlives its VM, so it has no journal.
+pub(super) async fn format_images(directory: &Path) -> Result<()> {
+    let slot = "root_owner=10000:10000,lazy_itable_init=0,lazy_journal_init=1";
+    format(
+        &directory.join(SLOT_IMAGE),
+        24 << 30,
+        &["-L", "slot", "-E", slot],
+    )
+    .await?;
+    let scratch = "root_owner=10001:10001,lazy_itable_init=0";
+    let options = ["-L", "scratch", "-O", "^has_journal", "-E", scratch];
+    format(&directory.join(SCRATCH_IMAGE), 10 << 30, &options).await
+}
+
+async fn format(image: &Path, bytes: u64, options: &[&str]) -> Result<()> {
+    tokio::fs::File::create(image).await?.set_len(bytes).await?;
+    let status = tokio::process::Command::new("mke2fs")
+        .args(["-q", "-t", "ext4", "-F", "-m", "0"])
+        .args(options)
+        .arg(image)
+        .status()
+        .await
+        .context("run mke2fs")?;
+    ensure!(status.success(), "mke2fs on {} failed", image.display());
+    Ok(())
 }
 
 /// The disk image is mostly holes; a plain copy would write them all out.

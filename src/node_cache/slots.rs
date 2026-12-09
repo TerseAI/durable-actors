@@ -48,6 +48,8 @@ pub(crate) struct SlotPark {
     pub base: bool,
     #[serde(default)]
     pub storage: Option<SlotStorage>,
+    #[serde(default)]
+    pub base_budget_ms: Option<u64>,
 }
 
 /// The actor a parked database belongs to and the committed snapshot and transaction it was
@@ -95,6 +97,10 @@ impl SqliteSlots {
             uploads,
             lock: tokio::sync::Mutex::new(()),
         };
+        if let Some(SlotLayout::Guest(slot)) = &slots.layout {
+            let slot = slot.clone();
+            blocking(move || empty(&slot)).await?;
+        }
         let parked = slots.root.join(PARKED);
         for (name, bytes) in blocking(move || keep_clean(&parked)).await? {
             slots.store.track(&format!("{PARKED}/{name}"), bytes).await;
@@ -133,15 +139,14 @@ impl SqliteSlots {
         }
     }
 
-    pub async fn park(
-        &self,
-        actor: &ActorKey,
-        slot: &str,
-        snapshot: SnapshotRef,
-        txid: u64,
-        base: bool,
-        storage: Option<SlotStorage>,
-    ) -> Result<SlotFile> {
+    pub async fn park(&self, actor: &ActorKey, slot: &str, request: SlotPark) -> Result<SlotFile> {
+        let SlotPark {
+            snapshot,
+            txid,
+            base,
+            storage,
+            base_budget_ms,
+        } = request;
         ensure!(
             crate::storage_paths::actor_from_snapshot(&snapshot.object)? == *actor,
             "snapshot belongs to another actor"
@@ -160,7 +165,14 @@ impl SqliteSlots {
         self.store.track(&key, file.bytes).await;
         if base {
             self.uploads
-                .start(actor, database, snapshot, txid, storage)
+                .start(
+                    actor,
+                    database,
+                    snapshot,
+                    txid,
+                    storage,
+                    base_budget_ms.map(std::time::Duration::from_millis),
+                )
                 .await;
         }
         Ok(file)
@@ -233,7 +245,7 @@ fn check_out(
     snapshot: Option<&SnapshotRef>,
 ) -> Result<Option<SlotFile>> {
     ensure_directory(target.parent().context("slot database has no slot")?)?;
-    ensure!(!present(target)?, "slot already holds a database");
+    ensure!(!occupied(target)?, "slot already holds a database");
     let clean = read_record(parked)
         .filter(|record| record.actor == actor && Some(&record.snapshot) == snapshot);
     // Described before the move: once in the slot, the host controls what its path names.
@@ -248,6 +260,32 @@ fn check_out(
         std::fs::remove_dir_all(parked)?;
     }
     Ok(None)
+}
+
+/// A failed restore leaves the database directory empty; it goes, so a retry starts afresh.
+fn occupied(target: &Path) -> Result<bool> {
+    match std::fs::remove_dir(target) {
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => present(target),
+    }
+}
+
+/// A database an earlier VM's host left in the slot unparked has no record, so nothing may open it.
+fn empty(slot: &Path) -> Result<()> {
+    let entries = match std::fs::read_dir(slot) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        match std::fs::symlink_metadata(&path)?.is_dir() {
+            true => std::fs::remove_dir_all(&path)?,
+            false => std::fs::remove_file(&path)?,
+        }
+    }
+    Ok(())
 }
 
 /// Removes the record before the move, so a crash between the two leaves a database nothing trusts.

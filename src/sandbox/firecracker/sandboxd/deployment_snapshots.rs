@@ -327,6 +327,7 @@ pub(super) async fn build(
         publish_snapshot(config, &jail, "code.", directory).await?;
     }
     jail.remove().await;
+    super::jail::forget_connections(SNAPSHOT_CELL).await;
     result
 }
 

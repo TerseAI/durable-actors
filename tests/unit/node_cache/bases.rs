@@ -49,7 +49,7 @@ async fn a_host_takes_its_file_back_once_copied_and_the_upload_goes_on() -> Resu
     let bucket = Arc::new(Stuck(Default::default()));
     let uploads = BaseUploads::new(Some(bucket.clone()), directory.path().join("staging"));
     uploads
-        .start(&actor(), parked.clone(), snapshot(), 7, None)
+        .start(&actor(), parked.clone(), snapshot(), 7, None, None)
         .await;
     copied(&uploads).await?;
     // The host rewrites its file; the upload reads its own copy.
@@ -71,12 +71,14 @@ async fn a_new_park_leaves_an_upload_with_its_copy_running() -> Result<()> {
     let bucket = Arc::new(Stuck(Default::default()));
     let uploads = BaseUploads::new(Some(bucket.clone()), directory.path().join("staging"));
     uploads
-        .start(&actor(), parked.clone(), snapshot(), 7, None)
+        .start(&actor(), parked.clone(), snapshot(), 7, None, None)
         .await;
     copied(&uploads).await?;
 
     std::fs::write(&parked, b"newer pages")?;
-    uploads.start(&actor(), parked, snapshot(), 8, None).await;
+    uploads
+        .start(&actor(), parked, snapshot(), 8, None, None)
+        .await;
 
     let copies: Vec<_> = std::fs::read_dir(directory.path().join("staging"))?.collect();
     assert_eq!(copies.len(), 1);
@@ -96,7 +98,9 @@ async fn an_upload_waiting_for_a_permit_is_dropped_before_it_copies() -> Result<
         .await?;
     let parked = directory.path().join("actor.sqlite");
     std::fs::write(&parked, b"pages")?;
-    uploads.start(&actor(), parked, snapshot(), 7, None).await;
+    uploads
+        .start(&actor(), parked, snapshot(), 7, None, None)
+        .await;
 
     assert!(uploads.release(&actor()).await.is_none());
     drop(busy);
@@ -119,7 +123,7 @@ async fn a_copy_reads_the_parked_file_even_after_a_host_moves_it() -> Result<()>
     let parked = directory.path().join("actor.sqlite");
     std::fs::write(&parked, b"pages")?;
     uploads
-        .start(&actor(), parked.clone(), snapshot(), 7, None)
+        .start(&actor(), parked.clone(), snapshot(), 7, None, None)
         .await;
 
     std::fs::rename(&parked, directory.path().join("slot.sqlite"))?;
@@ -164,6 +168,30 @@ async fn a_base_uploaded_with_the_host_is_stored_before_the_park_returns() -> Re
 
     let key = crate::bucket::base_key(&snapshot(), 7, 5)?;
     assert!(bucket.get(&key).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_base_too_large_for_its_budget_is_not_uploaded() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let parked = directory.path().join("actor.sqlite");
+    std::fs::write(&parked, b"pages")?;
+    let bucket = Arc::new(crate::bucket::FileBucket::new(
+        directory.path().join("bucket"),
+    )?);
+    let archive = bucket.clone() as Arc<dyn Bucket>;
+
+    upload_within(
+        Duration::ZERO,
+        async { Ok(archive) },
+        &parked,
+        &snapshot(),
+        7,
+    )
+    .await;
+
+    let key = crate::bucket::base_key(&snapshot(), 7, 5)?;
+    assert!(bucket.get(&key).await?.is_none());
     Ok(())
 }
 

@@ -261,9 +261,20 @@ async fn serve_guest_slot() -> Result<(Option<crate::node_cache::GuestSlotKeys>,
         }
     }
     let mount_ms = started.elapsed().as_secs_f64() * 1000.0;
+    spool_on(&Path::new(&root).join("spool")).await?;
     let control_plane = std::env::var("DURABLE_ACTORS_CONTROL_PLANE_URL").ok();
     let keys = crate::node_cache::serve_guest_slot(root.into(), control_plane).await?;
     Ok((Some(keys), mount_ms))
+}
+
+/// The VM's `/tmp` is its memory, which a restore's downloads would not fit in.
+async fn spool_on(directory: &Path) -> Result<()> {
+    if tokio::fs::try_exists(directory).await? {
+        tokio::fs::remove_dir_all(directory).await?;
+    }
+    tokio::fs::create_dir_all(directory).await?;
+    tempfile::env::override_temp_dir(directory)
+        .map_err(|set| anyhow::anyhow!("temporary files already go to {}", set.display()))
 }
 
 async fn wait_for_token(

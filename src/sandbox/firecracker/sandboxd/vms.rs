@@ -21,7 +21,7 @@ use super::{
     code_disk,
     config::SandboxdConfig,
     deployment_snapshots::{self, Code, DeploymentSnapshots},
-    disks::BlankDisks,
+    disks::{BlankDisks, SCRATCH, SCRATCH_IMAGE, SLOT_IMAGE},
     jail::{Jail, Limits},
     logs::{ExitNote, LogSource, relay_console, relay_host_logs},
     parked::ParkedDatabases,
@@ -62,6 +62,7 @@ pub(super) struct Vms {
     code: DeploymentSnapshots,
     parked: ParkedDatabases,
     disks: Arc<BlankDisks>,
+    scratch: Arc<BlankDisks>,
     restores: Semaphore,
     telemetry: Telemetry,
     state: Mutex<State>,
@@ -127,11 +128,11 @@ pub(super) enum Exit {
 
 impl Vms {
     pub fn new(config: Arc<SandboxdConfig>, telemetry: Telemetry) -> Arc<Self> {
-        let disks = BlankDisks::new(
-            config.local_images().join("slot.ext4"),
-            config.blank_disks(),
-            config.standby_vmms,
-        );
+        let blank = |image: &str| {
+            let image = config.local_images().join(image);
+            BlankDisks::new(image, config.blank_disks(), config.standby_vmms)
+        };
+        let (disks, scratch) = (blank(SLOT_IMAGE), blank(SCRATCH_IMAGE));
         let memory = MemoryBudget::new(config.memory_mib);
         Arc::new(Self {
             size_snapshots: Arc::new(SizeSnapshots::new(memory.clone())),
@@ -143,6 +144,7 @@ impl Vms {
                 config.parked_disk_share,
             ),
             disks,
+            scratch,
             restores: Semaphore::new(config.restore_concurrency.max(1)),
             telemetry,
             state: Mutex::new(State {
@@ -163,6 +165,7 @@ impl Vms {
             (1..=self.config.cells).collect(),
         ));
         tokio::spawn(self.disks.clone().refill());
+        tokio::spawn(self.scratch.clone().refill());
         self.size_snapshots
             .get(&self.config, self.size(&self.config.default_resources))
             .await?;
@@ -178,7 +181,15 @@ impl Vms {
             vms: state.vms.keys().cloned().collect(),
             draining: state.draining,
             stopping: state.stopping,
+            disk_short: self.disk_short(),
         }
+    }
+
+    fn disk_short(&self) -> bool {
+        nix::sys::statvfs::statvfs(&self.config.directory).is_ok_and(|disk| {
+            (disk.blocks_available() as f64)
+                < disk.blocks() as f64 * self.config.min_free_disk_share
+        })
     }
 
     pub async fn create(self: &Arc<Self>, request: CreateVm) -> Result<SpareHandle, CreateError> {
@@ -308,6 +319,9 @@ impl Vms {
         let mut state = self.state.lock().unwrap();
         if state.draining {
             return Err(CreateError::Unavailable("the node is draining"));
+        }
+        if self.disk_short() {
+            return Err(CreateError::Unavailable("the node's disk is nearly full"));
         }
         if let Some(existing) = state.vms.get(&request.name) {
             if !existing.retiring {
@@ -533,6 +547,7 @@ impl Vms {
             None => self.disks.take().await?,
         };
         jail.adopt(&disk, "slot.img").await?;
+        jail.adopt(&self.scratch.take().await?, SCRATCH).await?;
         Ok(Furnished {
             memory: snapshot.memory,
             hot: snapshot.hot,
@@ -749,6 +764,7 @@ impl Vms {
     async fn dispose(&self, mut vm: Vm) {
         vm.tasks.clear();
         vm.jail.remove().await;
+        super::jail::forget_connections(vm.cell).await;
         self.state.lock().unwrap().free_cells.push_back(vm.cell);
         self.standby_wanted.notify_one();
     }

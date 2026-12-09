@@ -31,6 +31,7 @@ pub(super) async fn build(files: &Path, bundle: &ActorBundle, image: &Path) -> R
 }
 
 async fn write(files: &Path, image: &Path) -> Result<()> {
+    tokio::fs::set_permissions(files, PermissionsExt::from_mode(0o755)).await?;
     let pending = image.with_extension("pending");
     pack(files, &pending).await?;
     pad(&pending).await?;

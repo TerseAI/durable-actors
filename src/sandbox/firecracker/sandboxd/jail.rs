@@ -73,11 +73,10 @@ impl Jail {
 
     /// Copies of the read-only images keep their mode, so it is set here.
     pub async fn adopt(&self, from: &Path, name: &str) -> Result<()> {
-        let to = self.root.join(name);
-        tokio::fs::rename(from, &to).await?;
-        std::os::unix::fs::chown(&to, Some(self.uid), Some(self.uid))?;
-        tokio::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        std::os::unix::fs::chown(from, Some(self.uid), Some(self.uid))?;
+        tokio::fs::set_permissions(from, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .await?;
+        tokio::fs::rename(from, self.root.join(name)).await?;
         Ok(())
     }
 
@@ -287,6 +286,20 @@ pub(super) async fn enable_cgroups() -> Result<()> {
     tokio::fs::write(parent.join("cgroup.subtree_control"), "+cpu +memory")
         .await
         .context("enable VM cgroup controllers")
+}
+
+/// A cell's namespace outlives its VMs, and would hand the next one the packets of connections
+/// the last one left.
+pub(super) async fn forget_connections(cell: u32) {
+    let flushed = Command::new("ip")
+        .args(["netns", "exec", &format!("fc{cell}"), "conntrack", "-F"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await;
+    if !flushed.as_ref().is_ok_and(|output| output.status.success()) {
+        tracing::warn!(event = "firecracker_connections_not_forgotten", cell,
+            result = ?flushed.map(|output| String::from_utf8_lossy(&output.stderr).into_owned()));
+    }
 }
 
 pub(super) async fn kill_vms() -> Result<()> {

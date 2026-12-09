@@ -15,6 +15,7 @@ fn sandboxd(node: &str, used_mib: u64, vms: usize) -> (String, Inventory) {
             vms: (0..vms).map(|vm| format!("vm-{vm}")).collect(),
             draining: false,
             stopping: false,
+            disk_short: false,
         },
     )
 }

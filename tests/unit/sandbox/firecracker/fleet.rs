@@ -8,6 +8,7 @@ fn sandboxd(node: &str, memory_mib: u64, used_mib: u64) -> Inventory {
         vms: Vec::new(),
         draining: false,
         stopping: false,
+        disk_short: false,
     }
 }
 
@@ -22,6 +23,19 @@ fn a_draining_sandboxd_gets_no_vm() {
         ("c:7200".to_owned(), sandboxd("node-c", 1000, 900)),
     ]);
     assert_eq!(order(&daemons, Some("node-a"), 100), ["c:7200"]);
+}
+
+#[test]
+fn a_sandboxd_short_of_disk_gets_no_vm() {
+    let short = Inventory {
+        disk_short: true,
+        ..sandboxd("node-a", 1000, 0)
+    };
+    let daemons = HashMap::from([
+        ("a:7200".to_owned(), short),
+        ("b:7200".to_owned(), sandboxd("node-b", 1000, 900)),
+    ]);
+    assert_eq!(order(&daemons, Some("node-a"), 100), ["b:7200"]);
 }
 
 #[test]

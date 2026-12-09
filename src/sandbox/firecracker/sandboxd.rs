@@ -95,7 +95,6 @@ async fn copy_images(config: &SandboxdConfig) -> Result<()> {
     for (from, name) in [
         (&config.images.kernel, "vmlinux"),
         (&config.images.rootfs, "rootfs.ext4"),
-        (&config.images.slot, "slot.ext4"),
     ] {
         let to = local.join(name);
         let copied = tokio::process::Command::new("cp")
@@ -105,9 +104,18 @@ async fn copy_images(config: &SandboxdConfig) -> Result<()> {
             .status()
             .await?;
         ensure!(copied.success(), "copy {} failed", from.display());
-        tokio::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o444))
+    }
+    disks::format_images(&local).await?;
+    for name in [
+        "vmlinux",
+        "rootfs.ext4",
+        disks::SLOT_IMAGE,
+        disks::SCRATCH_IMAGE,
+    ] {
+        let image = local.join(name);
+        tokio::fs::set_permissions(&image, std::os::unix::fs::PermissionsExt::from_mode(0o444))
             .await
-            .with_context(|| format!("make {} read-only", to.display()))?;
+            .with_context(|| format!("make {} read-only", image.display()))?;
     }
     Ok(())
 }

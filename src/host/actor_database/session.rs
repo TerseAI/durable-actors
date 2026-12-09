@@ -340,7 +340,10 @@ impl DatabaseSession {
     /// committed at, so the actor's next host on this node reopens it instead of rebuilding it,
     /// and the node uploads it when a base is due. Nothing is parked or uploaded with a commit
     /// still pending.
-    pub(super) async fn park(&mut self) -> Result<Option<SlotFile>> {
+    pub(super) async fn park(
+        &mut self,
+        base_budget: std::time::Duration,
+    ) -> Result<Option<SlotFile>> {
         let Some(cached) = &self.cached_state else {
             return Ok(None);
         };
@@ -369,7 +372,7 @@ impl DatabaseSession {
         sqlite.close().await?;
         let base = self.storage.base_due();
         let storage = self.storage.slot_storage().filter(|_| base);
-        slot.park_slot(&snapshot, synced, base, storage)
+        slot.park_slot(&snapshot, synced, base, storage, base_budget)
             .await
             .map(Some)
     }

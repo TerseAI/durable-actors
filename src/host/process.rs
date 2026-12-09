@@ -24,6 +24,7 @@ use super::{
     actor_host::{ActorPhase, ActorStatus},
     config::{ActorHostConfig, ExecutorConfig, HostNetwork, InvocationAuth, LeaseTiming},
     executor_cgroup::ExecutorCgroup,
+    executor_user::ExecutorUser,
     out_of_memory::MemoryWatchedExecutor,
     telemetry::HostTelemetry,
 };
@@ -31,6 +32,8 @@ use super::{
 const HOST_TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const HOST_ACTOR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const PARK_BUDGET: Duration = Duration::from_secs(10);
+/// Uploads a 10 GB base at 32 MiB/s, the slowest rate storage transfers allow.
+const IDLE_BASE_UPLOAD: Duration = Duration::from_secs(300);
 /// How long the executor may take to load the actor's code.
 const EXECUTOR_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -180,7 +183,8 @@ pub(super) async fn serve_assigned_host(
     let mut executor_task = Box::pin(executor_connection.run(executor_stop.clone()).fuse());
     let shutdown = async {
         tokio::select! { () = shutdown => {}, () = storage.stop.cancelled() => {} }
-    };
+    }
+    .fuse();
     tokio::pin!(shutdown);
 
     info!(%host_id, route, "durable-actors host is ready");
@@ -206,7 +210,7 @@ pub(super) async fn serve_assigned_host(
             .finish(shutdown_deadline - Duration::from_secs(2))
             .await;
         if result.is_ok() {
-            database.park(PARK_BUDGET).await;
+            park(&database, shutdown.as_mut()).await;
         }
         lifecycle.stop().await;
         result
@@ -641,6 +645,24 @@ where
     }
 }
 
+/// Nothing uploads an idle VM's base after the VM stops, and its actor is already released.
+async fn park(
+    database: &super::HostDatabase,
+    mut asked: std::pin::Pin<&mut (impl FusedFuture<Output = ()> + ?Sized)>,
+) {
+    if asked.is_terminated() || std::env::var_os("DURABLE_ACTORS_GUEST_SLOT").is_none() {
+        return database.park(PARK_BUDGET).await;
+    }
+    let cut_short = async {
+        asked.as_mut().await;
+        tokio::time::sleep(PARK_BUDGET).await;
+    };
+    tokio::select! {
+        () = database.park(PARK_BUDGET + IDLE_BASE_UPLOAD) => {}
+        () = cut_short => tracing::warn!("host asked to stop; its base upload was abandoned"),
+    }
+}
+
 async fn idle_elapsed(idle_since: Option<tokio::time::Instant>, timeout: Duration) {
     match idle_since {
         Some(since) => tokio::time::sleep_until(since + timeout).await,
@@ -681,6 +703,9 @@ pub(super) fn spawn_executor_process(
 ) -> Result<tokio::process::Child> {
     let socket = listener.socket_path().display().to_string();
     let mut command = executor_command(generic, &socket, runtime);
+    if let Some(user) = ExecutorUser::from_env()? {
+        user.run(&mut command, listener.socket_path())?;
+    }
     // Bun cannot open a socket that its thread can block on, so it inherits its database channel.
     // A Python worker process connects its own.
     if runtime != ActorRuntime::Python {

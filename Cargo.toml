@@ -84,6 +84,7 @@ command-fds = { version = "0.3.3", features = ["tokio"] }
 nix = { version = "0.31", features = ["fs", "inotify", "mman", "mount", "poll", "process", "reboot", "resource", "signal", "socket", "time", "uio", "user"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+caps = "0.5"
 vsock = "0.5.5"
 
 [build-dependencies]

@@ -13,9 +13,9 @@ use crate::{actor::ActorKey, bucket::Bucket, storage::SnapshotRef};
 
 /// Uploads at once per node, so a wave of sleeping actors shares the node's network.
 const CONCURRENT_UPLOADS: usize = 4;
-/// A cache inside a VM stops with its host, so it uploads within the park the host waits 10 s for.
+/// A cache inside a VM stops with its host, so it uploads within the park the host waits for.
 const HOST_UPLOAD_BUDGET: Duration = Duration::from_secs(8);
-const HOST_UPLOAD_MAX_BYTES: u64 = 256 << 20;
+const HOST_UPLOAD_BYTES_PER_SECOND: u64 = 32 << 20;
 
 /// Uploads parked databases as bases, after their hosts have exited and outside any sandbox.
 /// Each upload reads its own copy, made once it has an upload permit so waiting uploads hold no
@@ -69,10 +69,12 @@ impl BaseUploads {
         snapshot: SnapshotRef,
         txid: u64,
         storage: Option<SlotStorage>,
+        budget: Option<Duration>,
     ) {
         if self.with_host {
             let archive = forwarded_archive(storage);
-            return upload_within(HOST_UPLOAD_BUDGET, archive, &path, &snapshot, txid).await;
+            let budget = budget.unwrap_or(HOST_UPLOAD_BUDGET);
+            return upload_within(budget, archive, &path, &snapshot, txid).await;
         }
         let Some(bucket) = self.bucket.clone() else {
             tracing::warn!(event = "sqlite_base_skipped", "no base bucket configured");
@@ -149,7 +151,7 @@ async fn upload_within(
     txid: u64,
 ) {
     let bytes = tokio::fs::metadata(path).await.map_or(0, |file| file.len());
-    if bytes > HOST_UPLOAD_MAX_BYTES {
+    if bytes as f64 > budget.as_secs_f64() * HOST_UPLOAD_BYTES_PER_SECOND as f64 {
         tracing::warn!(
             event = "sqlite_base_skipped",
             bytes,
