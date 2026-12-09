@@ -34,6 +34,7 @@ pub(crate) trait Nodes: Send + Sync {
     async fn target(&self) -> Result<u32>;
     async fn resize(&self, nodes: u32) -> Result<()>;
     async fn release(&self, node: &str) -> Result<()>;
+    async fn holds(&self, node: &str) -> Result<bool>;
 }
 
 #[async_trait]
@@ -79,7 +80,6 @@ struct Capacity {
     drains: Option<Box<dyn Drains>>,
     limits: Limits,
     low_since: Option<Instant>,
-    draining: Option<String>,
 }
 
 impl Capacity {
@@ -91,22 +91,28 @@ impl Capacity {
             fleet,
             limits: capacity.limits,
             low_since: None,
-            draining: None,
         })
     }
 
     async fn pass(&mut self) -> Result<()> {
         let daemons = self.fleet.survey().await?;
-        self.draining
-            .take_if(|sandboxd| !daemons.contains_key(sandboxd));
+        let draining = drained(&daemons);
+        let given_up = match draining.as_ref().and_then(|sandboxd| daemons.get(sandboxd)) {
+            Some(inventory) if inventory.vms.is_empty() => {
+                !self.nodes.holds(&inventory.node).await?
+            }
+            _ => false,
+        };
         let observed = Observed {
             daemons,
             replicas: self.nodes.target().await?,
-            draining: self.draining.clone(),
+            draining,
+            given_up,
         };
         let step = observed.step(self.limits, self.low_for(observed.low(self.limits)));
         report(&observed, &step);
-        self.apply(step).await
+        let undrain = observed.draining.filter(|_| !observed.given_up);
+        self.apply(step, undrain).await
     }
 
     fn low_for(&mut self, low: bool) -> Duration {
@@ -117,31 +123,21 @@ impl Capacity {
         self.low_since.get_or_insert_with(Instant::now).elapsed()
     }
 
-    async fn apply(&mut self, step: Step) -> Result<()> {
+    async fn apply(&self, step: Step, undrain: Option<String>) -> Result<()> {
         match step {
             Step::Hold => Ok(()),
             Step::Grow(nodes) => {
-                self.resume().await?;
+                if let Some(sandboxd) = undrain {
+                    self.drain(&sandboxd, false).await?;
+                }
                 self.nodes.resize(nodes).await
             }
-            Step::Drain(sandboxd) => {
-                self.drain(&sandboxd, true).await?;
-                self.draining = Some(sandboxd);
-                Ok(())
-            }
+            Step::Drain(sandboxd) => self.drain(&sandboxd, true).await,
             Step::Remove { node, nodes } => {
                 self.nodes.release(&node).await?;
                 self.nodes.resize(nodes).await
             }
         }
-    }
-
-    async fn resume(&mut self) -> Result<()> {
-        if let Some(sandboxd) = &self.draining {
-            self.drain(sandboxd, false).await?;
-            self.draining = None;
-        }
-        Ok(())
     }
 
     async fn drain(&self, sandboxd: &str, draining: bool) -> Result<()> {
@@ -150,6 +146,15 @@ impl Capacity {
             None => Ok(()),
         }
     }
+}
+
+fn drained(daemons: &HashMap<String, Inventory>) -> Option<String> {
+    daemons
+        .iter()
+        .filter(|(_, inventory)| inventory.draining && !inventory.leaving)
+        .map(|(sandboxd, _)| sandboxd)
+        .min()
+        .cloned()
 }
 
 fn report(observed: &Observed, step: &Step) {
@@ -169,6 +174,7 @@ pub(super) struct Observed {
     pub daemons: HashMap<String, Inventory>,
     pub replicas: u32,
     pub draining: Option<String>,
+    pub given_up: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -185,7 +191,7 @@ impl Observed {
             return Step::Grow(nodes);
         }
         match &self.draining {
-            Some(sandboxd) => self.removal(sandboxd),
+            Some(sandboxd) => self.removal(sandboxd, limits),
             None if low_for >= LOW_PERIOD => self.emptiest().map_or(Step::Hold, Step::Drain),
             None => Step::Hold,
         }
@@ -212,12 +218,12 @@ impl Observed {
         (wanted > self.replicas).then_some(wanted)
     }
 
-    fn removal(&self, sandboxd: &str) -> Step {
-        let given_up = (self.replicas as usize) < self.daemons.len();
+    fn removal(&self, sandboxd: &str, limits: Limits) -> Step {
+        let removable = !self.given_up && self.replicas > limits.min_nodes;
         match self.daemons.get(sandboxd) {
-            Some(inventory) if inventory.vms.is_empty() && !given_up => Step::Remove {
+            Some(inventory) if inventory.vms.is_empty() && removable => Step::Remove {
                 node: inventory.node.clone(),
-                nodes: self.replicas.saturating_sub(1),
+                nodes: self.replicas - 1,
             },
             _ => Step::Hold,
         }

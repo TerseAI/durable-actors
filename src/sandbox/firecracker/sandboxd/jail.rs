@@ -65,9 +65,8 @@ impl Jail {
         Ok(jail)
     }
 
-    pub async fn link(&self, from: &Path, name: &str) -> Result<()> {
-        tokio::fs::hard_link(from, self.root.join(name))
-            .await
+    pub fn link(&self, from: &Path, name: &str) -> Result<()> {
+        std::fs::hard_link(from, self.root.join(name))
             .with_context(|| format!("link {} into jail {}", from.display(), self.id))
     }
 

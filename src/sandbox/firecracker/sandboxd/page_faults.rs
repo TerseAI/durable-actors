@@ -1,7 +1,7 @@
 //! Firecracker can't map a snapshot's file onto 2 MiB guest pages, so it hands over a userfaultfd
 //! and the file is copied in.
 
-use std::path::{Path, PathBuf};
+use std::{fs::File, path::PathBuf};
 
 use anyhow::Result;
 use tokio::sync::oneshot;
@@ -15,18 +15,13 @@ const MAX_HOT_BYTES: u64 = 256 << 20;
 
 pub(super) fn serve(
     jail: &Jail,
-    memory: &Path,
+    memory: File,
     hot: Option<PathBuf>,
 ) -> Result<oneshot::Receiver<()>> {
     #[cfg(target_os = "linux")]
     return linux::serve(jail, memory, hot);
     #[cfg(not(target_os = "linux"))]
-    anyhow::bail!(
-        "{} needs userfaultfd ({} {:?})",
-        jail.id,
-        memory.display(),
-        hot
-    )
+    anyhow::bail!("{} needs userfaultfd ({memory:?} {hot:?})", jail.id)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -94,14 +89,13 @@ mod linux {
 
     pub(super) fn serve(
         jail: &Jail,
-        memory: &Path,
+        memory: File,
         hot: Option<PathBuf>,
     ) -> Result<oneshot::Receiver<()>> {
         let path = jail.path(SOCKET);
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
         jail.give(SOCKET)?;
-        let memory = File::open(memory)?;
         let vm = jail.id.clone();
         let (started, starts) = oneshot::channel();
         std::thread::spawn(move || {

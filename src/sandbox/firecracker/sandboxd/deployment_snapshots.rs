@@ -22,7 +22,9 @@ use super::{
     code_disk,
     config::SandboxdConfig,
     jail::{Jail, Limits},
-    size_snapshots::{SNAPSHOT_CELL, SizeSnapshot, SizeSnapshots, link_images, publish_snapshot},
+    size_snapshots::{
+        Linked, SNAPSHOT_CELL, SizeSnapshot, SizeSnapshots, link_images, publish_snapshot,
+    },
 };
 use crate::{
     bundle::ActorBundle,
@@ -90,24 +92,25 @@ impl DeploymentSnapshots {
     }
 
     pub fn get(&self, size: VmSize, key: &str) -> Option<BuiltCode> {
+        lookup(&mut self.snapshots.lock().unwrap(), size, key)
+    }
+
+    /// Links under the lock: supersede and eviction delete a directory only after removing its
+    /// entry.
+    pub fn link_into(
+        &self,
+        config: &SandboxdConfig,
+        size: VmSize,
+        key: &str,
+        jail: &Jail,
+    ) -> Result<Option<Option<Linked>>> {
         let mut snapshots = self.snapshots.lock().unwrap();
-        match snapshots.get_mut(&(size, key.to_owned()))? {
-            Snapshot::Unavailable { .. } => None,
-            Snapshot::Built {
-                directory,
-                used,
-                disk_only_since,
-                ..
-            } => {
-                *used = Instant::now();
-                Some(BuiltCode {
-                    disk: directory.join(code_disk::NAME),
-                    snapshot: disk_only_since
-                        .is_none()
-                        .then(|| SizeSnapshot::at(directory)),
-                })
-            }
-        }
+        let Some(code) = lookup(&mut snapshots, size, key) else {
+            return Ok(None);
+        };
+        jail.link(&code.disk, code_disk::NAME)?;
+        let snapshot = code.snapshot.map(|snapshot| snapshot.link(config, jail));
+        Ok(Some(snapshot.transpose()?))
     }
 
     pub fn claim(&self, size: VmSize, key: &str) -> bool {
@@ -201,6 +204,26 @@ impl DeploymentSnapshots {
         };
         for directory in evicted {
             let _ = tokio::fs::remove_dir_all(directory).await;
+        }
+    }
+}
+
+fn lookup(snapshots: &mut Snapshots, size: VmSize, key: &str) -> Option<BuiltCode> {
+    match snapshots.get_mut(&(size, key.to_owned()))? {
+        Snapshot::Unavailable { .. } => None,
+        Snapshot::Built {
+            directory,
+            used,
+            disk_only_since,
+            ..
+        } => {
+            *used = Instant::now();
+            Some(BuiltCode {
+                disk: directory.join(code_disk::NAME),
+                snapshot: disk_only_since
+                    .is_none()
+                    .then(|| SizeSnapshot::at(directory)),
+            })
         }
     }
 }
@@ -317,7 +340,7 @@ async fn restore_and_snapshot(
 ) -> Result<()> {
     jail.seclude().await?;
     link_images(config, jail, code.disk).await?;
-    size_snapshot.link(config, jail).await?;
+    let linked = size_snapshot.link(config, jail)?;
     let limits = Limits {
         cpu_millis: None,
         memory_mib: size.memory_mib + 256,
@@ -325,7 +348,7 @@ async fn restore_and_snapshot(
     let mut vmm = jail.spawn(&config.images, SNAPSHOT_CELL, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
     let _logs = AbortOnDropHandle::new(super::logs::relay_host_logs(jail, exit, None)?);
-    super::vms::load_snapshot(jail, config, &size_snapshot.memory, None).await?;
+    super::vms::load_snapshot(jail, linked.memory, None).await?;
     jail.guest(json!({
         "op": "prepare",
         "realtime_ns": super::vms::now_ns()?,

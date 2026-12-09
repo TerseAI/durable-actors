@@ -237,7 +237,16 @@ impl AbandonedLeases for ReleasedLeases {
     }
 }
 
-async fn leased_pool(url: &str, leases: Arc<ReleasedLeases>) -> Result<Arc<SparePool>> {
+struct UnreachableLeases;
+
+#[async_trait::async_trait]
+impl AbandonedLeases for UnreachableLeases {
+    async fn release(&self, _: &ActorKey, _: &crate::host::HostId, _: &str) -> Result<()> {
+        anyhow::bail!("lease store unavailable")
+    }
+}
+
+async fn leased_pool(url: &str, leases: Arc<dyn AbandonedLeases>) -> Result<Arc<SparePool>> {
     let provider = Arc::new(Provider {
         fail: false.into(),
         pause: None.into(),
@@ -331,6 +340,22 @@ async fn a_retired_hosts_lease_is_released_when_retirement_proves_it_stopped() -
             [(counter(), "host".to_owned(), "live".to_owned())]
         );
         assert_eq!(spares(&pool).await?, 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_retired_host_whose_lease_was_not_released_is_retired_again() -> Result<()> {
+    with_postgres(async |fixture| {
+        let pool = leased_pool(&fixture.url, Arc::new(UnreachableLeases)).await?;
+        pool.reserve_host("live", "host", "revision", Some(&counter()))
+            .await?;
+        pool.remember("host", "revision", &sandbox("do-actor-live"))
+            .await?;
+        pool.retire_config("revision", "project").await?;
+        pool.cleanup().await?;
+        assert_eq!(spares(&pool).await?, 1);
         Ok(())
     })
     .await

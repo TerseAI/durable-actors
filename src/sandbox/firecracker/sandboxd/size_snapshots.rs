@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -37,6 +38,11 @@ pub(super) struct SizeSnapshot {
     pub hot: PathBuf,
 }
 
+pub(super) struct Linked {
+    pub memory: Option<File>,
+    pub hot: PathBuf,
+}
+
 impl SizeSnapshot {
     pub fn at(directory: &std::path::Path) -> Self {
         Self {
@@ -46,12 +52,19 @@ impl SizeSnapshot {
         }
     }
 
-    pub async fn link(&self, config: &SandboxdConfig, jail: &Jail) -> Result<()> {
-        jail.link(&self.vmstate, "vmstate").await?;
-        if !config.huge_pages {
-            jail.link(&self.memory, "memory").await?;
-        }
-        Ok(())
+    pub fn link(&self, config: &SandboxdConfig, jail: &Jail) -> Result<Linked> {
+        jail.link(&self.vmstate, "vmstate")?;
+        let memory = match config.huge_pages {
+            true => Some(File::open(&self.memory)?),
+            false => {
+                jail.link(&self.memory, "memory")?;
+                None
+            }
+        };
+        Ok(Linked {
+            memory,
+            hot: self.hot.clone(),
+        })
     }
 }
 
@@ -159,9 +172,9 @@ pub(super) async fn link_images(
     code_disk: &Path,
 ) -> Result<()> {
     let local = config.local_images();
-    jail.link(&local.join("vmlinux"), "vmlinux").await?;
-    jail.link(&local.join("rootfs.ext4"), "rootfs.ext4").await?;
-    jail.link(code_disk, code_disk::NAME).await?;
+    jail.link(&local.join("vmlinux"), "vmlinux")?;
+    jail.link(&local.join("rootfs.ext4"), "rootfs.ext4")?;
+    jail.link(code_disk, code_disk::NAME)?;
     let slot = jail.path("slot.pending");
     super::disks::copy_sparse(&local.join("slot.ext4"), &slot).await?;
     jail.adopt(&slot, "slot.img").await

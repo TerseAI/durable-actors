@@ -14,6 +14,7 @@ fn sandboxd(node: &str, used_mib: u64, vms: usize) -> (String, Inventory) {
             used_mib,
             vms: (0..vms).map(|vm| format!("vm-{vm}")).collect(),
             draining: false,
+            leaving: false,
         },
     )
 }
@@ -23,6 +24,7 @@ fn observed<const N: usize>(daemons: [(String, Inventory); N], replicas: u32) ->
         daemons: HashMap::from(daemons),
         replicas,
         draining: None,
+        given_up: false,
     }
 }
 
@@ -107,7 +109,26 @@ fn removes_the_drained_node_once_when_it_is_empty() {
         nodes: 2,
     };
     assert_eq!(draining_b(empty(), 3).step(LIMITS, LOW_PERIOD), removed);
+    let given_up = Observed {
+        given_up: true,
+        ..draining_b(empty(), 3)
+    };
+    assert_eq!(given_up.step(LIMITS, LOW_PERIOD), Step::Hold);
     assert_eq!(draining_b(empty(), 2).step(LIMITS, LOW_PERIOD), Step::Hold);
+}
+
+#[test]
+fn a_drain_is_read_back_from_its_sandboxd_but_a_rollout_is_not_one() {
+    let (b, mut drained_b) = sandboxd("b", 0, 0);
+    drained_b.draining = true;
+    let (c, mut rolling_c) = sandboxd("c", 0, 0);
+    rolling_c.draining = true;
+    let daemons = HashMap::from([
+        sandboxd("a", 0, 0),
+        (b, drained_b),
+        (c, rolling_c.leaving(true)),
+    ]);
+    assert_eq!(drained(&daemons), Some("b:7200".into()));
 }
 
 #[test]

@@ -7,6 +7,7 @@ fn sandboxd(node: &str, memory_mib: u64, used_mib: u64) -> Inventory {
         used_mib,
         vms: Vec::new(),
         draining: false,
+        leaving: false,
     }
 }
 

@@ -26,18 +26,20 @@ pub(crate) struct Inventory {
     pub vms: Vec<String>,
     #[serde(default)]
     pub draining: bool,
+    #[serde(skip)]
+    pub leaving: bool,
 }
 
 impl Inventory {
     pub fn free_mib(&self) -> u64 {
-        match self.draining {
+        match self.draining || self.leaving {
             true => 0,
             false => self.memory_mib.saturating_sub(self.used_mib),
         }
     }
 
     pub fn leaving(mut self, leaving: bool) -> Self {
-        self.draining |= leaving;
+        self.leaving = leaving;
         self
     }
 }

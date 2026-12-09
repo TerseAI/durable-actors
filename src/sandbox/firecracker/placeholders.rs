@@ -76,4 +76,11 @@ impl Nodes for Placeholders {
         }
         Ok(())
     }
+
+    async fn holds(&self, node: &str) -> Result<bool> {
+        let pods = self.on_node(node).await?;
+        Ok(pods
+            .iter()
+            .any(|pod| pod.metadata.deletion_timestamp.is_none()))
+    }
 }

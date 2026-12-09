@@ -49,6 +49,7 @@ test("node:crypto draws from the given source", async () => {
 
 test("a version 7 UUID keeps its timestamp and draws the rest from the given source", () => {
     assert.match(String(Bun.randomUUIDv7("hex", 1)), /^00000000-0001-7[0-9a-f]{3}-abab-abababababab$/)
+    assert.match(String(Bun.randomUUIDv7(undefined, 1)), /^00000000-0001-7[0-9a-f]{3}-abab-abababababab$/)
     assert.match(String(Bun.randomUUIDv7()), /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-abab-abababababab$/)
     assert.equal(Bun.randomUUIDv7("buffer", 1).toString("hex").slice(16), "abababababababab")
     assert.equal(Bun.randomUUIDv7("base64").length, 24)

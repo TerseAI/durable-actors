@@ -89,8 +89,10 @@ class KernelRandom {
     }
 
     #uuidV7(native: UuidV7, ...options: unknown[]): string | Buffer {
-        const encoding = typeof options[0] === "string" ? (options.shift() as UuidEncoding) : "hex"
-        const bytes = native("buffer", options[0] as number | Date | undefined) as Buffer
+        const [first, second] = options
+        const encoding = typeof first === "string" ? (first as UuidEncoding) : "hex"
+        const timestamp = first === undefined || typeof first === "string" ? second : first
+        const bytes = native("buffer", timestamp as number | Date | undefined) as Buffer
         const random = this.#fill(bytes.subarray(8))
         random[0] = ((random[0] ?? 0) & 0x3f) | 0x80
         if (encoding === "buffer") return bytes

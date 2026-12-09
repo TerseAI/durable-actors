@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
+    fs::File,
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -176,6 +177,7 @@ impl Vms {
             used_mib: self.memory.used_mib(),
             vms: state.vms.keys().cloned().collect(),
             draining: state.draining,
+            leaving: false,
         }
     }
 
@@ -383,7 +385,7 @@ impl Vms {
         let spawned = marks.lap();
         self.wire(request, id, &jail, vmm)?;
         let wired = marks.lap();
-        load_snapshot(&jail, &self.config, &furnished.memory, Some(furnished.hot)).await?;
+        load_snapshot(&jail, furnished.memory, Some(furnished.hot)).await?;
         let loaded = marks.lap();
         let start = GuestStart {
             token: &token,
@@ -413,8 +415,7 @@ impl Vms {
         jail.link(
             &self.config.local_images().join("rootfs.ext4"),
             "rootfs.ext4",
-        )
-        .await?;
+        )?;
         Ok((jail, vmm))
     }
 
@@ -518,27 +519,32 @@ impl Vms {
         parked: Option<PathBuf>,
         code: Option<&str>,
     ) -> Result<Furnished> {
-        let (code_disk, snapshot) = match code.and_then(|key| self.code.get(size, key)) {
-            Some(code) => (Some(code.disk), code.snapshot),
-            None => (None, None),
+        let deployment = match code {
+            Some(key) => self.code.link_into(&self.config, size, key, jail)?,
+            None => None,
         };
-        let from_code = snapshot.is_some();
-        let size_snapshot = match snapshot {
+        let code_on_disk = deployment.is_some();
+        if !code_on_disk {
+            jail.link(&code_disk::empty(&self.config), code_disk::NAME)?;
+        }
+        let deployment_snapshot = deployment.flatten();
+        let from_code = deployment_snapshot.is_some();
+        let snapshot = match deployment_snapshot {
             Some(snapshot) => snapshot,
-            None => self.size_snapshots.get(&self.config, size).await?,
+            None => self
+                .size_snapshots
+                .get(&self.config, size)
+                .await?
+                .link(&self.config, jail)?,
         };
-        size_snapshot.link(&self.config, jail).await?;
-        let code_on_disk = code_disk.is_some();
-        let code_disk = code_disk.unwrap_or_else(|| code_disk::empty(&self.config));
-        jail.link(&code_disk, code_disk::NAME).await?;
         let disk = match parked {
             Some(disk) => disk,
             None => self.disks.take().await?,
         };
         jail.adopt(&disk, "slot.img").await?;
         Ok(Furnished {
-            memory: size_snapshot.memory,
-            hot: size_snapshot.hot,
+            memory: snapshot.memory,
+            hot: snapshot.hot,
             from_code,
             code_on_disk,
         })
@@ -933,19 +939,18 @@ pub(super) enum CreateError {
 
 pub(super) async fn load_snapshot(
     jail: &Jail,
-    config: &SandboxdConfig,
-    memory: &Path,
+    memory: Option<File>,
     hot: Option<PathBuf>,
 ) -> Result<()> {
-    let (memory, starts) = match config.huge_pages {
-        true => {
+    let (memory, starts) = match memory {
+        Some(memory) => {
             let starts = super::page_faults::serve(jail, memory, hot)?;
             (
                 json!({"backend_type": "Uffd", "backend_path": super::page_faults::SOCKET}),
                 Some(starts),
             )
         }
-        false => (
+        None => (
             json!({"backend_type": "File", "backend_path": "memory"}),
             None,
         ),
@@ -971,7 +976,7 @@ async fn load(jail: &Jail, memory: serde_json::Value) -> Result<()> {
 }
 
 struct Furnished {
-    memory: PathBuf,
+    memory: Option<File>,
     hot: PathBuf,
     from_code: bool,
     code_on_disk: bool,
