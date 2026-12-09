@@ -46,10 +46,8 @@ impl RemoteSandboxProvider {
         })
     }
 
-    /// The host's sandbox, and the secrets its assignment carries unless they could not be
-    /// resolved. A sandbox that starts for its actor starts once they resolve. Any other is
-    /// created while they resolve; secrets that fail first fail the start at once, and the
-    /// sandbox is retired once it exists.
+    /// The host's sandbox, created while the secrets its assignment carries resolve. Secrets that
+    /// fail fail the start, and the sandbox is retired once it exists.
     async fn spare_and_secrets(
         &self,
         request: &EnsureHostRequest,
@@ -104,19 +102,21 @@ impl RemoteSandboxProvider {
         Ok(self.start(spare_request(request), self.secret_fetch(request)?))
     }
 
-    fn start(&self, mut request: CreateSpareRequest, secrets: SecretFetch) -> Start {
+    fn start(&self, request: CreateSpareRequest, secrets: SecretFetch) -> Start {
         let cluster = self.cluster.clone();
         tokio::spawn(async move {
             validate_image(&request.image_ref)?;
-            let (secrets, secrets_ms) = joined(secrets.await)?;
-            let placement = request
-                .placement
-                .as_mut()
-                .context("actor placement required")?;
-            placement.secrets = secrets;
-            let spare = cluster.create_spare(&request).await?;
-            let secrets = request.placement.map(|placement| placement.secrets);
-            Ok((spare, (secrets.unwrap_or_default(), secrets_ms)))
+            let (spare, secrets) = tokio::join!(cluster.create_spare(&request), secrets);
+            let spare = spare?;
+            match joined(secrets) {
+                Ok(secrets) => Ok((spare, secrets)),
+                Err(error) => {
+                    if let Err(cleanup) = cluster.retire_spare(&spare).await {
+                        tracing::warn!(%cleanup, resource = %spare.resource_id, "failed to retire unassigned sandbox");
+                    }
+                    Err(error)
+                }
+            }
         })
     }
 
@@ -378,7 +378,6 @@ fn spare_request(request: &EnsureHostRequest) -> CreateSpareRequest {
             reserve_cpu: request.reserve_cpu,
             node: request.preferred_node.clone(),
             code: request.code_snapshot.clone(),
-            secrets: CustomerSecrets::default(),
             secret_refs: request.secret_refs.clone(),
         }),
     }
