@@ -278,10 +278,6 @@ impl SandboxCluster for Arc<Fleet> {
         true
     }
 
-    fn prepare_sizes(&self, sizes: Vec<super::ResourceLimits>) {
-        self.prepare_sizes_everywhere(sizes);
-    }
-
     fn retirement_proves_stop(&self) -> bool {
         true
     }

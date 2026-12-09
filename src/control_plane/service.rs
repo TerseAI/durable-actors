@@ -298,9 +298,6 @@ impl ControlPlaneService {
         let changed = self
             .register_deployment(admin, update.as_mut(), &prepared, contract, code_update)
             .await?;
-        if changed {
-            self.provisioner.deployment_registered(&prepared);
-        }
         if let Some(build) = local_build {
             build.commit().await;
         }
@@ -1404,7 +1401,6 @@ pub(crate) trait HostProvisioner: Send + Sync {
     fn check_sandboxes(&self, _spec: &HostLaunchSpec) -> Result<()> {
         Ok(())
     }
-    fn deployment_registered(&self, _spec: &HostLaunchSpec) {}
 
     async fn wait_ready(&self, _host: &HostId) -> Result<()> {
         Ok(())
@@ -1573,11 +1569,6 @@ impl HostProvisioner for SandboxHostProvisioner {
             }
         }
         Ok(())
-    }
-
-    fn deployment_registered(&self, spec: &HostLaunchSpec) {
-        self.provider
-            .prepare_sizes(spec.actor_resources(&self.default_resources));
     }
 
     async fn wait_ready(&self, host: &HostId) -> Result<()> {

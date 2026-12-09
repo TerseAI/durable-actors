@@ -32,8 +32,6 @@ impl CreateVm {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Inventory {
     pub node: String,
-    /// Changes when the sandboxd restarts, and with it the size snapshots it holds.
-    pub instance: String,
     pub memory_mib: u64,
     pub used_mib: u64,
     pub cpu_millis: u64,

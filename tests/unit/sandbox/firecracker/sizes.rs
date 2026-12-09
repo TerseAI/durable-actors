@@ -17,7 +17,7 @@ fn a_sandboxd_is_asked_for_a_bounded_number_of_sizes_those_most_used_first() {
     ];
     assert_eq!(most_used(deployments), [size(256), size(1024), size(512)]);
     let many = (0..40).map(|step| vec![size(256 + 128 * step)]).collect();
-    assert_eq!(most_used(many).len(), MAX_SIZES_PER_SANDBOXD);
+    assert_eq!(most_used(many).len(), MAX_SIZES);
 }
 
 #[test]

@@ -55,12 +55,9 @@ const CODE_INSTALL_CHECKS: u32 = 60;
 const STOP_GRACE: Duration = Duration::from_secs(45);
 const KILL_WAIT: Duration = Duration::from_secs(5);
 const DRAIN_POLL: Duration = Duration::from_millis(250);
-/// Bounds the disk size snapshots take; later sizes are built as their first VM starts.
-const MAX_PREPARED_SIZES: usize = 32;
 
 pub(super) struct Vms {
     config: Arc<SandboxdConfig>,
-    instance: String,
     memory: Arc<Budget>,
     cpu: Arc<Budget>,
     size_snapshots: Arc<SizeSnapshots>,
@@ -143,7 +140,6 @@ impl Vms {
         let (disks, scratch) = (blank(SLOT_IMAGE), blank(SCRATCH_IMAGE));
         let memory = Budget::new(config.memory_mib);
         Arc::new(Self {
-            instance: uuid::Uuid::new_v4().to_string(),
             size_snapshots: Arc::new(SizeSnapshots::new(memory.clone())),
             memory,
             cpu: Budget::new(config.cpu_millis),
@@ -187,8 +183,8 @@ impl Vms {
     pub fn prepare_sizes(self: &Arc<Self>, resources: Vec<ResourceLimits>) {
         let vms = self.clone();
         tokio::spawn(async move {
-            for size in vms.sizes(&resources) {
-                vms.prepare_size(size).await;
+            for resources in &resources {
+                vms.prepare_size(vms.size(resources)).await;
             }
         });
     }
@@ -197,7 +193,6 @@ impl Vms {
         let state = self.state.lock().unwrap();
         Inventory {
             node: self.config.node.clone(),
-            instance: self.instance.clone(),
             memory_mib: self.config.memory_mib,
             used_mib: match self.disk_short() {
                 true => self.config.memory_mib,
@@ -356,21 +351,8 @@ impl Vms {
         VmSize::of(resources).uncapped(resources, self.config.uncapped_vcpus)
     }
 
-    fn sizes(&self, resources: &[ResourceLimits]) -> Vec<VmSize> {
-        let mut sizes = Vec::new();
-        for size in resources.iter().map(|resources| self.size(resources)) {
-            if !sizes.contains(&size) {
-                sizes.push(size);
-            }
-        }
-        sizes
-    }
-
     async fn prepare_size(&self, size: VmSize) {
-        if !self.size_snapshots.claim(size, MAX_PREPARED_SIZES) {
-            return;
-        }
-        if let Err(error) = self.size_snapshots.get(&self.config, size).await {
+        if let Err(error) = self.size_snapshots.prepare(&self.config, size).await {
             tracing::warn!(event = "firecracker_size_snapshot_not_prepared", size = %size.key(),
                 error = %format!("{error:#}"), "size snapshot left to the size's first VM");
         }
@@ -953,7 +935,6 @@ impl State {
     }
 }
 
-/// VMs and snapshot builds hold a lease until they end, so nothing is promised twice.
 pub(super) struct Budget {
     limit: u64,
     used: Mutex<u64>,

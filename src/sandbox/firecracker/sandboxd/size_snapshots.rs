@@ -80,25 +80,28 @@ impl SizeSnapshots {
     }
 
     pub async fn get(&self, config: &SandboxdConfig, size: VmSize) -> Result<SizeSnapshot> {
+        self.built_once(config, size, false).await
+    }
+
+    pub async fn prepare(&self, config: &SandboxdConfig, size: VmSize) -> Result<SizeSnapshot> {
+        self.built_once(config, size, true).await
+    }
+
+    async fn built_once(
+        &self,
+        config: &SandboxdConfig,
+        size: VmSize,
+        ahead: bool,
+    ) -> Result<SizeSnapshot> {
         let cell = self.built.lock().unwrap().entry(size).or_default().clone();
         let directory = cell
             .get_or_try_init(|| async {
                 let _building = self.building.lock().await;
                 let _memory = self.build_memory(size)?;
-                build(config, size).await
+                build(config, size, ahead).await
             })
             .await?;
         Ok(SizeSnapshot::at(directory))
-    }
-
-    /// Counts sizes still being built, so concurrent requests can't pass `max`.
-    pub fn claim(&self, size: VmSize, max: usize) -> bool {
-        let mut built = self.built.lock().unwrap();
-        if !built.contains_key(&size) && built.len() >= max {
-            return false;
-        }
-        built.entry(size).or_default();
-        true
     }
 
     pub async fn building(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -112,7 +115,7 @@ impl SizeSnapshots {
     }
 }
 
-async fn build(config: &SandboxdConfig, size: VmSize) -> Result<PathBuf> {
+async fn build(config: &SandboxdConfig, size: VmSize, ahead: bool) -> Result<PathBuf> {
     let started = Instant::now();
     let directory = config.size_snapshots().join(size.key());
     if tokio::fs::try_exists(&directory).await? {
@@ -120,7 +123,7 @@ async fn build(config: &SandboxdConfig, size: VmSize) -> Result<PathBuf> {
     }
     tokio::fs::create_dir_all(&directory).await?;
     let jail = Jail::create(&config.jails(), &format!("size-snapshot-{}", size.key()), 0).await?;
-    let result = boot_and_snapshot(config, size, &jail).await;
+    let result = boot_and_snapshot(config, size, &jail, ahead).await;
     if result.is_ok() {
         publish_snapshot(config, &jail, "", &directory).await?;
     }
@@ -131,9 +134,17 @@ async fn build(config: &SandboxdConfig, size: VmSize) -> Result<PathBuf> {
     Ok(directory)
 }
 
-async fn boot_and_snapshot(config: &SandboxdConfig, size: VmSize, jail: &Jail) -> Result<()> {
+async fn boot_and_snapshot(
+    config: &SandboxdConfig,
+    size: VmSize,
+    jail: &Jail,
+    ahead: bool,
+) -> Result<()> {
     link_images(config, jail, &code_disk::empty(config)).await?;
-    let limits = Limits::idle(size.memory_mib + 256);
+    let limits = match ahead {
+        true => Limits::idle(size.memory_mib + 256),
+        false => Limits::build(size.memory_mib + 256),
+    };
     let mut vmm = jail.spawn(&config.images, SNAPSHOT_CELL, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
     let _logs = AbortOnDropHandle::new(super::logs::relay_host_logs(jail, exit, None)?);
@@ -277,7 +288,3 @@ async fn boot_args(config: &SandboxdConfig) -> Result<String> {
     }
     Ok(args)
 }
-
-#[cfg(test)]
-#[path = "../../../../tests/unit/sandbox/firecracker/size_snapshots.rs"]
-mod tests;

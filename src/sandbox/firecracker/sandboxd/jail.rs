@@ -51,8 +51,15 @@ impl Limits {
     /// Snapshot builds and standby VMMs yield the CPU to actors' VMs.
     pub fn idle(memory_mib: u32) -> Self {
         Self {
-            cpu_millis: None,
             cpu_weight: 1,
+            ..Self::build(memory_mib)
+        }
+    }
+
+    pub fn build(memory_mib: u32) -> Self {
+        Self {
+            cpu_millis: None,
+            cpu_weight: 100,
             memory_mib,
         }
     }
