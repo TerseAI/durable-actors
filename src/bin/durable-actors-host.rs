@@ -1,6 +1,5 @@
 //! The binary sandbox images run. It serves only the spare and host roles, so it links none of
 //! the control plane: under gVisor every sandbox keeps its own resident copy of this file.
-#![recursion_limit = "256"]
 use clap::Parser;
 use durable_actors::entrypoint::{init_logging, shutdown_signal};
 use tracing::error;

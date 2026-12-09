@@ -236,7 +236,7 @@ fn cell_cgroup(id: &str) -> PathBuf {
 
 /// Lets VM cgroups use the CPU and memory controllers. `favordynmods` makes moving a process
 /// into a cgroup fast: without it each VM start waited ~30 ms on the kernel's cgroup lock.
-pub(super) async fn enable_cgroups(numa_pin: bool) -> Result<()> {
+pub(super) async fn enable_cgroups() -> Result<()> {
     let remounted = tokio::process::Command::new("mount")
         .args(["-o", "remount,favordynmods", CGROUP_ROOT])
         .status()
@@ -246,20 +246,7 @@ pub(super) async fn enable_cgroups(numa_pin: bool) -> Result<()> {
     }
     let parent = Path::new(CGROUP_ROOT).join(CGROUP_PARENT);
     tokio::fs::create_dir_all(&parent).await?;
-    if numa_pin {
-        tokio::fs::write(
-            Path::new(CGROUP_ROOT).join("cgroup.subtree_control"),
-            "+cpuset",
-        )
-        .await
-        .context("enable the cpuset controller")?;
-    }
-    let controllers = if numa_pin {
-        "+cpu +memory +cpuset"
-    } else {
-        "+cpu +memory"
-    };
-    tokio::fs::write(parent.join("cgroup.subtree_control"), controllers)
+    tokio::fs::write(parent.join("cgroup.subtree_control"), "+cpu +memory")
         .await
         .context("enable VM cgroup controllers")
 }
@@ -276,49 +263,14 @@ pub(super) async fn kill_vms() -> Result<()> {
 
 /// Creates the cells' cgroups ahead of their first VM, many at once: each costs the kernel tens
 /// of milliseconds.
-pub(super) async fn create_cell_cgroups(cells: Vec<u32>, numa_pin: bool) {
+pub(super) async fn create_cell_cgroups(cells: Vec<u32>) {
     use futures_util::StreamExt;
-    let nodes = match numa_pin {
-        true => numa_nodes().await,
-        false => Vec::new(),
-    };
-    let nodes = &nodes;
     futures_util::stream::iter(cells)
         .for_each_concurrent(32, |cell| async move {
             let cgroup = cell_cgroup(&super::vms::jail_id(cell));
-            let created = async {
-                tokio::fs::create_dir_all(&cgroup).await?;
-                if let Some((node, cpus)) = nodes.get(cell as usize % nodes.len().max(1)) {
-                    tokio::fs::write(cgroup.join("cpuset.cpus"), cpus).await?;
-                    tokio::fs::write(cgroup.join("cpuset.mems"), node).await?;
-                }
-                anyhow::Ok(())
-            };
-            if let Err(error) = created.await {
+            if let Err(error) = tokio::fs::create_dir_all(&cgroup).await {
                 tracing::warn!(error = %format!("{error:#}"), cell, "cell cgroup not created");
             }
         })
         .await;
-}
-
-async fn numa_nodes() -> Vec<(String, String)> {
-    let mut nodes = Vec::new();
-    let Ok(mut entries) = tokio::fs::read_dir("/sys/devices/system/node").await else {
-        return nodes;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(node) = name
-            .strip_prefix("node")
-            .filter(|n| n.parse::<u32>().is_ok())
-        else {
-            continue;
-        };
-        if let Ok(cpus) = tokio::fs::read_to_string(entry.path().join("cpulist")).await {
-            nodes.push((node.to_owned(), cpus.trim().to_owned()));
-        }
-    }
-    nodes.sort();
-    tracing::info!(nodes = nodes.len(), "pinning VM cells to NUMA nodes");
-    nodes
 }

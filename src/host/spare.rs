@@ -47,8 +47,8 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     let mut javascript = spawn_executor_process(true, &mut ipc, runtime)?;
     let resumes = std::env::var_os("DURABLE_ACTORS_SPARE_RESUME_FILE");
     let (executor, storage, mut connections, node_cache, token, prepared) = match resumes {
-        Some(resume) => warm_across_snapshot(ipc, &ready, resume.into()).await?,
-        None => warm(ipc).await?,
+        Some(resume) => Box::pin(warm_across_snapshot(ipc, &ready, resume.into())).await?,
+        None => Box::pin(warm(ipc)).await?,
     };
     ensure!(token.len() >= 32, "spare token is too short");
     let (send, mut receive) = tokio::sync::oneshot::channel();

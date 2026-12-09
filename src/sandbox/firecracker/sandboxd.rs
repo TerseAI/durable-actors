@@ -55,7 +55,7 @@ async fn prepare_node(config: &SandboxdConfig) -> Result<()> {
         tokio::fs::try_exists("/dev/kvm").await?,
         "/dev/kvm is missing: the node needs nested virtualization or bare metal"
     );
-    jail::enable_cgroups(config.numa_pin).await?;
+    jail::enable_cgroups().await?;
     // Guests of the earlier sandboxd stop before netns.sh briefly lifts their egress rules.
     jail::kill_vms().await?;
     let status = tokio::process::Command::new(&config.images.netns_script)

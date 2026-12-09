@@ -16,7 +16,6 @@ pub(super) struct SandboxdConfig {
     pub cells: u32,
     pub restore_concurrency: usize,
     pub standby_vmms: usize,
-    pub numa_pin: bool,
     pub huge_pages: bool,
     pub uncapped_vcpus: u32,
     pub ready_timeout: Duration,
@@ -66,8 +65,7 @@ impl SandboxdConfig {
             memory_mib: or("SANDBOXD_MEMORY_MIB", "16384").parse()?,
             cells: or("SANDBOXD_CELLS", "256").parse()?,
             restore_concurrency: or("SANDBOXD_RESTORE_CONCURRENCY", "128").parse()?,
-            standby_vmms: or("SANDBOXD_STANDBY_VMMS", "128").parse()?,
-            numa_pin: or("SANDBOXD_NUMA_PIN", "0") == "1",
+            standby_vmms: or("SANDBOXD_STANDBY_VMMS", "16").parse()?,
             huge_pages: or("SANDBOXD_HUGE_PAGES", "0") == "1",
             uncapped_vcpus: match std::env::var("SANDBOXD_UNCAPPED_VCPUS") {
                 Ok(vcpus) => vcpus.parse()?,

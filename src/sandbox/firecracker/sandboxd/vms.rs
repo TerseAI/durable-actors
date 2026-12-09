@@ -143,17 +143,9 @@ impl Vms {
     pub async fn prepare(&self) -> Result<()> {
         tokio::fs::create_dir_all(self.config.parked()).await?;
         self.code.clear().await?;
-        let cgroups = super::jail::create_cell_cgroups(
+        tokio::spawn(super::jail::create_cell_cgroups(
             (1..=self.config.cells).collect(),
-            self.config.numa_pin,
-        );
-        match self.config.numa_pin {
-            // A VM started in a cell not yet pinned would run on any NUMA node.
-            true => cgroups.await,
-            false => {
-                tokio::spawn(cgroups);
-            }
-        }
+        ));
         tokio::spawn(self.disks.clone().refill());
         self.size_snapshots
             .get(&self.config, self.size(&self.config.default_resources))
