@@ -1,5 +1,5 @@
 //! Actor hosts in Firecracker VMs on the cluster's Firecracker nodes. The control plane asks a
-//! node's agent for each actor's VM, preferring the node that ran the actor last, whose disk may
+//! node's sandboxd for each actor's VM, preferring the node that ran the actor last, whose disk may
 //! still hold its database.
 
 use std::{
@@ -17,24 +17,24 @@ use super::{
     secrets::SecretResolver,
 };
 
-pub mod agent;
-mod agents;
 mod api;
 #[cfg(target_os = "linux")]
 pub mod guest;
-mod shape;
+pub mod sandboxd;
+mod sandboxd_pods;
+mod size;
 
 use api::{CreateVm, Inventory};
-use shape::VmShape;
+use size::VmSize;
 
-/// Where the control plane finds the agents: the pods `agent_selector` matches in `namespace`,
-/// on `agent_port`, and the token they accept.
+/// Where the control plane finds the daemons: the pods `sandboxd_selector` matches in `namespace`,
+/// on `sandboxd_port`, and the token they accept.
 #[derive(Clone)]
 pub(crate) struct FirecrackerConfig {
     pub namespace: String,
-    pub agent_selector: String,
-    pub agent_port: u16,
-    pub agent_token: String,
+    pub sandboxd_selector: String,
+    pub sandboxd_port: u16,
+    pub sandboxd_token: String,
 }
 
 pub(crate) async fn provider(
@@ -48,21 +48,21 @@ pub(crate) async fn provider(
 
 pub(crate) struct Fleet {
     http: reqwest::Client,
-    pods: agents::AgentPods,
+    pods: sandboxd_pods::SandboxdPods,
     config: FirecrackerConfig,
     view: Mutex<FleetView>,
     /// Held by the one survey running, which a burst's other placements wait for.
     surveying: tokio::sync::Mutex<()>,
-    /// The agents found by the last listing, which changes only as nodes come and go.
+    /// The daemons found by the last listing, which changes only as nodes come and go.
     hosts: tokio::sync::Mutex<Option<(Instant, HashSet<String>)>>,
 }
 
-/// Each agent's free memory from the last survey, less the VMs placed since, so a burst costs one
+/// Each sandboxd's free memory from the last survey, less the VMs placed since, so a burst costs one
 /// survey of the fleet rather than one per VM.
 #[derive(Default)]
 struct FleetView {
     surveyed: Option<Instant>,
-    agents: HashMap<String, Inventory>,
+    daemons: HashMap<String, Inventory>,
 }
 
 const SURVEY_INTERVAL: Duration = Duration::from_secs(1);
@@ -76,8 +76,11 @@ impl Fleet {
                 .connect_timeout(Duration::from_secs(1))
                 .timeout(Duration::from_secs(120))
                 .build()?,
-            pods: agents::AgentPods::connect(&config.namespace, config.agent_selector.clone())
-                .await?,
+            pods: sandboxd_pods::SandboxdPods::connect(
+                &config.namespace,
+                config.sandboxd_selector.clone(),
+            )
+            .await?,
             config,
             view: Mutex::default(),
             surveying: tokio::sync::Mutex::new(()),
@@ -85,7 +88,7 @@ impl Fleet {
         })
     }
 
-    /// Agents that can fit `memory_mib`: the one on `node` first, then the emptiest. A stale view
+    /// Daemons that can fit `memory_mib`: the one on `node` first, then the emptiest. A stale view
     /// is used while it is surveyed again in the background; a placement waits for the survey only
     /// when there is no view yet or the stale one has no room.
     async fn candidates(
@@ -113,7 +116,7 @@ impl Fleet {
     }
 
     fn fits(&self, node: Option<&str>, memory_mib: u64) -> Vec<String> {
-        order(&self.view.lock().unwrap().agents, node, memory_mib)
+        order(&self.view.lock().unwrap().daemons, node, memory_mib)
     }
 
     /// Surveys the fleet unless another survey replaced the view `seen` since.
@@ -122,37 +125,37 @@ impl Fleet {
         if self.view.lock().unwrap().surveyed != seen {
             return Ok(());
         }
-        let agents = self.survey().await?;
+        let daemons = self.survey().await?;
         *self.view.lock().unwrap() = FleetView {
             surveyed: Some(Instant::now()),
-            agents,
+            daemons,
         };
         Ok(())
     }
 
-    /// Every agent's inventory; one that doesn't answer is left out.
+    /// Every sandboxd's inventory; one that doesn't answer is left out.
     async fn survey(&self) -> Result<HashMap<String, Inventory>> {
-        let agents = self.agents().await?;
+        let daemons = self.daemons().await?;
         let surveyed = futures_util::future::join_all(
-            agents
+            daemons
                 .iter()
-                .map(|agent| async move { (agent.clone(), self.inventory(agent).await) }),
+                .map(|sandboxd| async move { (sandboxd.clone(), self.inventory(sandboxd).await) }),
         )
         .await;
         Ok(surveyed
             .into_iter()
-            .filter_map(|(agent, inventory)| match inventory {
-                Ok(inventory) => Some((agent, inventory)),
+            .filter_map(|(sandboxd, inventory)| match inventory {
+                Ok(inventory) => Some((sandboxd, inventory)),
                 Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), agent, "Firecracker agent unavailable");
+                    tracing::warn!(error = %format!("{error:#}"), sandboxd, "sandboxd unavailable");
                     None
                 }
             })
             .collect())
     }
 
-    fn placed(&self, agent: &str, memory_mib: u64, full: bool) {
-        if let Some(inventory) = self.view.lock().unwrap().agents.get_mut(agent) {
+    fn placed(&self, sandboxd: &str, memory_mib: u64, full: bool) {
+        if let Some(inventory) = self.view.lock().unwrap().daemons.get_mut(sandboxd) {
             inventory.used_mib = match full {
                 true => inventory.memory_mib,
                 false => inventory.used_mib + memory_mib,
@@ -160,29 +163,29 @@ impl Fleet {
         }
     }
 
-    async fn agents(&self) -> Result<HashSet<String>> {
+    async fn daemons(&self) -> Result<HashSet<String>> {
         let mut hosts = self.hosts.lock().await;
-        if let Some((listed, agents)) = hosts.as_ref()
+        if let Some((listed, daemons)) = hosts.as_ref()
             && listed.elapsed() < HOST_LISTING_INTERVAL
         {
-            return Ok(agents.clone());
+            return Ok(daemons.clone());
         }
-        let agents: HashSet<String> = self
+        let daemons: HashSet<String> = self
             .pods
             .addresses()
             .await?
             .into_iter()
-            .map(|address| format!("{address}:{}", self.config.agent_port))
+            .map(|address| format!("{address}:{}", self.config.sandboxd_port))
             .collect();
-        *hosts = Some((Instant::now(), agents.clone()));
-        Ok(agents)
+        *hosts = Some((Instant::now(), daemons.clone()));
+        Ok(daemons)
     }
 
-    async fn inventory(&self, agent: &str) -> Result<Inventory> {
+    async fn inventory(&self, sandboxd: &str) -> Result<Inventory> {
         Ok(self
             .http
-            .get(format!("http://{agent}/inventory"))
-            .bearer_auth(&self.config.agent_token)
+            .get(format!("http://{sandboxd}/inventory"))
+            .bearer_auth(&self.config.sandboxd_token)
             .timeout(Duration::from_secs(5))
             .send()
             .await?
@@ -191,11 +194,15 @@ impl Fleet {
             .await?)
     }
 
-    async fn create_on(&self, agent: &str, request: &CreateVm) -> Result<SpareHandle, Placement> {
+    async fn create_on(
+        &self,
+        sandboxd: &str,
+        request: &CreateVm,
+    ) -> Result<SpareHandle, Placement> {
         let response = self
             .http
-            .post(format!("http://{agent}/vms"))
-            .bearer_auth(&self.config.agent_token)
+            .post(format!("http://{sandboxd}/vms"))
+            .bearer_auth(&self.config.sandboxd_token)
             .json(request)
             .send()
             .await
@@ -211,7 +218,7 @@ impl Fleet {
         if !status.is_success() {
             let reason = response.text().await.unwrap_or_default();
             return Err(Placement::Failed(anyhow::anyhow!(
-                "Firecracker agent {agent}: {status} {reason}"
+                "sandboxd {sandboxd}: {status} {reason}"
             )));
         }
         response
@@ -222,7 +229,7 @@ impl Fleet {
 }
 
 enum Placement {
-    /// The agent had no room, didn't answer or failed to start the VM: another may.
+    /// The sandboxd had no room, didn't answer or failed to start the VM: another may.
     Unavailable(anyhow::Error),
     Failed(anyhow::Error),
 }
@@ -234,20 +241,20 @@ impl SandboxCluster for Arc<Fleet> {
             .placement
             .as_ref()
             .context("Firecracker VMs start for one actor; set the spare pool's idle count to 0")?;
-        let memory_mib = u64::from(VmShape::of(&request.resources).memory_mib);
+        let memory_mib = u64::from(VmSize::of(&request.resources).memory_mib);
         let vm = CreateVm {
             name: request.name.clone(),
             actor: placement.actor.clone(),
             resources: request.resources.clone(),
             code: placement.code.clone(),
         };
-        let mut last = anyhow::anyhow!("no Firecracker agent has room for the VM");
-        for agent in self
+        let mut last = anyhow::anyhow!("no sandboxd has room for the VM");
+        for sandboxd in self
             .candidates(placement.node.as_deref(), memory_mib)
             .await?
         {
-            self.placed(&agent, memory_mib, false);
-            match self.create_on(&agent, &vm).await {
+            self.placed(&sandboxd, memory_mib, false);
+            match self.create_on(&sandboxd, &vm).await {
                 Ok(spare) => {
                     return Ok(SpareHandle {
                         canonical_region: request.canonical_region.clone(),
@@ -255,9 +262,9 @@ impl SandboxCluster for Arc<Fleet> {
                     });
                 }
                 Err(Placement::Unavailable(error)) => {
-                    tracing::warn!(error = %format!("{error:#}"), agent, "Firecracker agent did not start the VM");
-                    self.placed(&agent, memory_mib, true);
-                    self.retire_attempt(agent, vm.name.clone());
+                    tracing::warn!(error = %format!("{error:#}"), sandboxd, "sandboxd did not start the VM");
+                    self.placed(&sandboxd, memory_mib, true);
+                    self.retire_attempt(sandboxd, vm.name.clone());
                     last = error;
                 }
                 Err(Placement::Failed(error)) => return Err(error),
@@ -272,34 +279,34 @@ impl SandboxCluster for Arc<Fleet> {
 
     async fn retire_spare(&self, spare: &SpareHandle) -> Result<()> {
         if spare.resource_id.is_empty() {
-            // Its creation never answered, so the VM may be on any agent.
-            for agent in self.agents().await? {
-                self.delete_vm(&agent, &spare.name).await?;
+            // Its creation never answered, so the VM may be on any sandboxd.
+            for sandboxd in self.daemons().await? {
+                self.delete_vm(&sandboxd, &spare.name).await?;
             }
             return Ok(());
         }
-        self.delete_vm(agent_of(&spare.resource_id)?, &spare.name)
+        self.delete_vm(sandboxd_of(&spare.resource_id)?, &spare.name)
             .await
     }
 
     async fn stopped_spares(&self, spares: &[SpareHandle]) -> Result<Vec<String>> {
-        let listed = self.agents().await?;
-        let agents: HashSet<&str> = spares
+        let listed = self.daemons().await?;
+        let daemons: HashSet<&str> = spares
             .iter()
-            .map(|spare| agent_of(&spare.resource_id))
+            .map(|spare| sandboxd_of(&spare.resource_id))
             .collect::<Result<_>>()?;
         let running = futures_util::future::join_all(
-            agents
+            daemons
                 .into_iter()
-                .filter(|agent| listed.contains(*agent))
-                .map(|agent| async move { (agent, self.inventory(agent).await) }),
+                .filter(|sandboxd| listed.contains(*sandboxd))
+                .map(|sandboxd| async move { (sandboxd, self.inventory(sandboxd).await) }),
         )
         .await
         .into_iter()
-        .filter_map(|(agent, inventory)| match inventory {
-            Ok(inventory) => Some((agent, inventory.vms.into_iter().collect())),
+        .filter_map(|(sandboxd, inventory)| match inventory {
+            Ok(inventory) => Some((sandboxd, inventory.vms.into_iter().collect())),
             Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), agent, "Firecracker agent unavailable");
+                tracing::warn!(error = %format!("{error:#}"), sandboxd, "sandboxd unavailable");
                 None
             }
         })
@@ -308,8 +315,8 @@ impl SandboxCluster for Arc<Fleet> {
     }
 }
 
-/// The spares their agent no longer runs. VMs outlive an agent that is gone or doesn't answer, so
-/// only an agent's own inventory says one of its VMs stopped.
+/// The spares their sandboxd no longer runs. VMs outlive a sandboxd that is gone or doesn't answer, so
+/// only a sandboxd's own inventory says one of its VMs stopped.
 fn stopped(
     spares: &[SpareHandle],
     running: &HashMap<&str, HashSet<String>>,
@@ -317,7 +324,7 @@ fn stopped(
     let mut stopped = Vec::new();
     for spare in spares {
         if running
-            .get(agent_of(&spare.resource_id)?)
+            .get(sandboxd_of(&spare.resource_id)?)
             .is_some_and(|vms| !vms.contains(&spare.name))
         {
             stopped.push(spare.resource_id.clone());
@@ -328,20 +335,20 @@ fn stopped(
 
 impl Fleet {
     /// A create whose reply was lost may still have started the VM, which no handle would track.
-    fn retire_attempt(self: &Arc<Self>, agent: String, name: String) {
+    fn retire_attempt(self: &Arc<Self>, sandboxd: String, name: String) {
         let fleet = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = fleet.delete_vm(&agent, &name).await {
-                tracing::warn!(error = %format!("{error:#}"), agent, "Firecracker VM of a failed start left to its agent");
+            if let Err(error) = fleet.delete_vm(&sandboxd, &name).await {
+                tracing::warn!(error = %format!("{error:#}"), sandboxd, "Firecracker VM of a failed start left to its sandboxd");
             }
         });
     }
 
-    async fn delete_vm(&self, agent: &str, name: &str) -> Result<()> {
+    async fn delete_vm(&self, sandboxd: &str, name: &str) -> Result<()> {
         let response = self
             .http
-            .delete(format!("http://{agent}/vms/{name}"))
-            .bearer_auth(&self.config.agent_token)
+            .delete(format!("http://{sandboxd}/vms/{name}"))
+            .bearer_auth(&self.config.sandboxd_token)
             .send()
             .await?;
         if response.status() != reqwest::StatusCode::NOT_FOUND {
@@ -351,28 +358,30 @@ impl Fleet {
     }
 }
 
-/// Agents with room for `memory_mib`, the one on `node` first, then by most free memory.
-fn order(agents: &HashMap<String, Inventory>, node: Option<&str>, memory_mib: u64) -> Vec<String> {
-    let mut fits: Vec<(&String, &Inventory)> = agents
+/// Daemons with room for `memory_mib`, the one on `node` first, then by most free memory.
+fn order(daemons: &HashMap<String, Inventory>, node: Option<&str>, memory_mib: u64) -> Vec<String> {
+    let mut fits: Vec<(&String, &Inventory)> = daemons
         .iter()
         .filter(|(_, inventory)| inventory.free_mib() >= memory_mib)
         .collect();
-    fits.sort_by_key(|(agent, inventory)| {
+    fits.sort_by_key(|(sandboxd, inventory)| {
         (
             std::cmp::Reverse(node.is_some_and(|node| inventory.node == node)),
             std::cmp::Reverse(inventory.free_mib()),
-            (*agent).clone(),
+            (*sandboxd).clone(),
         )
     });
-    fits.into_iter().map(|(agent, _)| agent.clone()).collect()
+    fits.into_iter()
+        .map(|(sandboxd, _)| sandboxd.clone())
+        .collect()
 }
 
-/// A VM's resource ID is `<agent address>/<VM name>`.
-fn agent_of(resource_id: &str) -> Result<&str> {
+/// A VM's resource ID is `<sandboxd address>/<VM name>`.
+fn sandboxd_of(resource_id: &str) -> Result<&str> {
     resource_id
         .split_once('/')
-        .map(|(agent, _)| agent)
-        .context("Firecracker resource ID names no agent")
+        .map(|(sandboxd, _)| sandboxd)
+        .context("Firecracker resource ID names no sandboxd")
 }
 
 #[cfg(test)]

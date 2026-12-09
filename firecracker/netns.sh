@@ -1,16 +1,16 @@
 #!/bin/sh
-# One network namespace per VM slot, 32 set up at a time. Every guest keeps the template's address,
+# One network namespace per VM cell, 32 set up at a time. Every guest keeps its snapshot's address,
 # 172.16.0.2 behind tap0; its namespace NATs it to 10.200.<n/64>.<n%64*4+2>. The host's ports
-# 20000+2n and 20001+2n forward to the guest's host and assignment ports. Namespace 0 builds
-# templates. Every tap0 has one MAC, so the gateway a snapshot's guest knows is right in any slot.
+# 20000+2n and 20001+2n forward to the guest's host and assignment ports. Cell 0 builds
+# snapshots. Every tap0 has one MAC, so the gateway a snapshot's guest knows is right in any cell.
 #
 # Guests get the sandbox egress policy of the GKE sandboxes: DNS, the addresses in
-# FC_AGENT_EGRESS_ALLOW (ip:port, space-separated) and the public internet; no private, link-local
+# SANDBOXD_EGRESS_ALLOW (ip:port, space-separated) and the public internet; no private, link-local
 # or metadata addresses, no other guest, and nothing on the host itself but DNS and those addresses.
 set -eu
-# tap0 belongs to the slot's jailer uid (FIRST_UID + slot in jail.rs); Linux 7.x refuses an
+# tap0 belongs to the cell's jailer uid (FIRST_UID + cell in jail.rs); Linux 7.x refuses an
 # unprivileged attach to a tap without an owner.
-if [ "${1:-}" = slot ]; then
+if [ "${1:-}" = cell ]; then
     n=$2
     ns=fc$n
     ip netns del "$ns" 2>/dev/null || true
@@ -43,15 +43,15 @@ COMMIT
 RULES
     exit 0
 fi
-count=${1:?Pass the number of VM slots}
-dns=${FC_AGENT_GUEST_DNS:-169.254.169.254}
+count=${1:?Pass the number of VM cells}
+dns=${SANDBOXD_GUEST_DNS:-169.254.169.254}
 started=$(date +%s)
 sysctl -qw net.ipv4.ip_forward=1
 # The ARP table is shared by every namespace and each running VM takes about three entries; the
 # default cap of 1024 stops new VMs from reaching anything at ~340.
 sysctl -qw net.ipv4.neigh.default.gc_thresh1=16384 net.ipv4.neigh.default.gc_thresh2=32768 \
     net.ipv4.neigh.default.gc_thresh3=65536
-# A restarted agent replaces its rules instead of stacking them.
+# A restarted sandboxd replaces its rules instead of stacking them.
 iptables -t nat -D PREROUTING -j FC-INGRESS 2>/dev/null || true
 iptables -t nat -D OUTPUT -m addrtype --dst-type LOCAL -j FC-INGRESS 2>/dev/null || true
 iptables -t nat -D POSTROUTING -s 10.200.0.0/16 ! -d 10.200.0.0/16 -j MASQUERADE 2>/dev/null || true
@@ -86,7 +86,7 @@ iptables -D INPUT -i fcv+ -j FC-HOST 2>/dev/null || true
         echo "-A $chain -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
         echo "-A $chain -d $dns -p udp --dport 53 -j ACCEPT"
         echo "-A $chain -d $dns -p tcp --dport 53 -j ACCEPT"
-        for allowed in ${FC_AGENT_EGRESS_ALLOW:-}; do
+        for allowed in ${SANDBOXD_EGRESS_ALLOW:-}; do
             # A Service address is rewritten to a pod's before these chains see the packet.
             echo "-A $chain -p tcp -m conntrack --ctorigdst ${allowed%:*} --ctorigdstport ${allowed##*:} -j ACCEPT"
         done
@@ -98,5 +98,5 @@ iptables -D INPUT -i fcv+ -j FC-HOST 2>/dev/null || true
     echo '-A FC-EGRESS -j ACCEPT'
     echo COMMIT
 } | iptables-restore --noflush
-seq 0 "$count" | xargs -P 32 -I{} "$0" slot {}
-echo "netns setup: $count slots in $(($(date +%s) - started)) s"
+seq 0 "$count" | xargs -P 32 -I{} "$0" cell {}
+echo "netns setup: $count cells in $(($(date +%s) - started)) s"

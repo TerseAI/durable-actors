@@ -14,7 +14,7 @@ fn pod(phase: &str, ip: Option<&str>) -> Pod {
 }
 
 #[test]
-fn only_a_running_agent_has_an_address() {
+fn only_a_running_sandboxd_has_an_address() {
     assert_eq!(
         address(&pod("Running", Some("10.0.0.7"))).unwrap(),
         "10.0.0.7"

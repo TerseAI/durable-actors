@@ -1,4 +1,4 @@
-//! One snapshot per deployment and VM shape: the shape's template with the deployment's code
+//! One snapshot per deployment and VM size: the size snapshot with the deployment's code
 //! installed and imported by the executor, paused again before its resume gate. It is taken after
 //! a deployment's first VM here, and holds no actor, no token and no secrets.
 
@@ -18,17 +18,17 @@ use base64::{
 use serde_json::json;
 
 use super::{
-    config::AgentConfig,
+    config::SandboxdConfig,
     jail::{Jail, Limits},
-    templates::{TEMPLATE_SLOT, Template, Templates, link_images},
+    size_snapshots::{SNAPSHOT_CELL, SizeSnapshot, SizeSnapshots, link_images},
 };
-use crate::{bundle::ActorBundle, sandbox::firecracker::shape::VmShape};
+use crate::{bundle::ActorBundle, sandbox::firecracker::size::VmSize};
 
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub(super) struct CodeSnapshots {
+pub(super) struct DeploymentSnapshots {
     root: PathBuf,
-    snapshots: Mutex<HashMap<(VmShape, String), Snapshot>>,
+    snapshots: Mutex<HashMap<(VmSize, String), Snapshot>>,
 }
 
 enum Snapshot {
@@ -40,7 +40,7 @@ enum Snapshot {
     },
 }
 
-impl CodeSnapshots {
+impl DeploymentSnapshots {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
@@ -48,7 +48,7 @@ impl CodeSnapshots {
         }
     }
 
-    /// Snapshots hold the image's guest, so an agent that starts keeps none from before.
+    /// Snapshots hold the image's guest, so a sandboxd that starts keeps none from before.
     pub async fn clear(&self) -> Result<()> {
         if tokio::fs::try_exists(&self.root).await? {
             tokio::fs::remove_dir_all(&self.root).await?;
@@ -56,40 +56,40 @@ impl CodeSnapshots {
         Ok(())
     }
 
-    pub fn get(&self, shape: VmShape, key: &str) -> Option<Template> {
+    pub fn get(&self, size: VmSize, key: &str) -> Option<SizeSnapshot> {
         let mut snapshots = self.snapshots.lock().unwrap();
-        match snapshots.get_mut(&(shape, key.to_owned()))? {
+        match snapshots.get_mut(&(size, key.to_owned()))? {
             Snapshot::Unavailable => None,
             Snapshot::Built { directory, used } => {
                 *used = Instant::now();
-                Some(Template::at(directory))
+                Some(SizeSnapshot::at(directory))
             }
         }
     }
 
     /// Whether the caller is the one to build the snapshot.
-    pub fn claim(&self, shape: VmShape, key: &str) -> bool {
+    pub fn claim(&self, size: VmSize, key: &str) -> bool {
         let mut snapshots = self.snapshots.lock().unwrap();
-        let unclaimed = !snapshots.contains_key(&(shape, key.to_owned()));
+        let unclaimed = !snapshots.contains_key(&(size, key.to_owned()));
         if unclaimed {
-            snapshots.insert((shape, key.to_owned()), Snapshot::Unavailable);
+            snapshots.insert((size, key.to_owned()), Snapshot::Unavailable);
         }
         unclaimed
     }
 
-    pub fn directory(&self, shape: VmShape, key: &str) -> PathBuf {
-        self.root.join(shape.key()).join(key)
+    pub fn directory(&self, size: VmSize, key: &str) -> PathBuf {
+        self.root.join(size.key()).join(key)
     }
 
-    pub fn built(&self, shape: VmShape, key: &str) {
+    pub fn built(&self, size: VmSize, key: &str) {
         let built = Snapshot::Built {
-            directory: self.directory(shape, key),
+            directory: self.directory(size, key),
             used: Instant::now(),
         };
         self.snapshots
             .lock()
             .unwrap()
-            .insert((shape, key.to_owned()), built);
+            .insert((size, key.to_owned()), built);
     }
 
     /// Deletes snapshots no VM started from for `unused`.
@@ -132,25 +132,25 @@ pub(super) async fn read_code(
     Ok(files)
 }
 
-/// Restores the shape's template, hands the VM the code and snapshots it into `directory`.
+/// Restores the size snapshot, hands the VM the code and snapshots it into `directory`.
 pub(super) async fn build(
-    config: &AgentConfig,
-    templates: &Templates,
-    shape: VmShape,
+    config: &SandboxdConfig,
+    size_snapshots: &SizeSnapshots,
+    size: VmSize,
     bundle: &str,
     files: HashMap<String, String>,
     directory: &Path,
 ) -> Result<()> {
-    let template = templates.get(config, shape).await?;
-    let _building = templates.building().await;
+    let size_snapshot = size_snapshots.get(config, size).await?;
+    let _building = size_snapshots.building().await;
     let jail = Jail::create(
         &config.jails(),
-        &format!("code-{}", shape.key()),
-        TEMPLATE_SLOT,
+        &format!("code-{}", size.key()),
+        SNAPSHOT_CELL,
     )
     .await?;
     let code = json!({"bundle": bundle, "files": files});
-    let result = restore_and_snapshot(config, shape, &template, &jail, code).await;
+    let result = restore_and_snapshot(config, size, &size_snapshot, &jail, code).await;
     if result.is_ok() {
         tokio::fs::create_dir_all(directory).await?;
         for (from, to) in [("code.vmstate", "vmstate"), ("code.memory", "memory")] {
@@ -165,20 +165,20 @@ pub(super) async fn build(
 }
 
 async fn restore_and_snapshot(
-    config: &AgentConfig,
-    shape: VmShape,
-    template: &Template,
+    config: &SandboxdConfig,
+    size: VmSize,
+    size_snapshot: &SizeSnapshot,
     jail: &Jail,
     code: serde_json::Value,
 ) -> Result<()> {
     link_images(config, jail).await?;
-    jail.link(&template.vmstate, "vmstate").await?;
-    jail.link(&template.memory, "memory").await?;
+    jail.link(&size_snapshot.vmstate, "vmstate").await?;
+    jail.link(&size_snapshot.memory, "memory").await?;
     let limits = Limits {
         cpu_millis: None,
-        memory_mib: shape.memory_mib + 256,
+        memory_mib: size.memory_mib + 256,
     };
-    let mut vmm = jail.spawn(&config.images, TEMPLATE_SLOT, &limits).await?;
+    let mut vmm = jail.spawn(&config.images, SNAPSHOT_CELL, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
     let logs = super::logs::relay_host_logs(jail, exit, None)?;
     super::vms::load_snapshot(jail, config, None).await?;

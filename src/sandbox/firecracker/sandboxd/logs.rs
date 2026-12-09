@@ -1,5 +1,5 @@
 //! A VM's output on the node's log pipeline: the Rust host's JSON lines come over vsock and are
-//! printed with the sandbox and actor they belong to, since the agent's pod prints every VM's; the
+//! printed with the sandbox and actor they belong to, since the sandboxd's pod prints every VM's; the
 //! serial console, when the guest has one, carries the kernel's lines. Init names why the guest
 //! stopped on both.
 
@@ -17,7 +17,7 @@ use super::jail::{Jail, LOG_PORT};
 use crate::actor::ActorKey;
 
 /// The guest runs customer code, so a line longer than this arrives in pieces rather than
-/// growing the agent's buffer.
+/// growing the sandboxd's buffer.
 const MAX_LINE: u64 = 1 << 20;
 
 /// What the guest's init printed last before it powered off, as `FC_EXIT <reason>`.
@@ -81,7 +81,7 @@ pub(super) fn relay_host_logs(
     }))
 }
 
-/// A template's VM has no actor yet, and its lines go out as they came.
+/// A size snapshot's VM has no actor yet, and its lines go out as they came.
 fn tagged(source: Option<&LogSource>, line: &str) -> String {
     source.map_or_else(|| line.to_owned(), |source| source.tag(line))
 }

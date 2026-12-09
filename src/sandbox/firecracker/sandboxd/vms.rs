@@ -1,4 +1,4 @@
-//! The node's VMs, one actor each, restored from the template of the actor's size with the actor's
+//! The node's VMs, one actor each, restored from the size snapshot for the actor's size with the actor's
 //! parked disk, or an empty one, attached. A VM whose host goes idle stops, and its disk is parked
 //! on the node's SSD for the actor's next wake here.
 
@@ -16,15 +16,15 @@ use serde_json::json;
 use tokio::{process::Child, sync::Semaphore};
 
 use super::{
-    code_snapshots::{self, CodeSnapshots},
-    config::AgentConfig,
-    disks::EmptyDisks,
+    config::SandboxdConfig,
+    deployment_snapshots::{self, DeploymentSnapshots},
+    disks::BlankDisks,
     jail::{Jail, Limits},
     logs::{ExitNote, LogSource, relay_console, relay_host_logs},
     page_faults::Loading,
     parked::ParkedDatabases,
+    size_snapshots::SizeSnapshots,
     telemetry::{self, Sample, Telemetry},
-    templates::Templates,
 };
 use crate::{
     actor::ActorKey,
@@ -34,7 +34,7 @@ use crate::{
         SpareHandle,
         firecracker::{
             api::{CreateVm, Inventory},
-            shape::VmShape,
+            size::VmSize,
         },
     },
 };
@@ -44,16 +44,16 @@ const VMM_OVERHEAD_MIB: u32 = 64;
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
 /// A guest too busy to answer in time misses one usage sample.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
-const CODE_SNAPSHOT_UNUSED: Duration = Duration::from_secs(6 * 60 * 60);
+const DEPLOYMENT_SNAPSHOT_UNUSED: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long a deployment's first VM is given to install its code before a snapshot is built.
 const CODE_INSTALL_CHECKS: u32 = 60;
 
 pub(super) struct Vms {
-    config: Arc<AgentConfig>,
-    templates: Arc<Templates>,
-    code: CodeSnapshots,
+    config: Arc<SandboxdConfig>,
+    size_snapshots: Arc<SizeSnapshots>,
+    code: DeploymentSnapshots,
     parked: ParkedDatabases,
-    disks: Arc<EmptyDisks>,
+    disks: Arc<BlankDisks>,
     restores: Semaphore,
     telemetry: Telemetry,
     state: Mutex<State>,
@@ -63,25 +63,25 @@ pub(super) struct Vms {
 
 #[derive(Default)]
 struct State {
-    /// Started Firecracker processes waiting for a VM, oldest slot first.
-    warm: VecDeque<WarmVmm>,
+    /// Started Firecracker processes waiting for a VM, oldest cell first.
+    standby: VecDeque<StandbyVmm>,
     /// Used oldest first: a VM restored right after its actor's previous VM stopped gets other
     /// ports, so the control plane never reuses a connection pooled to the stopped one.
-    free_slots: VecDeque<u32>,
+    free_cells: VecDeque<u32>,
     used_mib: u64,
     vms: HashMap<String, Vm>,
 }
 
 /// A jailed Firecracker process with its API up and no VM yet.
-struct WarmVmm {
-    slot: u32,
+struct StandbyVmm {
+    cell: u32,
     jail: Jail,
     vmm: Child,
 }
 
 struct Vm {
-    slot: u32,
-    shape: VmShape,
+    cell: u32,
+    size: VmSize,
     actor: ActorKey,
     jail: Jail,
     /// `None` while the VM is still starting.
@@ -91,7 +91,7 @@ struct Vm {
     /// The platform asked for it to stop, so its exit is no kill.
     retiring: bool,
     cpu_usec: Option<(u64, Instant)>,
-    /// The slot cgroup's out-of-memory kills before this VM started.
+    /// The cell cgroup's out-of-memory kills before this VM started.
     oom_kills: u64,
     /// It took what the node held for its actor, so its state is newer than older VMs'.
     furnished: bool,
@@ -109,16 +109,16 @@ pub(super) enum Exit {
 }
 
 impl Vms {
-    pub fn new(config: Arc<AgentConfig>, telemetry: Telemetry) -> Arc<Self> {
-        // As many empty disks as warm Firecracker processes, so a burst the pool covers copies none.
-        let disks = EmptyDisks::new(
+    pub fn new(config: Arc<SandboxdConfig>, telemetry: Telemetry) -> Arc<Self> {
+        // As many blank disks as standby Firecracker processes, so a burst the pool covers copies none.
+        let disks = BlankDisks::new(
             config.local_images().join("slot.ext4"),
-            config.stock(),
-            config.warm_vmms,
+            config.blank_disks(),
+            config.standby_vmms,
         );
         Arc::new(Self {
-            templates: Arc::new(Templates::new()),
-            code: CodeSnapshots::new(config.templates().join("code")),
+            size_snapshots: Arc::new(SizeSnapshots::new()),
+            code: DeploymentSnapshots::new(config.size_snapshots().join("code")),
             parked: ParkedDatabases::new(
                 config.parked(),
                 config.parked_retention,
@@ -128,7 +128,7 @@ impl Vms {
             restores: Semaphore::new(config.restore_concurrency.max(1)),
             telemetry,
             state: Mutex::new(State {
-                free_slots: (1..=config.slots).collect(),
+                free_cells: (1..=config.cells).collect(),
                 ..State::default()
             }),
             actors: Mutex::default(),
@@ -136,24 +136,24 @@ impl Vms {
         })
     }
 
-    /// Builds the default size's template and fills the stock of empty disks.
+    /// Builds the default size's snapshot and copies the blank disks.
     pub async fn prepare(&self) -> Result<()> {
         tokio::fs::create_dir_all(self.config.parked()).await?;
         self.code.clear().await?;
-        let cgroups = super::jail::create_slot_cgroups(
-            (1..=self.config.slots).collect(),
+        let cgroups = super::jail::create_cell_cgroups(
+            (1..=self.config.cells).collect(),
             self.config.numa_pin,
         );
         match self.config.numa_pin {
-            // A VM started in a slot not yet pinned would run on any NUMA node.
+            // A VM started in a cell not yet pinned would run on any NUMA node.
             true => cgroups.await,
             false => {
                 tokio::spawn(cgroups);
             }
         }
-        tokio::spawn(self.disks.clone().restock());
-        self.templates
-            .get(&self.config, self.shape(&self.config.default_resources))
+        tokio::spawn(self.disks.clone().refill());
+        self.size_snapshots
+            .get(&self.config, self.size(&self.config.default_resources))
             .await?;
         Ok(())
     }
@@ -169,14 +169,14 @@ impl Vms {
     }
 
     pub async fn create(self: &Arc<Self>, request: CreateVm) -> Result<SpareHandle, CreateError> {
-        let shape = self.shape(&request.resources);
-        let (slot, warm) = self.reserve(&request, shape)?;
+        let size = self.size(&request.resources);
+        let (cell, standby) = self.reserve(&request, size)?;
         let started = Instant::now();
-        match self.start(&request, shape, slot, warm).await {
+        match self.start(&request, size, cell, standby).await {
             Ok(vm) => {
-                tracing::info!(event = "firecracker_vm_started", vm = %request.name, shape = %shape.key(),
+                tracing::info!(event = "firecracker_vm_started", vm = %request.name, size = %size.key(),
                     duration_ms = started.elapsed().as_secs_f64() * 1000.0);
-                self.snapshot_code_once(&request, shape);
+                self.snapshot_code_once(&request, size);
                 Ok(vm)
             }
             Err(error) => {
@@ -199,7 +199,7 @@ impl Vms {
         true
     }
 
-    /// Cleans up exited VMs, collects parked actors and reports usage, until the agent stops.
+    /// Cleans up exited VMs, collects parked actors and reports usage, until the sandboxd stops.
     pub async fn maintain(self: Arc<Self>) {
         let mut reap = tokio::time::interval(REAP_INTERVAL);
         let mut usage = tokio::time::interval(telemetry::USAGE_INTERVAL);
@@ -209,7 +209,7 @@ impl Vms {
                 _ = reap.tick() => self.reap().await,
                 _ = usage.tick() => self.report_usage().await,
                 _ = collect.tick() => {
-                    self.code.collect(CODE_SNAPSHOT_UNUSED).await;
+                    self.code.collect(DEPLOYMENT_SNAPSHOT_UNUSED).await;
                     if let Err(error) = self.parked.collect().await {
                         tracing::warn!(error = %format!("{error:#}"), "parked actors not collected");
                     }
@@ -218,15 +218,15 @@ impl Vms {
         }
     }
 
-    fn shape(&self, resources: &crate::sandbox::ResourceLimits) -> VmShape {
-        VmShape::of(resources).uncapped(resources, self.config.uncapped_vcpus)
+    fn size(&self, resources: &crate::sandbox::ResourceLimits) -> VmSize {
+        VmSize::of(resources).uncapped(resources, self.config.uncapped_vcpus)
     }
 
     fn reserve(
         &self,
         request: &CreateVm,
-        shape: VmShape,
-    ) -> Result<(u32, Option<WarmVmm>), CreateError> {
+        size: VmSize,
+    ) -> Result<(u32, Option<StandbyVmm>), CreateError> {
         let mut state = self.state.lock().unwrap();
         if let Some(existing) = state.vms.get(&request.name) {
             if !existing.retiring {
@@ -237,27 +237,27 @@ impl Vms {
             let old = state.vms.remove(&request.name).expect("checked above");
             state
                 .vms
-                .insert(format!("{}~retired-{}", request.name, old.slot), old);
+                .insert(format!("{}~retired-{}", request.name, old.cell), old);
         }
-        if state.used_mib + u64::from(shape.memory_mib) > self.config.memory_mib {
+        if state.used_mib + u64::from(size.memory_mib) > self.config.memory_mib {
             return Err(CreateError::Unavailable("the node's VM memory is full"));
         }
-        let warm = state.warm.pop_front();
-        let slot = match &warm {
-            Some(warm) => warm.slot,
+        let standby = state.standby.pop_front();
+        let cell = match &standby {
+            Some(standby) => standby.cell,
             None => state
-                .free_slots
+                .free_cells
                 .pop_front()
-                .ok_or(CreateError::Unavailable("the node has no free VM slot"))?,
+                .ok_or(CreateError::Unavailable("the node has no free VM cell"))?,
         };
-        state.used_mib += u64::from(shape.memory_mib);
+        state.used_mib += u64::from(size.memory_mib);
         state.vms.insert(
             request.name.clone(),
             Vm {
-                slot,
-                shape,
+                cell,
+                size,
                 actor: request.actor.clone(),
-                jail: Jail::placeholder(&self.config.jails(), &jail_id(slot), slot),
+                jail: Jail::placeholder(&self.config.jails(), &jail_id(cell), cell),
                 vmm: None,
                 exit: ExitNote::default(),
                 tasks: Vec::new(),
@@ -267,23 +267,23 @@ impl Vms {
                 furnished: false,
             },
         );
-        Ok((slot, warm))
+        Ok((cell, standby))
     }
 
     async fn start(
         self: &Arc<Self>,
         request: &CreateVm,
-        shape: VmShape,
-        slot: u32,
-        warm: Option<WarmVmm>,
+        size: VmSize,
+        cell: u32,
+        standby: Option<StandbyVmm>,
     ) -> Result<SpareHandle> {
         let marks = Marks::start();
         let _permit = self.restores.acquire().await?;
         let queued = marks.lap();
-        let (jail, vmm) = match warm.and_then(WarmVmm::alive) {
-            Some(warm) => (warm.jail, Some(warm.vmm)),
+        let (jail, vmm) = match standby.and_then(StandbyVmm::alive) {
+            Some(standby) => (standby.jail, Some(standby.vmm)),
             None => (
-                Jail::create(&self.config.jails(), &jail_id(slot), slot).await?,
+                Jail::create(&self.config.jails(), &jail_id(cell), cell).await?,
                 None,
             ),
         };
@@ -293,10 +293,10 @@ impl Vms {
         )
         .await?;
         let code = snapshot_key(&request);
-        let template = self
+        let size_snapshot = self
             .exclusively(&request.actor, async {
                 let parked = self.parked.take(&request.actor);
-                let furnished = self.furnish(&jail, shape, parked, code.as_deref()).await;
+                let furnished = self.furnish(&jail, size, parked, code.as_deref()).await;
                 self.parked.discard(&request.actor).await;
                 if let Some(vm) = self.state.lock().unwrap().vms.get_mut(&request.name) {
                     vm.furnished = true;
@@ -308,14 +308,14 @@ impl Vms {
         let prepared = marks.lap();
         let limits = Limits {
             cpu_millis: request.resources.cpu_limit_millis,
-            memory_mib: shape.memory_mib + VMM_OVERHEAD_MIB,
+            memory_mib: size.memory_mib + VMM_OVERHEAD_MIB,
         };
         let mut vmm = match vmm {
             Some(vmm) => {
                 jail.limit(&limits).await?;
                 vmm
             }
-            None => jail.spawn(&self.config.images, slot, &limits).await?,
+            None => jail.spawn(&self.config.images, cell, &limits).await?,
         };
         let spawned = marks.lap();
         let exit = relay_console(&mut vmm, &request.name);
@@ -326,84 +326,84 @@ impl Vms {
         let tasks = vec![relay_host_logs(&jail, exit.clone(), Some(source))?];
         self.attach(&request.name, vmm, exit, tasks)?;
         let wired = marks.lap();
-        let from_code = template.from_code;
-        load_snapshot(&jail, &self.config, Some(template.hot)).await?;
+        let from_code = size_snapshot.from_code;
+        load_snapshot(&jail, &self.config, Some(size_snapshot.hot)).await?;
         let loaded = marks.lap();
         let steps = resume(&jail, &token, self.config.ready_timeout, &request.name).await?;
         let guest = marks.lap();
         tracing::info!(event = "firecracker_vm_marks", vm = %request.name,
             queued_ms = queued, prepared_ms = prepared, spawned_ms = spawned, wired_ms = wired,
-            loaded_ms = loaded, guest_ms = guest, code_snapshot = from_code, guest_clock_ms = steps.clock_ms,
+            loaded_ms = loaded, guest_ms = guest, deployment_snapshot = from_code, guest_clock_ms = steps.clock_ms,
             guest_mount_ms = steps.mount_ms, guest_ready_ms = steps.ready_ms);
-        Ok(self.handle(&request.name, slot, token))
+        Ok(self.handle(&request.name, cell, token))
     }
 
-    /// Keeps [`AgentConfig::warm_vmms`] Firecracker processes started on free slots.
+    /// Keeps [`SandboxdConfig::standby_vmms`] Firecracker processes started in free cells.
     pub async fn keep_vmms_warm(self: Arc<Self>) {
         loop {
-            let slot = {
+            let cell = {
                 let mut state = self.state.lock().unwrap();
-                match state.warm.len() < self.config.warm_vmms {
-                    true => state.free_slots.pop_front(),
+                match state.standby.len() < self.config.standby_vmms {
+                    true => state.free_cells.pop_front(),
                     false => None,
                 }
             };
-            let Some(slot) = slot else {
+            let Some(cell) = cell else {
                 tokio::time::sleep(REAP_INTERVAL).await;
                 continue;
             };
-            match self.warm_vmm(slot).await {
-                Ok(warm) => self.state.lock().unwrap().warm.push_back(warm),
+            match self.standby_vmm(cell).await {
+                Ok(standby) => self.state.lock().unwrap().standby.push_back(standby),
                 Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), slot, "warm VMM did not start");
-                    self.state.lock().unwrap().free_slots.push_back(slot);
+                    tracing::warn!(error = %format!("{error:#}"), cell, "standby VMM did not start");
+                    self.state.lock().unwrap().free_cells.push_back(cell);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
         }
     }
 
-    async fn warm_vmm(&self, slot: u32) -> Result<WarmVmm> {
-        let jail = Jail::create(&self.config.jails(), &jail_id(slot), slot).await?;
+    async fn standby_vmm(&self, cell: u32) -> Result<StandbyVmm> {
+        let jail = Jail::create(&self.config.jails(), &jail_id(cell), cell).await?;
         let limits = Limits {
             cpu_millis: None,
             memory_mib: VMM_OVERHEAD_MIB,
         };
-        let vmm = jail.spawn(&self.config.images, slot, &limits).await?;
-        Ok(WarmVmm { slot, jail, vmm })
+        let vmm = jail.spawn(&self.config.images, cell, &limits).await?;
+        Ok(StandbyVmm { cell, jail, vmm })
     }
 
     /// Puts the files the VM restores from in its jail: the snapshot of its deployment's code when
-    /// the node built one, otherwise its size's template, with the actor's parked disk or an empty
+    /// the node built one, otherwise its size snapshot, with the actor's parked disk or an empty
     /// one.
     async fn furnish(
         &self,
         jail: &Jail,
-        shape: VmShape,
+        size: VmSize,
         parked: Option<PathBuf>,
         code: Option<&str>,
     ) -> Result<Furnished> {
-        let snapshot = code.and_then(|key| self.code.get(shape, key));
+        let snapshot = code.and_then(|key| self.code.get(size, key));
         let from_code = snapshot.is_some();
-        let template = match snapshot {
+        let size_snapshot = match snapshot {
             Some(snapshot) => snapshot,
-            None => self.templates.get(&self.config, shape).await?,
+            None => self.size_snapshots.get(&self.config, size).await?,
         };
-        jail.link(&template.vmstate, "vmstate").await?;
-        jail.link(&template.memory, "memory").await?;
+        jail.link(&size_snapshot.vmstate, "vmstate").await?;
+        jail.link(&size_snapshot.memory, "memory").await?;
         let disk = match parked {
             Some(disk) => disk,
             None => self.disks.take().await?,
         };
         jail.adopt(&disk, "slot.img").await?;
         Ok(Furnished {
-            hot: template.hot,
+            hot: size_snapshot.hot,
             from_code,
         })
     }
 
     /// After a deployment's first VM here, builds the snapshot its next VMs start from.
-    fn snapshot_code_once(self: &Arc<Self>, request: &CreateVm, shape: VmShape) {
+    fn snapshot_code_once(self: &Arc<Self>, request: &CreateVm, size: VmSize) {
         let Some(code) = request.code.clone() else {
             return;
         };
@@ -411,20 +411,20 @@ impl Vms {
             return;
         };
         let key = bundle.key();
-        if !self.code.claim(shape, &key) {
+        if !self.code.claim(size, &key) {
             return;
         }
         let (vms, vm) = (self.clone(), request.name.clone());
         tokio::spawn(async move {
             let started = Instant::now();
-            match vms.snapshot_code(&vm, shape, &key, &code, &bundle).await {
+            match vms.snapshot_code(&vm, size, &key, &code, &bundle).await {
                 Ok(()) => {
-                    vms.code.built(shape, &key);
-                    tracing::info!(event = "firecracker_code_snapshot_built", shape = %shape.key(),
+                    vms.code.built(size, &key);
+                    tracing::info!(event = "firecracker_deployment_snapshot_built", size = %size.key(),
                         duration_ms = started.elapsed().as_secs_f64() * 1000.0);
                 }
                 Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), vm, "code snapshot not built");
+                    tracing::warn!(error = %format!("{error:#}"), vm, "deployment snapshot not built");
                 }
             }
         });
@@ -433,17 +433,17 @@ impl Vms {
     async fn snapshot_code(
         &self,
         vm: &str,
-        shape: VmShape,
+        size: VmSize,
         key: &str,
         code: &str,
         bundle: &ActorBundle,
     ) -> Result<()> {
         let files = self.installed_code(vm, bundle).await?;
-        let directory = self.code.directory(shape, key);
-        code_snapshots::build(
+        let directory = self.code.directory(size, key);
+        deployment_snapshots::build(
             &self.config,
-            &self.templates,
-            shape,
+            &self.size_snapshots,
+            size,
             code,
             files,
             &directory,
@@ -467,7 +467,7 @@ impl Vms {
                 .get(vm)
                 .map(|vm| vm.jail.clone());
             let jail = jail.context("the VM stopped before its code was read")?;
-            if let Ok(files) = code_snapshots::read_code(&jail, bundle).await {
+            if let Ok(files) = deployment_snapshots::read_code(&jail, bundle).await {
                 return Ok(files);
             }
         }
@@ -604,10 +604,8 @@ impl Vms {
         }
         vm.jail.remove().await;
         let mut state = self.state.lock().unwrap();
-        state.used_mib = state
-            .used_mib
-            .saturating_sub(u64::from(vm.shape.memory_mib));
-        state.free_slots.push_back(vm.slot);
+        state.used_mib = state.used_mib.saturating_sub(u64::from(vm.size.memory_mib));
+        state.free_cells.push_back(vm.cell);
     }
 
     async fn report_usage(&self) {
@@ -652,7 +650,7 @@ impl Vms {
             .collect()
     }
 
-    fn handle(&self, name: &str, slot: u32, token: String) -> SpareHandle {
+    fn handle(&self, name: &str, cell: u32, token: String) -> SpareHandle {
         let address = &self.config.pod_ip;
         let port = self
             .config
@@ -660,11 +658,11 @@ impl Vms {
             .rsplit_once(':')
             .map_or("7200", |(_, port)| port);
         SpareHandle {
-            control_route: format!("http://{address}:{}", 20001 + 2 * slot),
+            control_route: format!("http://{address}:{}", 20001 + 2 * cell),
             control_token: token,
             name: name.into(),
             resource_id: format!("{address}:{port}/{name}"),
-            route: format!("http://{address}:{}", 20000 + 2 * slot),
+            route: format!("http://{address}:{}", 20000 + 2 * cell),
             canonical_region: String::new(),
             node: self.config.node.clone(),
         }
@@ -681,7 +679,7 @@ pub(super) enum CreateError {
 /// the snapshot keeps that list; without one the VM only gets its memory in the background.
 pub(super) async fn load_snapshot(
     jail: &Jail,
-    config: &AgentConfig,
+    config: &SandboxdConfig,
     hot: Option<PathBuf>,
 ) -> Result<()> {
     let (memory, starts) = match config.huge_pages {
@@ -733,7 +731,7 @@ fn snapshot_key(request: &CreateVm) -> Option<String> {
     Some(bundle.key())
 }
 
-/// How long each step of a template VM's start took inside the guest.
+/// How long each step of a size snapshot VM's start took inside the guest.
 #[derive(Default)]
 struct GuestSteps {
     clock_ms: f64,
@@ -741,7 +739,7 @@ struct GuestSteps {
     ready_ms: f64,
 }
 
-/// Starts a VM restored from a template: init sets the clock, re-seeds the kernel's random pool,
+/// Starts a VM restored from a size snapshot: init sets the clock, re-seeds the kernel's random pool,
 /// hands the spare its token and mounts the actor's disk while the spare opens its connections,
 /// then replies once the host is ready.
 async fn resume(jail: &Jail, token: &str, timeout: Duration, name: &str) -> Result<GuestSteps> {
@@ -803,7 +801,7 @@ pub(super) fn classify(retiring: bool, note: Option<&str>, host_oom: bool) -> Ex
     }
 }
 
-impl WarmVmm {
+impl StandbyVmm {
     /// The process, if it is still running.
     fn alive(mut self) -> Option<Self> {
         matches!(self.vmm.try_wait(), Ok(None)).then_some(self)
@@ -826,9 +824,9 @@ impl Marks {
     }
 }
 
-/// Jails are named by slot, not by VM: socket paths in them must stay under 108 bytes.
-pub(super) fn jail_id(slot: u32) -> String {
-    format!("vm{slot}")
+/// Jails are named by cell, not by VM: socket paths in them must stay under 108 bytes.
+pub(super) fn jail_id(cell: u32) -> String {
+    format!("vm{cell}")
 }
 
 fn token() -> String {

@@ -120,12 +120,12 @@ RUN rm -f /rootfs/etc/resolv.conf && ln -s /tmp/resolv.conf /rootfs/etc/resolv.c
     && truncate -s 12G /slot.ext4 \
     && mke2fs -q -t ext4 -F -L slot -E root_owner=10000:10000,lazy_itable_init=1,lazy_journal_init=1 /slot.ext4
 
-FROM debian:bookworm-slim AS firecracker-agent
+FROM debian:bookworm-slim AS sandboxd
 RUN apt-get update -qq \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates iproute2 iptables procps \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=firecracker-images /firecracker /jailer /vmlinux /rootfs.ext4 /slot.ext4 /work/
 COPY --from=builder /out/durable-actors /usr/local/bin/durable-actors
 COPY --chmod=755 firecracker/netns.sh /work/netns.sh
-ENV DURABLE_ACTORS_PROCESS_ROLE=firecracker_agent RUST_LOG=warn,durable_actors=info
+ENV DURABLE_ACTORS_PROCESS_ROLE=sandboxd RUST_LOG=warn,durable_actors=info
 ENTRYPOINT ["/usr/local/bin/durable-actors"]

@@ -6,16 +6,16 @@ use crate::sandbox::ResourceLimits;
 const GUEST_OVERHEAD_MIB: u32 = 128;
 const MEMORY_STEP_MIB: u32 = 128;
 
-/// The vCPUs and memory a VM boots with. A snapshot keeps both, so each shape has its own
-/// template; the actor's exact CPU limit is a cgroup on the VM's process.
+/// The vCPUs and memory a VM boots with. A snapshot keeps both, so each size has its own
+/// size snapshot; the actor's exact CPU limit is a cgroup on the VM's process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct VmShape {
+pub(crate) struct VmSize {
     pub vcpus: u32,
     pub memory_mib: u32,
 }
 
-impl VmShape {
+impl VmSize {
     pub fn of(resources: &ResourceLimits) -> Self {
         let cpu = resources.cpu_limit_millis.unwrap_or(resources.cpu_millis);
         let memory = resources
@@ -37,12 +37,12 @@ impl VmShape {
         self
     }
 
-    /// Names the shape's template directory.
+    /// Names the size snapshot directory.
     pub fn key(self) -> String {
         format!("v{}-m{}", self.vcpus, self.memory_mib)
     }
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/sandbox/firecracker/shape.rs"]
+#[path = "../../../tests/unit/sandbox/firecracker/size.rs"]
 mod tests;

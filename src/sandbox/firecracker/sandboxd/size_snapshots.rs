@@ -1,4 +1,4 @@
-//! One snapshot per VM shape: a VM booted at that size with the Rust host and Bun started and
+//! One snapshot per VM size: a VM booted at that size with the Rust host and Bun started and
 //! warmed, paused at its resume gate. It holds no customer code and no secrets.
 
 use std::{
@@ -13,29 +13,29 @@ use serde_json::json;
 use tokio::sync::OnceCell;
 
 use super::{
-    config::AgentConfig,
+    config::SandboxdConfig,
     jail::{Jail, Limits},
 };
-use crate::sandbox::firecracker::shape::VmShape;
+use crate::sandbox::firecracker::size::VmSize;
 
-/// The network namespace reserved for building templates; VMs use 1 and up.
-pub(super) const TEMPLATE_SLOT: u32 = 0;
+/// The network namespace reserved for building size snapshots; VMs use 1 and up.
+pub(super) const SNAPSHOT_CELL: u32 = 0;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub(super) struct Templates {
-    built: Mutex<HashMap<VmShape, Arc<OnceCell<PathBuf>>>>,
+pub(super) struct SizeSnapshots {
+    built: Mutex<HashMap<VmSize, Arc<OnceCell<PathBuf>>>>,
     /// Builds share network namespace 0, so they run one at a time.
     building: tokio::sync::Mutex<()>,
 }
 
-pub(super) struct Template {
+pub(super) struct SizeSnapshot {
     pub vmstate: PathBuf,
     pub memory: PathBuf,
     /// The pages VMs restored from it wait on while starting, once one recorded them.
     pub hot: PathBuf,
 }
 
-impl Template {
+impl SizeSnapshot {
     pub fn at(directory: &std::path::Path) -> Self {
         Self {
             vmstate: directory.join("vmstate"),
@@ -45,7 +45,7 @@ impl Template {
     }
 }
 
-impl Templates {
+impl SizeSnapshots {
     pub fn new() -> Self {
         Self {
             built: Mutex::default(),
@@ -53,33 +53,33 @@ impl Templates {
         }
     }
 
-    /// The shape's template, built the first time it is asked for.
-    pub async fn get(&self, config: &AgentConfig, shape: VmShape) -> Result<Template> {
-        let cell = self.built.lock().unwrap().entry(shape).or_default().clone();
+    /// The size snapshot, built the first time it is asked for.
+    pub async fn get(&self, config: &SandboxdConfig, size: VmSize) -> Result<SizeSnapshot> {
+        let cell = self.built.lock().unwrap().entry(size).or_default().clone();
         let directory = cell
             .get_or_try_init(|| async {
                 let _building = self.building.lock().await;
-                build(config, shape).await
+                build(config, size).await
             })
             .await?;
-        Ok(Template::at(directory))
+        Ok(SizeSnapshot::at(directory))
     }
 
-    /// Held by whoever uses the network namespace templates and snapshots are built in.
+    /// Held by whoever uses the network namespace size snapshots and snapshots are built in.
     pub async fn building(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.building.lock().await
     }
 }
 
-async fn build(config: &AgentConfig, shape: VmShape) -> Result<PathBuf> {
+async fn build(config: &SandboxdConfig, size: VmSize) -> Result<PathBuf> {
     let started = Instant::now();
-    let directory = config.templates().join(shape.key());
+    let directory = config.size_snapshots().join(size.key());
     if tokio::fs::try_exists(&directory).await? {
         tokio::fs::remove_dir_all(&directory).await?;
     }
     tokio::fs::create_dir_all(&directory).await?;
-    let jail = Jail::create(&config.jails(), &format!("template-{}", shape.key()), 0).await?;
-    let result = boot_and_snapshot(config, shape, &jail).await;
+    let jail = Jail::create(&config.jails(), &format!("size_snapshot-{}", size.key()), 0).await?;
+    let result = boot_and_snapshot(config, size, &jail).await;
     if result.is_ok() {
         for file in ["vmstate", "memory"] {
             let to = directory.join(file);
@@ -90,27 +90,30 @@ async fn build(config: &AgentConfig, shape: VmShape) -> Result<PathBuf> {
     }
     jail.remove().await;
     result?;
-    tracing::info!(event = "firecracker_template_built", shape = %shape.key(),
+    tracing::info!(event = "firecracker_size_snapshot_built", size = %size.key(),
         duration_ms = started.elapsed().as_secs_f64() * 1000.0);
     Ok(directory)
 }
 
-async fn boot_and_snapshot(config: &AgentConfig, shape: VmShape, jail: &Jail) -> Result<()> {
+async fn boot_and_snapshot(config: &SandboxdConfig, size: VmSize, jail: &Jail) -> Result<()> {
     link_images(config, jail).await?;
     let limits = Limits {
         cpu_millis: None,
-        memory_mib: shape.memory_mib + 256,
+        memory_mib: size.memory_mib + 256,
     };
-    let mut vmm = jail.spawn(&config.images, TEMPLATE_SLOT, &limits).await?;
+    let mut vmm = jail.spawn(&config.images, SNAPSHOT_CELL, &limits).await?;
     let exit = super::logs::relay_console(&mut vmm, &jail.id);
     let logs = super::logs::relay_host_logs(jail, exit, None)?;
-    configure(jail, shape, config.huge_pages, &boot_args(config).await?).await?;
+    configure(jail, size, config.huge_pages, &boot_args(config).await?).await?;
     let started = Instant::now();
     while jail.guest(json!({"op": "status"})).await.is_err() {
         if let Some(status) = vmm.try_wait()? {
-            bail!("template VM exited with {status}");
+            bail!("size_snapshot VM exited with {status}");
         }
-        ensure!(started.elapsed() < BOOT_TIMEOUT, "template VM did not park");
+        ensure!(
+            started.elapsed() < BOOT_TIMEOUT,
+            "size_snapshot VM did not park"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     jail.api("PATCH", "/vm", json!({"state": "Paused"})).await?;
@@ -126,7 +129,7 @@ async fn boot_and_snapshot(config: &AgentConfig, shape: VmShape, jail: &Jail) ->
 }
 
 /// Every path is relative to the jail, so VMs restored in their own jails open their own copies.
-pub(super) async fn link_images(config: &AgentConfig, jail: &Jail) -> Result<()> {
+pub(super) async fn link_images(config: &SandboxdConfig, jail: &Jail) -> Result<()> {
     let local = config.local_images();
     jail.link(&local.join("vmlinux"), "vmlinux").await?;
     jail.link(&local.join("rootfs.ext4"), "rootfs.ext4").await?;
@@ -135,13 +138,13 @@ pub(super) async fn link_images(config: &AgentConfig, jail: &Jail) -> Result<()>
     jail.adopt(&slot, "slot.img").await
 }
 
-async fn configure(jail: &Jail, shape: VmShape, huge_pages: bool, boot_args: &str) -> Result<()> {
+async fn configure(jail: &Jail, size: VmSize, huge_pages: bool, boot_args: &str) -> Result<()> {
     let huge_pages = if huge_pages { "2M" } else { "None" };
     for (method, path, body) in [
         (
             "PUT",
             "/machine-config",
-            json!({"vcpu_count": shape.vcpus, "mem_size_mib": shape.memory_mib, "huge_pages": huge_pages}),
+            json!({"vcpu_count": size.vcpus, "mem_size_mib": size.memory_mib, "huge_pages": huge_pages}),
         ),
         (
             "PUT",
@@ -176,7 +179,7 @@ async fn configure(jail: &Jail, shape: VmShape, huge_pages: bool, boot_args: &st
     Ok(())
 }
 
-async fn boot_args(config: &AgentConfig) -> Result<String> {
+async fn boot_args(config: &SandboxdConfig) -> Result<String> {
     let mut args = format!(
         "console=ttyS0 reboot=k panic=1 ro quiet init=/usr/local/bin/durable-actors \
          DURABLE_ACTORS_PROCESS_ROLE=firecracker_init ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off \

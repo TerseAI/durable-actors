@@ -17,8 +17,8 @@ use tokio::{
 
 use super::config::Images;
 
-/// The parent cgroup of every VM, outside the agent pod's, so the kubelet never counts VM memory
-/// against the agent.
+/// The parent cgroup of every VM, outside the sandboxd pod's, so the kubelet never counts VM memory
+/// against the sandboxd.
 pub(super) const CGROUP_PARENT: &str = "firecracker";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const FIRST_UID: u32 = 100_000;
@@ -45,16 +45,16 @@ pub(super) struct Limits {
 
 impl Jail {
     /// The jail's paths, before anything exists on disk.
-    pub fn placeholder(base: &Path, id: &str, slot: u32) -> Self {
+    pub fn placeholder(base: &Path, id: &str, cell: u32) -> Self {
         Self {
             id: id.into(),
             root: base.join("firecracker").join(id).join("root"),
-            uid: FIRST_UID + slot,
+            uid: FIRST_UID + cell,
         }
     }
 
-    pub async fn create(base: &Path, id: &str, slot: u32) -> Result<Self> {
-        let jail = Self::placeholder(base, id, slot);
+    pub async fn create(base: &Path, id: &str, cell: u32) -> Result<Self> {
+        let jail = Self::placeholder(base, id, cell);
         if tokio::fs::try_exists(&jail.root).await? {
             tokio::fs::remove_dir_all(&jail.root).await?;
         }
@@ -88,14 +88,14 @@ impl Jail {
         self.root.join(name)
     }
 
-    /// Hands a file the agent made in the chroot, such as a socket, to the VM's user.
+    /// Hands a file the sandboxd made in the chroot, such as a socket, to the VM's user.
     pub fn give(&self, name: &str) -> Result<()> {
         std::os::unix::fs::chown(self.path(name), Some(self.uid), Some(self.uid))?;
         Ok(())
     }
 
-    /// Starts Firecracker in the jail, in network namespace `fc<slot>`, and waits for its API.
-    pub async fn spawn(&self, images: &Images, slot: u32, limits: &Limits) -> Result<Child> {
+    /// Starts Firecracker in the jail, in network namespace `fc<cell>`, and waits for its API.
+    pub async fn spawn(&self, images: &Images, cell: u32, limits: &Limits) -> Result<Child> {
         let mut command = Command::new(&images.jailer);
         command
             .args(["--id", &self.id, "--exec-file"])
@@ -108,9 +108,9 @@ impl Jail {
             ])
             .arg("--chroot-base-dir")
             .arg(self.base())
-            .args(["--netns", &format!("/var/run/netns/fc{slot}")])
+            .args(["--netns", &format!("/var/run/netns/fc{cell}")])
             // With cgroup v2 and no --cgroup flag, the jailer creates no cgroup: it moves the
-            // process into the slot's, which is reused because creating one took ~50 ms.
+            // process into the cell's, which is reused because creating one took ~50 ms.
             .args(["--cgroup-version", "2", "--parent-cgroup"])
             .arg(format!("{CGROUP_PARENT}/{}", self.id));
         self.limit(limits).await?;
@@ -214,12 +214,12 @@ impl Jail {
         Ok(reply)
     }
 
-    /// The cgroup of the VM's slot under [`CGROUP_PARENT`], which every VM of the slot reuses.
+    /// The cgroup of the VM's cell under [`CGROUP_PARENT`], which every VM of the cell reuses.
     pub fn cgroup(&self) -> PathBuf {
-        slot_cgroup(&self.id)
+        cell_cgroup(&self.id)
     }
 
-    /// Caps the slot's cgroup to this VM's size.
+    /// Caps the cell's cgroup to this VM's size.
     pub async fn limit(&self, limits: &Limits) -> Result<()> {
         let cgroup = self.cgroup();
         tokio::fs::create_dir_all(&cgroup).await?;
@@ -233,7 +233,7 @@ impl Jail {
         Ok(())
     }
 
-    /// Deletes the chroot once the VM's process is gone; the slot keeps its cgroup.
+    /// Deletes the chroot once the VM's process is gone; the cell keeps its cgroup.
     pub async fn remove(&self) {
         if let Some(jail) = self.root.parent() {
             let _ = tokio::fs::remove_dir_all(jail).await;
@@ -248,7 +248,7 @@ impl Jail {
     }
 }
 
-fn slot_cgroup(id: &str) -> PathBuf {
+fn cell_cgroup(id: &str) -> PathBuf {
     Path::new(CGROUP_ROOT).join(CGROUP_PARENT).join(id)
 }
 
@@ -293,28 +293,28 @@ pub(super) async fn kill_vms() -> Result<()> {
     Ok(())
 }
 
-/// Creates the slots' cgroups ahead of their first VM, many at once: each costs the kernel tens
+/// Creates the cells' cgroups ahead of their first VM, many at once: each costs the kernel tens
 /// of milliseconds.
-pub(super) async fn create_slot_cgroups(slots: Vec<u32>, numa_pin: bool) {
+pub(super) async fn create_cell_cgroups(cells: Vec<u32>, numa_pin: bool) {
     use futures_util::StreamExt;
     let nodes = match numa_pin {
         true => numa_nodes().await,
         false => Vec::new(),
     };
     let nodes = &nodes;
-    futures_util::stream::iter(slots)
-        .for_each_concurrent(32, |slot| async move {
-            let cgroup = slot_cgroup(&super::vms::jail_id(slot));
+    futures_util::stream::iter(cells)
+        .for_each_concurrent(32, |cell| async move {
+            let cgroup = cell_cgroup(&super::vms::jail_id(cell));
             let created = async {
                 tokio::fs::create_dir_all(&cgroup).await?;
-                if let Some((node, cpus)) = nodes.get(slot as usize % nodes.len().max(1)) {
+                if let Some((node, cpus)) = nodes.get(cell as usize % nodes.len().max(1)) {
                     tokio::fs::write(cgroup.join("cpuset.cpus"), cpus).await?;
                     tokio::fs::write(cgroup.join("cpuset.mems"), node).await?;
                 }
                 anyhow::Ok(())
             };
             if let Err(error) = created.await {
-                tracing::warn!(error = %format!("{error:#}"), slot, "slot cgroup not created");
+                tracing::warn!(error = %format!("{error:#}"), cell, "cell cgroup not created");
             }
         })
         .await;
@@ -339,6 +339,6 @@ async fn numa_nodes() -> Vec<(String, String)> {
         }
     }
     nodes.sort();
-    tracing::info!(nodes = nodes.len(), "pinning VM slots to NUMA nodes");
+    tracing::info!(nodes = nodes.len(), "pinning VM cells to NUMA nodes");
     nodes
 }

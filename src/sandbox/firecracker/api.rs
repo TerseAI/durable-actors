@@ -1,10 +1,10 @@
-//! What the control plane and a node's agent say to each other.
+//! What the control plane and a node's sandboxd say to each other.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{actor::ActorKey, sandbox::ResourceLimits};
 
-/// Starts a VM for one actor: restored from the template of its size, with the actor's parked
+/// Starts a VM for one actor: restored from its size's snapshot, with the actor's parked
 /// database attached when this node holds one.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

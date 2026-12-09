@@ -1,5 +1,5 @@
 //! PID 1 of a Firecracker guest. It starts the Rust host as a spare, streams the host's logs to the
-//! node over vsock and answers the node's agent on vsock 9000. The VM is snapshotted with the spare
+//! node over vsock and answers the node's sandboxd on vsock 9000. The VM is snapshotted with the spare
 //! parked at its resume gate; each VM restored from the snapshot is resumed with its own clock,
 //! entropy and token. When the host goes idle it exits, and init unmounts the actor's disk and
 //! powers the VM off.
@@ -75,7 +75,7 @@ pub fn run() -> Result<()> {
     while read_state().as_deref() != Some("parked") {
         thread::sleep(Duration::from_millis(5));
     }
-    serve_agent()
+    serve_sandboxd()
 }
 
 /// Without a console the kernel starts init with no standard streams; point them at /dev/null so
@@ -200,14 +200,14 @@ fn reap(host: Pid) {
 }
 
 /// The host is done or failed: unmount the actor's disk so the node can park it, say why in the
-/// exit line the agent reads from the console, and power off.
+/// exit line the sandboxd reads from the console, and power off.
 fn stop(code: i32) -> ! {
     let mut reason = exit_reason(code, oom_killed());
     nix::unistd::sync();
     if umount("/slot").is_ok() {
         reason.push_str(" unmounted");
     }
-    // The serial console may be off in production, so the agent also hears it over vsock.
+    // The serial console may be off in production, so the sandboxd also hears it over vsock.
     let line = format!("FC_EXIT {reason}\n");
     let _ = std::io::stdout().write_all(line.as_bytes());
     let _ = std::io::stdout().flush();
@@ -295,7 +295,7 @@ fn connect_node(port: u32) -> Result<File> {
     Ok(File::from(connection))
 }
 
-fn serve_agent() -> Result<()> {
+fn serve_sandboxd() -> Result<()> {
     let listener = socket(
         AddressFamily::Vsock,
         SockType::Stream,
@@ -348,7 +348,7 @@ fn handle(line: &str) -> Result<Value> {
 
 /// Gives a restored VM its own clock, kernel randomness and source ports, lets the host go with its
 /// token, then mounts the actor's disk while the host connects. Replies once the host is ready, with
-/// the guest's clock so the agent can correct what this request's own delay put behind.
+/// the guest's clock so the sandboxd can correct what this request's own delay put behind.
 fn resume(request: &Value) -> Result<Value> {
     let started = Instant::now();
     let entropy = set_clock_and_entropy(request)?;
@@ -385,7 +385,7 @@ fn prepare(request: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
-/// One file of the code the host installed, for the agent to check and build a snapshot from.
+/// One file of the code the host installed, for the sandboxd to check and build a snapshot from.
 fn read_code(request: &Value) -> Result<Value> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let path = request["path"].as_str().context("path missing")?;
@@ -450,8 +450,8 @@ fn set_clock(request: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Every VM restored from one template would pick its source ports from the same state, so a new
-/// VM in a slot could reuse a connection's address that the slot's previous VM left behind.
+/// Every VM restored from one size snapshot would pick its source ports from the same state, so a new
+/// VM in a cell could reuse a connection's address that the cell's previous VM left behind.
 fn randomize_ports(entropy: &[u8]) -> Result<()> {
     let seed = u16::from_le_bytes([entropy[0], entropy[1]]);
     let low = local_port_floor(seed);
@@ -500,7 +500,7 @@ pub(crate) fn decode_hex(hex: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-/// Mounts the disk the node attached, dropping whatever the kernel cached of the template's.
+/// Mounts the disk the node attached, dropping whatever the kernel cached of the size snapshot's.
 fn mount_slot() -> Result<()> {
     let device = File::open("/dev/vdb")?;
     Errno::result(unsafe { libc::ioctl(device.as_raw_fd(), BLKFLSBUF as _) })

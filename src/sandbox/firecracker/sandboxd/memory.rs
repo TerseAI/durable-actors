@@ -1,4 +1,4 @@
-//! A template's memory file, kept sparse.
+//! A size snapshot's memory file, kept sparse.
 
 use std::{fs::File, io, os::unix::fs::FileExt, path::PathBuf};
 

@@ -1,5 +1,5 @@
-//! The node agent: one per Firecracker node, it runs every VM on the node for the control plane.
-//! VM `n` lives in network namespace `fc<n>`, reached on the agent's pod IP at ports `20000 + 2n`
+//! sandboxd: one per Firecracker node, it runs every VM on the node for the control plane.
+//! VM `n` lives in network namespace `fc<n>`, reached on the sandboxd's pod IP at ports `20000 + 2n`
 //! (host) and `20001 + 2n` (assignment).
 
 use std::{future::Future, sync::Arc};
@@ -17,23 +17,23 @@ use axum::{
 use super::api::{CreateVm, Inventory};
 use crate::sandbox::SpareHandle;
 
-mod code_snapshots;
 mod config;
+mod deployment_snapshots;
 mod disks;
 mod jail;
 mod logs;
 mod memory;
 mod page_faults;
 mod parked;
+mod size_snapshots;
 mod telemetry;
-mod templates;
 mod vms;
 
-use config::AgentConfig;
+use config::SandboxdConfig;
 use vms::{CreateError, Vms};
 
 pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Result<()> {
-    let config = Arc::new(AgentConfig::from_env()?);
+    let config = Arc::new(SandboxdConfig::from_env()?);
     prepare_node(&config).await?;
     let telemetry = telemetry::Telemetry::connect(config.telemetry.as_ref(), &config.node).await?;
     let vms = Vms::new(config.clone(), telemetry);
@@ -41,7 +41,7 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
     tokio::spawn(vms.clone().maintain());
     tokio::spawn(vms.clone().keep_vmms_warm());
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
-    tracing::info!(bind = %config.bind, node = %config.node, "Firecracker agent is ready");
+    tracing::info!(bind = %config.bind, node = %config.node, "sandboxd is ready");
     let routes = Router::new()
         .route("/inventory", get(inventory))
         .route("/vms", post(create))
@@ -54,22 +54,26 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
     Ok(())
 }
 
-/// Readies the node for VMs: KVM, a network namespace per VM slot, the VMs' parent cgroup, and
-/// copies of the images on the local SSD. VMs of an earlier agent outlive it in their cgroups, so
+/// Readies the node for VMs: KVM, a network namespace per VM cell, the VMs' parent cgroup, and
+/// copies of the images on the local SSD. VMs of an earlier sandboxd outlive it in their cgroups, so
 /// they are killed and their jails go.
-async fn prepare_node(config: &AgentConfig) -> Result<()> {
+async fn prepare_node(config: &SandboxdConfig) -> Result<()> {
     ensure!(
         tokio::fs::try_exists("/dev/kvm").await?,
         "/dev/kvm is missing: the node needs nested virtualization or bare metal"
     );
     let status = tokio::process::Command::new(&config.images.netns_script)
-        .arg(config.slots.to_string())
+        .arg(config.cells.to_string())
         .status()
         .await?;
     ensure!(status.success(), "network namespace setup failed");
     jail::enable_cgroups(config.numa_pin).await?;
     jail::kill_vms().await?;
-    for stale in [config.jails(), config.stock(), config.templates()] {
+    for stale in [
+        config.jails(),
+        config.blank_disks(),
+        config.size_snapshots(),
+    ] {
         if tokio::fs::try_exists(&stale).await? {
             tokio::fs::remove_dir_all(&stale).await?;
         }
@@ -78,7 +82,7 @@ async fn prepare_node(config: &AgentConfig) -> Result<()> {
 }
 
 /// Copies the kernel and disk images to the node, read-only, so every VM shares one copy.
-async fn copy_images(config: &AgentConfig) -> Result<()> {
+async fn copy_images(config: &SandboxdConfig) -> Result<()> {
     let local = config.local_images();
     tokio::fs::create_dir_all(&local).await?;
     for (from, name) in [
@@ -102,7 +106,7 @@ async fn copy_images(config: &AgentConfig) -> Result<()> {
 }
 
 async fn authorize(
-    State(config): State<Arc<AgentConfig>>,
+    State(config): State<Arc<SandboxdConfig>>,
     request: Request,
     next: Next,
 ) -> Response {

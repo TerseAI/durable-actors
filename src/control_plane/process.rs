@@ -576,13 +576,13 @@ fn firecracker_config(
     };
     Ok(crate::sandbox::firecracker::FirecrackerConfig {
         namespace: required(get, "DURABLE_ACTORS_FIRECRACKER_NAMESPACE")?,
-        agent_selector: required(get, "DURABLE_ACTORS_FIRECRACKER_AGENT_SELECTOR")?,
-        agent_port: number(
-            get("DURABLE_ACTORS_FIRECRACKER_AGENT_PORT"),
-            "DURABLE_ACTORS_FIRECRACKER_AGENT_PORT",
+        sandboxd_selector: required(get, "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_SELECTOR")?,
+        sandboxd_port: number(
+            get("DURABLE_ACTORS_FIRECRACKER_SANDBOXD_PORT"),
+            "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_PORT",
             7200,
         )? as u16,
-        agent_token: required(get, "DURABLE_ACTORS_FIRECRACKER_AGENT_TOKEN")?,
+        sandboxd_token: required(get, "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN")?,
     })
 }
 
@@ -705,7 +705,7 @@ pub async fn serve_pool_manager(
     Ok(())
 }
 
-/// Ends the lease of an actor whose Firecracker VM stopped. Only a Firecracker agent proves its
+/// Ends the lease of an actor whose Firecracker VM stopped. Only sandboxd proves its
 /// VM's process is gone; a pod missing from the Kubernetes API may still run on a lost node.
 async fn abandoned_leases(
     config: &ControlPlaneProcessConfig,
