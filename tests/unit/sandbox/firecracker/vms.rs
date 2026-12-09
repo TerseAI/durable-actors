@@ -65,6 +65,7 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
         parked_retention: Duration::from_secs(1),
         parked_disk_share: 0.8,
         min_free_disk_share: 0.0,
+        base_bucket: None,
         default_resources: Default::default(),
         images: Images {
             firecracker: "firecracker".into(),
@@ -100,7 +101,8 @@ fn request(name: &str) -> CreateVm {
 
 async fn vms(directory: &std::path::Path) -> Result<Arc<Vms>> {
     let telemetry = Telemetry::connect(None, "node-a").await?;
-    Ok(Vms::new(Arc::new(config(directory)), telemetry))
+    let bases = ParkedBases::connect(None, directory.join("bases")).await?;
+    Ok(Vms::new(Arc::new(config(directory)), telemetry, bases))
 }
 
 fn running(vms: &Arc<Vms>, name: &str) -> Result<()> {

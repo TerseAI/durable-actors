@@ -4,10 +4,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{
-            fs::{OpenOptionsExt, PermissionsExt},
-            process::CommandExt,
-        },
+        unix::fs::{OpenOptionsExt, PermissionsExt},
     },
     path::Path,
     process::{Command, Stdio},
@@ -39,7 +36,6 @@ use nix::{
 use serde_json::{Value, json};
 use vsock::{VMADDR_CID_ANY, VsockListener, VsockStream};
 
-const UID: u32 = 10000;
 const EXECUTOR_UID: u32 = 10001;
 const READY: &str = "/tmp/spare-ready";
 const RESUME: &str = "/tmp/spare-resume";
@@ -126,15 +122,14 @@ fn protect_shared_tmp() -> Result<()> {
 }
 
 fn mount_filesystems() -> Result<()> {
-    let owned = format!("mode=0755,uid={UID},gid={UID}");
     for (source, target, kind, data) in [
         ("proc", "/proc", "proc", None),
         ("sysfs", "/sys", "sysfs", None),
         ("devtmpfs", "/dev", "devtmpfs", None),
         ("cgroup2", CGROUPS, "cgroup2", None),
         ("tmpfs", "/tmp", "tmpfs", Some("mode=1777")),
-        ("tmpfs", "/customer", "tmpfs", Some(owned.as_str())),
-        ("tmpfs", "/run", "tmpfs", Some(owned.as_str())),
+        ("tmpfs", "/customer", "tmpfs", Some("mode=0755")),
+        ("tmpfs", "/run", "tmpfs", Some("mode=0755")),
     ] {
         match mount(Some(source), target, Some(kind), MsFlags::empty(), data) {
             Ok(()) | Err(Errno::EBUSY) => {}
@@ -144,8 +139,6 @@ fn mount_filesystems() -> Result<()> {
     Ok(())
 }
 
-/// The host's user may only move processes into `vm/actor`. Root keeps the limit, so the actor
-/// can't leave the cgroup or raise it.
 fn create_cgroups() -> Result<()> {
     let enable_memory = |cgroup: &str| {
         fs::write(format!("{cgroup}/cgroup.subtree_control"), "+memory")
@@ -156,8 +149,6 @@ fn create_cgroups() -> Result<()> {
         fs::create_dir(cgroup).with_context(|| format!("create {cgroup}"))?;
     }
     enable_memory(VM_CGROUP)?;
-    give(&format!("{VM_CGROUP}/cgroup.procs"), UID)?;
-    give(&format!("{ACTOR_CGROUP}/cgroup.procs"), UID)?;
     fs::write(format!("{ACTOR_CGROUP}/memory.oom.group"), "1").context("group memory kills")?;
     fs::write(format!("{HOST_CGROUP}/cgroup.procs"), "0").context("join the host cgroup")
 }
@@ -224,15 +215,15 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
         environment.push(("DURABLE_ACTORS_CODE_CACHE_URL", cache.as_str()));
     }
     let (output, input) = std::io::pipe()?;
-    let mut host = Command::new(std::env::current_exe()?);
-    host.env_clear()
+    let host = Command::new(std::env::current_exe()?)
+        .env_clear()
         .envs(environment)
         .current_dir("/tmp/home")
         .stdin(Stdio::null())
         .stdout(input.try_clone()?)
-        .stderr(input);
-    crate::host::executor_user::run_host_as(&mut host, UID);
-    let host = host.spawn().context("start the host")?;
+        .stderr(input)
+        .spawn()
+        .context("start the host")?;
     Ok((output, Pid::from_raw(i32::try_from(host.id())?)))
 }
 
@@ -607,8 +598,6 @@ fn mount_slot() -> Result<()> {
     )
     .context("mount /slot")?;
     fs::create_dir_all("/slot/active")?;
-    give("/slot/active", UID)?;
-    give("/slot", UID)?;
     fs::set_permissions("/slot", fs::Permissions::from_mode(0o700)).context("close /slot")
 }
 
@@ -667,14 +656,13 @@ fn read_state() -> Option<String> {
 /// Only the host may read what goes to it, and the executor writes `/tmp` too.
 fn hand_to_host(path: &str, contents: &[u8]) -> Result<()> {
     let pending = format!("{path}.pending");
-    let mut file = File::options()
+    File::options()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&pending)
-        .with_context(|| format!("create {pending}"))?;
-    file.write_all(contents)?;
-    std::os::unix::fs::fchown(&file, Some(UID), Some(UID))?;
+        .with_context(|| format!("create {pending}"))?
+        .write_all(contents)?;
     fs::rename(&pending, path).with_context(|| format!("place {path}"))
 }
 

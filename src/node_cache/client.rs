@@ -206,28 +206,13 @@ impl NodeCacheClient {
         snapshot: &SnapshotRef,
         txid: u64,
         base: bool,
-        storage: Option<SlotStorage>,
-        base_budget: Duration,
     ) -> Result<SlotFile> {
         let request = SlotPark {
             snapshot: snapshot.clone(),
             txid,
             base,
-            storage,
-            base_budget_ms: Some(base_budget.as_millis() as u64),
         };
-        Ok(self
-            .connection
-            .unhurried
-            .post(self.connection.url.join("slot/park")?)
-            .header(AUTHORIZATION, self.authorization.header()?)
-            .timeout(READ_TIMEOUT + base_budget)
-            .json(&request)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        self.slot_call("park", &request).await
     }
 
     /// Asks the node to start downloading the actor's newest base into this host's slot.

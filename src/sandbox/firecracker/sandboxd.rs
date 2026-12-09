@@ -16,6 +16,7 @@ use super::{
 };
 use crate::sandbox::SpareHandle;
 
+mod bases;
 mod code_disk;
 mod config;
 mod deployment_snapshots;
@@ -39,7 +40,9 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
     )));
     prepare_node(&config).await?;
     let telemetry = telemetry::Telemetry::connect(config.telemetry.as_ref(), &config.node).await?;
-    let vms = Vms::new(config.clone(), telemetry);
+    let bases =
+        bases::ParkedBases::connect(config.base_bucket.as_deref(), config.base_staging()).await?;
+    let vms = Vms::new(config.clone(), telemetry, bases);
     vms.prepare().await?;
     tokio::spawn(vms.clone().maintain());
     tokio::spawn(vms.clone().keep_vmms_warm());
@@ -80,6 +83,7 @@ async fn prepare_node(config: &SandboxdConfig) -> Result<()> {
     for stale in [
         config.jails(),
         config.blank_disks(),
+        config.base_staging(),
         config.size_snapshots(),
     ] {
         if tokio::fs::try_exists(&stale).await? {

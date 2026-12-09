@@ -24,6 +24,8 @@ pub(super) struct SandboxdConfig {
     pub parked_disk_share: f64,
     /// No VM starts while less of the disk is free: running VMs' disks fill only as they write.
     pub min_free_disk_share: f64,
+    /// The archive bucket bases are uploaded to from parked disks; none uploads no base.
+    pub base_bucket: Option<String>,
     pub default_resources: ResourceLimits,
     pub images: Images,
     pub guest: GuestSettings,
@@ -80,6 +82,7 @@ impl SandboxdConfig {
             ),
             parked_disk_share: or("SANDBOXD_PARKED_DISK_SHARE", "0.8").parse()?,
             min_free_disk_share: or("SANDBOXD_MIN_FREE_DISK_SHARE", "0.1").parse()?,
+            base_bucket: std::env::var("SANDBOXD_BASE_BUCKET").ok(),
             default_resources: match std::env::var("SANDBOXD_DEFAULT_RESOURCES") {
                 Ok(json) => serde_json::from_str(&json)
                     .context("SANDBOXD_DEFAULT_RESOURCES must be resource limits JSON")?,
@@ -124,6 +127,10 @@ impl SandboxdConfig {
 
     pub fn local_images(&self) -> PathBuf {
         self.directory.join("images")
+    }
+
+    pub fn base_staging(&self) -> PathBuf {
+        self.directory.join("bases")
     }
 
     pub fn blank_disks(&self) -> PathBuf {

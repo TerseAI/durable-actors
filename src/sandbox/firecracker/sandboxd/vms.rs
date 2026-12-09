@@ -18,6 +18,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use super::{
+    bases::ParkedBases,
     code_disk,
     config::SandboxdConfig,
     deployment_snapshots::{self, Code, DeploymentSnapshots},
@@ -63,6 +64,7 @@ pub(super) struct Vms {
     parked: ParkedDatabases,
     disks: Arc<BlankDisks>,
     scratch: Arc<BlankDisks>,
+    bases: ParkedBases,
     restores: Semaphore,
     telemetry: Telemetry,
     state: Mutex<State>,
@@ -127,7 +129,7 @@ pub(super) enum Exit {
 }
 
 impl Vms {
-    pub fn new(config: Arc<SandboxdConfig>, telemetry: Telemetry) -> Arc<Self> {
+    pub fn new(config: Arc<SandboxdConfig>, telemetry: Telemetry, bases: ParkedBases) -> Arc<Self> {
         let blank = |image: &str| {
             let image = config.local_images().join(image);
             BlankDisks::new(image, config.blank_disks(), config.standby_vmms)
@@ -145,6 +147,7 @@ impl Vms {
             ),
             disks,
             scratch,
+            bases,
             restores: Semaphore::new(config.restore_concurrency.max(1)),
             telemetry,
             state: Mutex::new(State {
@@ -755,7 +758,14 @@ impl Vms {
                 !self.superseded(sandbox, &vm.actor),
                 "a newer VM of the actor started"
             );
-            self.parked.park(&vm.actor, &vm.jail.path("slot.img")).await
+            let parked = self
+                .parked
+                .park(&vm.actor, &vm.jail.path("slot.img"))
+                .await?;
+            if let Some(disk) = parked {
+                self.bases.upload(&vm.actor, disk).await;
+            }
+            Ok(())
         })
         .await
     }

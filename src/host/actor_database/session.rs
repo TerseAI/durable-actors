@@ -340,10 +340,7 @@ impl DatabaseSession {
     /// committed at, so the actor's next host on this node reopens it instead of rebuilding it,
     /// and the node uploads it when a base is due. Nothing is parked or uploaded with a commit
     /// still pending.
-    pub(super) async fn park(
-        &mut self,
-        base_budget: std::time::Duration,
-    ) -> Result<Option<SlotFile>> {
+    pub(super) async fn park(&mut self) -> Result<Option<SlotFile>> {
         let Some(cached) = &self.cached_state else {
             return Ok(None);
         };
@@ -370,9 +367,7 @@ impl DatabaseSession {
             "database has changes its history lacks; leaving it to kubelet"
         );
         sqlite.close().await?;
-        let base = self.storage.base_due();
-        let storage = self.storage.slot_storage().filter(|_| base);
-        slot.park_slot(&snapshot, synced, base, storage, base_budget)
+        slot.park_slot(&snapshot, synced, self.storage.base_due())
             .await
             .map(Some)
     }
@@ -499,13 +494,28 @@ impl DatabaseSession {
         resume: bool,
         (slot, parked): (Option<PathBuf>, Option<SlotFile>),
     ) -> Result<(SqliteCapture, &'static str)> {
-        let full_snapshots = self.storage.full_snapshots();
         let txid = loaded.snapshot.sqlite.txid;
         if let (Some(path), Some(file)) = (&slot, &parked)
             && let Some(capture) = self.reopen(path, file, txid, resume).await
         {
             return Ok((capture, "slot"));
         }
+        let restored = self.restore_sqlite(loaded, resume, slot.clone()).await;
+        // The node refuses to check out a slot whose database directory exists.
+        if restored.is_err()
+            && let Some(path) = slot
+        {
+            let _ = tokio::fs::remove_dir(path).await;
+        }
+        restored
+    }
+
+    async fn restore_sqlite(
+        &self,
+        loaded: &VerifiedSnapshot,
+        resume: bool,
+        slot: Option<PathBuf>,
+    ) -> Result<(SqliteCapture, &'static str)> {
         if let Some(storage) = self.storage.slot_storage() {
             return self.restore_in_slot(storage, loaded, resume, slot).await;
         }
@@ -515,7 +525,7 @@ impl DatabaseSession {
             self.replication.clone(),
             restored.sqlite.files,
             restored.sqlite.txid,
-            full_snapshots,
+            self.storage.full_snapshots(),
             resume,
         )
         .await?;

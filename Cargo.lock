@@ -438,15 +438,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "caps"
-version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd1ddba47aba30b6a889298ad0109c3b8dcb0e8fc993b459daa7067d46f865e0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "cbc"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1111,13 +1102,13 @@ dependencies = [
  "backon",
  "base64 0.22.1",
  "bytes",
- "caps",
  "chrono",
  "clap",
  "clickhouse",
  "command-fds",
  "crc32c",
  "deadpool-postgres",
+ "ext4-view",
  "futures-util",
  "google-cloud-auth",
  "google-cloud-gax",
@@ -1255,6 +1246,16 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
  "pin-project-lite",
+]
+
+[[package]]
+name = "ext4-view"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ecf6379b7cfeace5e109ccc51955afc05f5f7f2466ae0cf2697bda46afd01e6"
+dependencies = [
+ "bitflags 2.13.1",
+ "crc",
 ]
 
 [[package]]

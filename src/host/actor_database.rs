@@ -72,9 +72,6 @@ pub(crate) trait ActorStorage: Send + Sync {
     }
 }
 
-/// What a park keeps of its budget to move the database; the rest may go to uploading a base.
-const PARK_MOVE: std::time::Duration = std::time::Duration::from_secs(2);
-
 #[derive(Clone, Debug)]
 pub(crate) struct ActorActivation {
     pub owner_epoch: u64,
@@ -235,8 +232,7 @@ impl HostDatabase {
         let started = std::time::Instant::now();
         let parked = tokio::time::timeout(budget, async {
             let (reply, parked) = oneshot::channel();
-            let base_budget = budget.saturating_sub(PARK_MOVE);
-            self.send(Command::Park { base_budget, reply }).await?;
+            self.send(Command::Park { reply }).await?;
             parked
                 .await
                 .context("database service stopped while parking")?
@@ -441,7 +437,6 @@ enum Command {
         reply: oneshot::Sender<()>,
     },
     Park {
-        base_budget: std::time::Duration,
         reply: oneshot::Sender<Result<Option<crate::node_cache::SlotFile>>>,
     },
     DatabaseSize {
@@ -519,8 +514,8 @@ impl DatabaseService {
                 self.session.reset();
                 let _ = reply.send(());
             }
-            Command::Park { base_budget, reply } => {
-                let _ = reply.send(self.session.park(base_budget).await);
+            Command::Park { reply } => {
+                let _ = reply.send(self.session.park().await);
             }
             Command::DatabaseSize { reply } => {
                 let _ = reply.send(self.session.database_bytes().await);

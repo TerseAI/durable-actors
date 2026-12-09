@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bases::{BaseUploads, Stage},
-    restores::SlotStorage,
     store::{DiskStore, PARKED},
 };
 use crate::{actor::ActorKey, control_plane::ActorPrincipal, storage::SnapshotRef};
@@ -46,10 +45,6 @@ pub(crate) struct SlotPark {
     /// Whether the node should also upload the parked database as the actor's base.
     #[serde(default)]
     pub base: bool,
-    #[serde(default)]
-    pub storage: Option<SlotStorage>,
-    #[serde(default)]
-    pub base_budget_ms: Option<u64>,
 }
 
 /// The actor a parked database belongs to and the committed snapshot and transaction it was
@@ -59,6 +54,36 @@ struct CleanRecord {
     actor: String,
     snapshot: SnapshotRef,
     txid: u64,
+    /// Due as a base: a VM's cache leaves its upload to sandboxd, from the parked disk.
+    #[serde(default)]
+    base: bool,
+}
+
+/// A base the host in a VM marked due when it parked, read from the VM's disk. The guest wrote the
+/// record, so it must name `actor`.
+pub(crate) fn due_base(
+    actor: &ActorKey,
+    read: impl Fn(&str) -> Result<Option<Vec<u8>>>,
+) -> Result<Option<(String, SnapshotRef, u64)>> {
+    let parked = format!(
+        "/{}/{PARKED}/{}",
+        super::GUEST_CACHE,
+        super::actor_digest(actor)
+    );
+    let Some(record) = read(&format!("{parked}/{RECORD}"))? else {
+        return Ok(None);
+    };
+    let record: CleanRecord = serde_json::from_slice(&record)?;
+    if !record.base {
+        return Ok(None);
+    }
+    ensure!(
+        record.actor == actor_name(actor)
+            && crate::storage_paths::actor_from_snapshot(&record.snapshot.object)? == *actor,
+        "the parked record names another actor"
+    );
+    let database = format!("{parked}/{DATABASE}/{DATABASE_FILE}");
+    Ok(Some((database, record.snapshot, record.txid)))
 }
 
 /// Moves actor databases between hosts' slots and parked directories (`actors/<actor>/db`) by
@@ -139,14 +164,14 @@ impl SqliteSlots {
         }
     }
 
-    pub async fn park(&self, actor: &ActorKey, slot: &str, request: SlotPark) -> Result<SlotFile> {
-        let SlotPark {
-            snapshot,
-            txid,
-            base,
-            storage,
-            base_budget_ms,
-        } = request;
+    pub async fn park(
+        &self,
+        actor: &ActorKey,
+        slot: &str,
+        snapshot: SnapshotRef,
+        txid: u64,
+        base: bool,
+    ) -> Result<SlotFile> {
         ensure!(
             crate::storage_paths::actor_from_snapshot(&snapshot.object)? == *actor,
             "snapshot belongs to another actor"
@@ -158,22 +183,14 @@ impl SqliteSlots {
             actor: actor_name(actor),
             snapshot: snapshot.clone(),
             txid,
+            base,
         };
         let _moving = self.moving(actor, false).await;
         self.store.forget(&key).await;
         let file = blocking(move || park(&source, &parked, &record)).await?;
         self.store.track(&key, file.bytes).await;
-        if base {
-            self.uploads
-                .start(
-                    actor,
-                    database,
-                    snapshot,
-                    txid,
-                    storage,
-                    base_budget_ms.map(std::time::Duration::from_millis),
-                )
-                .await;
+        if base && !matches!(self.layout, Some(SlotLayout::Guest(_))) {
+            self.uploads.start(actor, database, snapshot, txid).await;
         }
         Ok(file)
     }
@@ -245,7 +262,7 @@ fn check_out(
     snapshot: Option<&SnapshotRef>,
 ) -> Result<Option<SlotFile>> {
     ensure_directory(target.parent().context("slot database has no slot")?)?;
-    ensure!(!occupied(target)?, "slot already holds a database");
+    ensure!(!present(target)?, "slot already holds a database");
     let clean = read_record(parked)
         .filter(|record| record.actor == actor && Some(&record.snapshot) == snapshot);
     // Described before the move: once in the slot, the host controls what its path names.
@@ -260,15 +277,6 @@ fn check_out(
         std::fs::remove_dir_all(parked)?;
     }
     Ok(None)
-}
-
-/// A failed restore leaves the database directory empty; it goes, so a retry starts afresh.
-fn occupied(target: &Path) -> Result<bool> {
-    match std::fs::remove_dir(target) {
-        Ok(()) => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => present(target),
-    }
 }
 
 /// A database an earlier VM's host left in the slot unparked has no record, so nothing may open it.

@@ -73,7 +73,7 @@ impl BlankDisks {
 /// A database disk holds a 10 GB database beside its downloads and an export. Nothing on a scratch
 /// disk outlives its VM, so it has no journal.
 pub(super) async fn format_images(directory: &Path) -> Result<()> {
-    let slot = "root_owner=10000:10000,lazy_itable_init=0,lazy_journal_init=1";
+    let slot = "lazy_itable_init=0,lazy_journal_init=1";
     format(
         &directory.join(SLOT_IMAGE),
         24 << 30,

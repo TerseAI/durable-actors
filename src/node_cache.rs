@@ -11,9 +11,10 @@ mod server;
 mod slots;
 mod store;
 
+pub(crate) use bases::BaseUploads;
 pub(crate) use client::{NodeCacheClient, NodeCacheConnection};
 pub(crate) use restores::{SlotRestored, SlotStorage};
-pub(crate) use slots::SlotFile;
+pub(crate) use slots::{SlotFile, due_base};
 
 const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 /// tokio reads a file through one thread-pool hop per chunk, which at `ReaderStream`'s 4 KiB
@@ -121,13 +122,13 @@ pub(crate) async fn serve_guest_slot(
     root: PathBuf,
     control_plane_url: Option<String>,
 ) -> Result<GuestSlotKeys> {
-    let directory = root.join("cache");
+    let directory = root.join(GUEST_CACHE);
     let store = Arc::new(
         store::DiskStore::open(directory.clone(), LOCAL_CAPACITY_BYTES, DEFAULT_MAX_ENTRIES)
             .await?,
     );
     let layout = Some(slots::SlotLayout::Guest(root.join("active")));
-    let uploads = bases::BaseUploads::with_host(store.staging().join("bases"));
+    let uploads = bases::BaseUploads::new(None, store.staging().join("bases"));
     let slots =
         Arc::new(slots::SqliteSlots::open(directory, layout, store.clone(), uploads).await?);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 7103)).await?;
@@ -215,7 +216,9 @@ fn verifier_config(get: &mut impl FnMut(&str) -> Option<String>) -> Result<keys:
 }
 
 /// Actor state is keyed by a digest of the actor, so paths never carry customer names.
-fn actor_digest(actor: &crate::actor::ActorKey) -> String {
+const GUEST_CACHE: &str = "cache";
+
+pub(crate) fn actor_digest(actor: &crate::actor::ActorKey) -> String {
     use aws_lc_rs::digest::{SHA256, digest};
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     URL_SAFE_NO_PAD.encode(digest(&SHA256, actor.storage_key().as_str().as_bytes()).as_ref())

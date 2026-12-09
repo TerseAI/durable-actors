@@ -239,7 +239,6 @@ async fn configure(jail: &Jail, size: VmSize, huge_pages: bool, boot_args: &str)
     Ok(())
 }
 
-/// Each disk a VM writes has buckets of its own.
 fn disk_drive(id: &str, path: &str) -> Value {
     json!({
         "drive_id": id,

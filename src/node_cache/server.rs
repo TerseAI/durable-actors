@@ -151,7 +151,17 @@ async fn park(
     };
     let started = Instant::now();
     cache.cancel_prepared(&slot).await;
-    match cache.slots.park(&host.actor, &slot, request).await {
+    match cache
+        .slots
+        .park(
+            &host.actor,
+            &slot,
+            request.snapshot,
+            request.txid,
+            request.base,
+        )
+        .await
+    {
         Ok(file) => {
             tracing::info!(
                 event = "sqlite_slot_park",
