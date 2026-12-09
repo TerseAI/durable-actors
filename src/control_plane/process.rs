@@ -602,6 +602,7 @@ fn firecracker_config(
         )? as u16,
         sandboxd_token_file: required(get, "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN_FILE")?
             .into(),
+        snapshot_bucket: get("DURABLE_ACTORS_FIRECRACKER_SNAPSHOT_BUCKET"),
     })
 }
 
@@ -737,15 +738,26 @@ pub async fn serve_pool_manager(
         .context("bind durable-actors pool manager")?;
     let housekeeping = tokio::spawn(pool.run(registry.clone(), stop.clone()));
     if let SandboxBackend::Firecracker(firecracker) = &config.sandbox_provider.backend {
-        // Deployment snapshots are built with the project's secrets.
-        let (secrets, _) =
-            customer_secrets(&config.secrets, &config.secret_key_file, &database, None).await?;
+        let shared = match &firecracker.snapshot_bucket {
+            Some(bucket) => {
+                let (secrets, _) =
+                    customer_secrets(&config.secrets, &config.secret_key_file, &database, None)
+                        .await?;
+                let bucket = Arc::new(crate::bucket::GcsBucket::new(bucket).await?);
+                Some(
+                    crate::sandbox::firecracker::shared_snapshots::SharedSnapshots::new(
+                        bucket, secrets,
+                    ),
+                )
+            }
+            None => None,
+        };
         tokio::spawn(crate::sandbox::firecracker::sizes::run(
             firecracker.clone(),
             sandboxd_credentials(firecracker),
             registry,
             config.sandbox_provider.default_resources.clone(),
-            secrets,
+            shared,
             stop.clone(),
         ));
         tokio::spawn(crate::sandbox::firecracker::capacity::run(

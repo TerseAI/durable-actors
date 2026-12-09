@@ -11,7 +11,7 @@ use axum::{
 };
 
 use super::{
-    api::{BuildSnapshot, CreateVm, Inventory, PrepareSizes, WantedSnapshot},
+    api::{BuildSnapshot, CreateVm, Inventory, PrepareSizes},
     caller_identity::{Cached, Verifier, kubernetes::TokenReviews},
 };
 use crate::sandbox::SpareHandle;
@@ -61,7 +61,6 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/drain", post(drain))
         .route("/size_snapshots", post(prepare_sizes))
         .route("/deployment_snapshots", post(build_snapshot))
-        .route("/deployment_snapshots/reconcile", post(reconcile_snapshots))
         .layer(middleware::from_fn_with_state(verifier, authorize))
         .with_state(vms.clone());
     axum::serve(listener, routes)
@@ -227,16 +226,6 @@ async fn build_snapshot(
 ) -> StatusCode {
     vms.build_deployment_snapshot(request);
     StatusCode::ACCEPTED
-}
-
-async fn reconcile_snapshots(
-    State(vms): State<Arc<Vms>>,
-    Json(wanted): Json<Vec<WantedSnapshot>>,
-) -> Result<Json<Vec<usize>>, (StatusCode, String)> {
-    vms.reconcile(wanted)
-        .await
-        .map(Json)
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))
 }
 
 /// VM names become jail directories and cgroups, so they stay plain.

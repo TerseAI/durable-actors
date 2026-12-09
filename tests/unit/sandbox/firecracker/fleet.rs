@@ -68,31 +68,6 @@ fn full_daemons_are_skipped_and_the_emptiest_leads() {
     );
 }
 
-#[test]
-fn a_vm_request_carries_a_projects_secrets_and_does_not_show_their_values() -> Result<()> {
-    let mut request = CreateVm {
-        name: "do-actor-one".into(),
-        actor: crate::actor::ActorKey {
-            project_id: "project".into(),
-            actor_name: "Counter".into(),
-            actor_id: "one".into(),
-        },
-        resources: Default::default(),
-        reserve_cpu: false,
-        code: None,
-        secrets: Default::default(),
-        secret_refs: Vec::new(),
-    };
-    assert!(serde_json::to_value(&request)?.get("secrets").is_none());
-
-    request.secrets = serde_json::from_value(serde_json::json!({"API_KEY": "secret-value"}))?;
-
-    let sent = serde_json::to_value(&request)?;
-    assert_eq!(sent["secrets"]["API_KEY"], "secret-value");
-    assert!(!format!("{request:?}").contains("secret-value"));
-    Ok(())
-}
-
 fn vm(sandboxd: &str, name: &str) -> SpareHandle {
     SpareHandle {
         node: String::new(),

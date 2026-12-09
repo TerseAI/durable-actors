@@ -598,7 +598,7 @@ fn await_state(states: &[&str], timeout: Duration) -> Result<String> {
             return Ok(state);
         }
         if let Some(reason) = state.strip_prefix("failed: ") {
-            bail!("the host failed: {reason}");
+            bail!("{}: {reason}", super::api::HOST_FAILED);
         }
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             bail!("the host did not reach {states:?}");

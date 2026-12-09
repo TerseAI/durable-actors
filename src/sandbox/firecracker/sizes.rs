@@ -8,12 +8,12 @@ use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    FirecrackerConfig, Fleet, api::PrepareSizes, caller_identity::Credentials, shared_snapshots,
-    size::VmSize,
+    FirecrackerConfig, Fleet, api::PrepareSizes, caller_identity::Credentials,
+    shared_snapshots::SharedSnapshots, size::VmSize,
 };
 use crate::{
     control_plane::admin::{AdminRegistry, HostLaunchSpec},
-    sandbox::{ResourceLimits, secrets::SecretResolver},
+    sandbox::ResourceLimits,
 };
 
 const MAX_SIZES: usize = 32;
@@ -24,7 +24,7 @@ pub(crate) async fn run(
     credentials: Arc<dyn Credentials>,
     registry: Arc<dyn AdminRegistry>,
     defaults: ResourceLimits,
-    secrets: Arc<dyn SecretResolver>,
+    shared: Option<SharedSnapshots>,
     stop: CancellationToken,
 ) {
     let fleet = match Fleet::new(config, credentials).await {
@@ -49,8 +49,9 @@ pub(crate) async fn run(
         if let Err(error) = prepare(&fleet, &deployments, &defaults).await {
             tracing::warn!(error = %format!("{error:#}"), "Firecracker sizes not prepared");
         }
-        let shared = shared_snapshots::reconcile(&fleet, &deployments, &defaults, secrets.as_ref());
-        if let Err(error) = shared.await {
+        if let Some(shared) = &shared
+            && let Err(error) = shared.reconcile(&fleet, &deployments, &defaults).await
+        {
             tracing::warn!(error = %format!("{error:#}"), "deployment snapshots not reconciled");
         }
     }

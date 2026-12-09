@@ -7,8 +7,6 @@ use std::{
 };
 
 use anyhow::Result;
-use aws_lc_rs::digest::{SHA256, digest};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::json;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -20,7 +18,10 @@ use super::{
         Linked, SNAPSHOT_CELL, SizeSnapshot, SizeSnapshots, link_images, publish_snapshot,
     },
 };
-use crate::sandbox::{firecracker::size::VmSize, secrets::CustomerSecrets};
+use crate::sandbox::{
+    firecracker::{api::HOST_FAILED, size::VmSize},
+    secrets::CustomerSecrets,
+};
 
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 const BUDGET_BYTES: u64 = 20 << 30;
@@ -35,12 +36,6 @@ pub(super) struct DeploymentSnapshots {
 struct Kept {
     used: Instant,
     bytes: u64,
-}
-
-/// The secret store's revision names the secret values without revealing them.
-pub(super) fn key(project_id: &str, bundle_key: &str, secret_refs: &[String]) -> String {
-    let named = format!("{project_id}\0{bundle_key}\0{}", secret_refs.join("\0"));
-    URL_SAFE_NO_PAD.encode(digest(&SHA256, named.as_bytes()))
 }
 
 impl DeploymentSnapshots {
@@ -87,11 +82,27 @@ impl DeploymentSnapshots {
     }
 
     pub async fn keep(&self, size: VmSize, key: &str, staging: &Path) -> Result<()> {
-        let directory = self.directory(size, key);
-        if self.holds(size, key) {
-            let _ = tokio::fs::remove_dir_all(staging).await;
-            return Ok(());
+        let kept = match self.holds(size, key) {
+            true => Ok(()),
+            false => self.move_in(size, key, staging).await,
+        };
+        let _ = tokio::fs::remove_dir_all(staging).await;
+        kept
+    }
+
+    pub async fn discard(&self, size: VmSize, key: &str) {
+        let removed = self
+            .snapshots
+            .lock()
+            .unwrap()
+            .remove(&(size, key.to_owned()));
+        if removed.is_some() {
+            let _ = tokio::fs::remove_dir_all(self.directory(size, key)).await;
         }
+    }
+
+    async fn move_in(&self, size: VmSize, key: &str, staging: &Path) -> Result<()> {
+        let directory = self.directory(size, key);
         tokio::fs::create_dir_all(directory.parent().expect("a snapshot has a size")).await?;
         tokio::fs::rename(staging, &directory).await?;
         let bytes = tokio::task::spawn_blocking({
@@ -167,7 +178,8 @@ pub(super) async fn create_private(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The deployment's code failed to import or drew randomness as it did.
+/// Only the host's own report that the import failed or drew randomness; a timeout, a lost
+/// connection or a node failure is retried.
 #[derive(Debug)]
 pub(super) struct Unsnapshottable;
 
@@ -233,7 +245,10 @@ async fn restore_and_snapshot(
         "await_s": PREPARE_TIMEOUT.as_secs_f64(),
     }))
     .await
-    .map_err(|error| error.context(Unsnapshottable))?;
+    .map_err(|error| match format!("{error:#}").contains(HOST_FAILED) {
+        true => error.context(Unsnapshottable),
+        false => error,
+    })?;
     jail.api("PATCH", "/vm", json!({"state": "Paused"})).await?;
     jail.api(
         "PUT",

@@ -1,10 +1,8 @@
-//! Deployment snapshots are built once and shared through a bucket only sandboxd may read: their
-//! memory holds the project's secrets.
+//! Only sandboxd may read this bucket: snapshot memory holds secrets.
 
 use std::{
-    collections::HashSet,
-    fs::File,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    ffi::OsStr,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -19,12 +17,13 @@ use crate::{
     bucket::{Bucket, GcsBucket},
     bundle::ActorBundle,
     payload::{Payload, encode},
-    sandbox::firecracker::size::VmSize,
+    sandbox::firecracker::{
+        shared_snapshots::{MANIFEST, prefix},
+        size::VmSize,
+    },
 };
 
 const FILES: [&str; 3] = ["vmstate", "memory", code_disk::NAME];
-const MANIFEST: &str = "manifest.json";
-const CHUNK: usize = 1 << 20;
 
 pub(super) struct SnapshotStore {
     bucket: Arc<dyn Bucket>,
@@ -32,21 +31,10 @@ pub(super) struct SnapshotStore {
     code: Option<google_cloud_storage::client::Storage>,
 }
 
+/// No build means the deployment's code cannot be snapshotted.
 #[derive(Serialize, Deserialize)]
 struct Manifest {
-    #[serde(default)]
-    build: String,
-    #[serde(default)]
-    files: Vec<Stored>,
-    #[serde(default)]
-    unsnapshottable: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Stored {
-    name: String,
-    sha256: String,
-    bytes: u64,
+    build: Option<String>,
 }
 
 impl SnapshotStore {
@@ -69,132 +57,104 @@ impl SnapshotStore {
         }
     }
 
+    pub fn runtime(&self) -> &str {
+        &self.runtime
+    }
+
     pub async fn install_code(&self, bundle: &ActorBundle, root: &Path) -> Result<()> {
         let storage = self.code.as_ref().context("no storage to read code from")?;
         bundle.install(root, storage, None).await?;
         Ok(())
     }
 
-    pub fn prefix(&self, size: VmSize, key: &str) -> String {
-        format!("{}/{}/{key}/", self.runtime, size.key())
-    }
-
     pub async fn has(&self, size: VmSize, key: &str) -> Result<bool> {
-        let manifest = format!("{}{MANIFEST}", self.prefix(size, key));
-        Ok(self.bucket.get(&manifest).await?.is_some())
+        Ok(self.manifest(size, key).await?.is_some())
     }
 
     pub async fn upload(&self, size: VmSize, key: &str, directory: &Path) -> Result<()> {
-        let prefix = self.prefix(size, key);
+        let snapshot = prefix(&self.runtime, size, key);
         let build = uuid::Uuid::new_v4().simple().to_string();
-        let mut files = Vec::new();
         for name in FILES {
             let compressed = directory.join(format!("{name}.zst"));
-            let (from, to) = (directory.join(name), compressed.clone());
-            let (sha256, bytes) =
-                tokio::task::spawn_blocking(move || compress(&from, &to)).await??;
-            let payload = Payload::from_file(Arc::new(File::open(&compressed)?), bytes as usize);
-            let object = format!("{prefix}{build}/{name}.zst");
+            zstd([
+                directory.join(name).as_os_str(),
+                "-o".as_ref(),
+                compressed.as_os_str(),
+            ])
+            .await?;
+            let file = std::fs::File::open(&compressed)?;
+            let length = usize::try_from(file.metadata()?.len())?;
+            let object = format!("{snapshot}{build}/{name}.zst");
+            let payload = Payload::from_file(Arc::new(file), length);
             ensure!(
                 self.bucket.compare_and_swap(&object, None, payload).await?,
                 "{object} exists"
             );
             tokio::fs::remove_file(&compressed).await?;
-            let name = name.to_owned();
-            files.push(Stored {
-                name,
-                sha256,
-                bytes,
-            });
         }
-        self.publish(
-            &prefix,
-            &Manifest {
-                build,
-                files,
-                unsnapshottable: false,
-            },
-        )
-        .await
+        self.publish(&snapshot, Some(build)).await
     }
 
     pub async fn mark_unsnapshottable(&self, size: VmSize, key: &str) -> Result<()> {
-        let manifest = Manifest {
-            build: String::new(),
-            files: Vec::new(),
-            unsnapshottable: true,
-        };
-        self.publish(&self.prefix(size, key), &manifest).await
+        self.publish(&prefix(&self.runtime, size, key), None).await
     }
 
     /// A manifest another build published first stays: both describe the same snapshot.
-    async fn publish(&self, prefix: &str, manifest: &Manifest) -> Result<()> {
-        let manifest_key = format!("{prefix}{MANIFEST}");
-        self.bucket
-            .compare_and_swap(&manifest_key, None, encode(manifest)?)
-            .await?;
+    async fn publish(&self, snapshot: &str, build: Option<String>) -> Result<()> {
+        let manifest = encode(&Manifest { build })?;
+        let key = format!("{snapshot}{MANIFEST}");
+        self.bucket.compare_and_swap(&key, None, manifest).await?;
         Ok(())
     }
 
     pub async fn download(&self, size: VmSize, key: &str, into: &Path) -> Result<bool> {
-        let prefix = self.prefix(size, key);
-        let Some(object) = self.bucket.get(&format!("{prefix}{MANIFEST}")).await? else {
+        let Some(Manifest { build: Some(build) }) = self.manifest(size, key).await? else {
             return Ok(false);
         };
-        let manifest: Manifest = serde_json::from_slice(&object.bytes.to_bytes()?)?;
-        if manifest.unsnapshottable {
-            return Ok(false);
-        }
-        let mut names: Vec<&str> = manifest
-            .files
-            .iter()
-            .map(|file| file.name.as_str())
-            .collect();
-        names.sort_unstable();
-        let mut expected = FILES;
-        expected.sort_unstable();
-        ensure!(
-            names == expected,
-            "the snapshot's manifest lists other files"
-        );
-        for file in manifest.files {
-            let compressed = into.join(format!("{}.zst", file.name));
-            let object = format!("{prefix}{}/{}.zst", manifest.build, file.name);
+        let snapshot = prefix(&self.runtime, size, key);
+        for name in FILES {
+            let compressed = into.join(format!("{name}.zst"));
+            let object = format!("{snapshot}{build}/{name}.zst");
             self.bucket
                 .download_to(&object, &compressed)
                 .await?
                 .with_context(|| format!("{object} is missing"))?;
-            let to = into.join(&file.name);
-            tokio::task::spawn_blocking(move || decompress(&compressed, &to, &file)).await??;
+            let to = into.join(name);
+            zstd([
+                "-d".as_ref(),
+                "--rm".as_ref(),
+                compressed.as_os_str(),
+                "-o".as_ref(),
+                to.as_os_str(),
+            ])
+            .await?;
         }
         Ok(true)
     }
 
-    pub async fn retain(&self, wanted: &HashSet<String>) -> Result<HashSet<String>> {
-        let objects = self.bucket.list(&format!("{}/", self.runtime)).await?;
-        let mut present = HashSet::new();
-        for object in &objects {
-            let Some(prefix) = snapshot_prefix(object) else {
-                continue;
-            };
-            if !wanted.contains(prefix) {
-                self.bucket.delete(object).await?;
-            } else if object.ends_with(MANIFEST) {
-                present.insert(prefix.to_owned());
-            }
+    async fn manifest(&self, size: VmSize, key: &str) -> Result<Option<Manifest>> {
+        let key = format!("{}{MANIFEST}", prefix(&self.runtime, size, key));
+        match self.bucket.get(&key).await? {
+            Some(object) => Ok(Some(serde_json::from_slice(&object.bytes.to_bytes()?)?)),
+            None => Ok(None),
         }
-        Ok(present)
     }
 }
 
-/// `<runtime>/<size>/<key>/`
-fn snapshot_prefix(object: &str) -> Option<&str> {
-    let end = object.match_indices('/').nth(2)?.0;
-    Some(&object[..=end])
+/// Decompressing to a file leaves runs of zeros as holes.
+async fn zstd<const N: usize>(args: [&OsStr; N]) -> Result<()> {
+    let status = tokio::process::Command::new("zstd")
+        .args(["-q", "-f"])
+        .args(args)
+        .status()
+        .await
+        .context("run zstd")?;
+    ensure!(status.success(), "zstd failed");
+    Ok(())
 }
 
-/// What a deployment snapshot can only be restored on: the same Firecracker, guest kernel and
-/// root filesystem, guest settings and CPU model.
+/// Leaves out the node's code cache address and vCPUs: restored VMs never fetch code, and the
+/// size carries the vCPUs.
 pub(super) fn runtime_digest(config: &SandboxdConfig) -> Result<String> {
     let mut hash = Digest::new(&SHA256);
     for image in [
@@ -202,12 +162,13 @@ pub(super) fn runtime_digest(config: &SandboxdConfig) -> Result<String> {
         &config.images.kernel,
         &config.images.rootfs,
     ] {
-        hash.update(file_sha256(image)?.0.as_bytes());
+        hash.update(file_sha256(image)?.as_bytes());
     }
     let guest = &config.guest;
+    let host_kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     hash.update(
         format!(
-            "{}\0{}\0{:?}\0{:?}\0{}\0{}",
+            "{}\0{}\0{:?}\0{:?}\0{}\0{}\0{host_kernel}",
             guest.dns,
             guest.control_plane_url,
             guest.otlp_endpoint,
@@ -229,63 +190,16 @@ fn cpu_model() -> String {
         .join("\n")
 }
 
-fn compress(from: &Path, to: &Path) -> Result<(String, u64)> {
-    let mut input = BufReader::with_capacity(CHUNK, File::open(from)?);
-    let mut encoder = zstd::Encoder::new(File::create_new(to)?, 3)?;
-    std::io::copy(&mut input, &mut encoder)?;
-    encoder.finish()?.sync_all()?;
-    file_sha256(to)
-}
-
-/// Runs of zeros stay holes, so memory the guest never wrote takes no disk.
-fn decompress(from: &Path, to: &Path, stored: &Stored) -> Result<()> {
-    ensure!(
-        file_sha256(from)? == (stored.sha256.clone(), stored.bytes),
-        "{} does not match its manifest",
-        stored.name
-    );
-    let mut decoder = zstd::Decoder::new(File::open(from)?)?;
-    let mut output = File::create_new(to)?;
-    let mut chunk = vec![0; CHUNK];
-    let mut length = 0;
-    loop {
-        let read = fill(&mut decoder, &mut chunk)?;
-        if read == 0 {
-            break;
-        }
-        match chunk[..read].iter().all(|byte| *byte == 0) {
-            true => output.seek(SeekFrom::Current(read as i64)).map(drop)?,
-            false => output.write_all(&chunk[..read])?,
-        }
-        length += read as u64;
-    }
-    output.set_len(length)?;
-    std::fs::remove_file(from)?;
-    Ok(())
-}
-
-fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while filled < buffer.len() {
-        match reader.read(&mut buffer[filled..])? {
-            0 => break,
-            read => filled += read,
-        }
-    }
-    Ok(filled)
-}
-
-fn file_sha256(path: &Path) -> Result<(String, u64)> {
-    let mut file = BufReader::with_capacity(CHUNK, File::open(path)?);
-    let (mut hash, mut bytes) = (Digest::new(&SHA256), 0);
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    let mut hash = Digest::new(&SHA256);
     loop {
         let buffer = file.fill_buf()?;
         if buffer.is_empty() {
-            return Ok((URL_SAFE_NO_PAD.encode(hash.finish()), bytes));
+            return Ok(URL_SAFE_NO_PAD.encode(hash.finish()));
         }
         hash.update(buffer);
         let read = buffer.len();
-        bytes += read as u64;
         file.consume(read);
     }
 }

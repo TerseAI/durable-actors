@@ -36,6 +36,7 @@ pub(crate) struct FirecrackerConfig {
     pub sandboxd_port: u16,
     pub sandboxd_token_file: std::path::PathBuf,
     pub capacity: Option<capacity::CapacityConfig>,
+    pub snapshot_bucket: Option<String>,
 }
 
 pub(crate) async fn provider(
@@ -245,7 +246,6 @@ impl SandboxCluster for Arc<Fleet> {
             resources: request.resources.clone(),
             reserve_cpu: placement.reserve_cpu,
             code: placement.code.clone(),
-            secrets: placement.secrets.clone(),
             secret_refs: placement.secret_refs.clone(),
         };
         let size = Size::of(&vm);

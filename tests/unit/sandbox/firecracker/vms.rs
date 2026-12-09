@@ -98,7 +98,6 @@ fn request(name: &str) -> CreateVm {
         resources: Default::default(),
         reserve_cpu: false,
         code: None,
-        secrets: Default::default(),
         secret_refs: Vec::new(),
     }
 }
@@ -234,61 +233,5 @@ async fn a_vm_whose_host_was_asked_to_stop_is_killed_once_its_grace_is_over() ->
     signals.reaped.cancelled().await;
 
     assert!(started.elapsed() >= STOP_GRACE);
-    Ok(())
-}
-
-#[test]
-fn a_reconcile_names_each_missing_snapshot_once() {
-    let prefixes: Vec<String> = ["a", "b", "a", "c"].map(String::from).into();
-    let present = HashSet::from(["b".to_owned()]);
-    assert_eq!(missing(&prefixes, &present), [0, 3]);
-}
-
-/// A bucket whose reads never finish, counting them.
-struct Unanswered(std::sync::atomic::AtomicUsize);
-
-#[async_trait::async_trait]
-impl crate::bucket::Bucket for Unanswered {
-    async fn get(&self, _: &str) -> Result<Option<crate::bucket::BucketObject>> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        std::future::pending().await
-    }
-    async fn range(&self, _: &str, _: u64, _: u64) -> Result<Option<crate::bucket::BucketObject>> {
-        Ok(None)
-    }
-    async fn compare_and_swap(
-        &self,
-        _: &str,
-        _: Option<i64>,
-        _: crate::payload::Payload,
-    ) -> Result<bool> {
-        Ok(false)
-    }
-    async fn list(&self, _: &str) -> Result<Vec<String>> {
-        Ok(Vec::new())
-    }
-}
-
-#[tokio::test]
-async fn a_start_asks_for_its_deployment_snapshot_once_without_waiting_for_it() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let telemetry = Telemetry::connect(None, "node-a").await?;
-    let bases = ParkedBases::connect(None, directory.path().join("bases")).await?;
-    let bucket = Arc::new(Unanswered(Default::default()));
-    let store = SnapshotStore::new(bucket.clone(), "runtime".into());
-    let config = Arc::new(config(directory.path()));
-    let vms = Vms::new(config, telemetry, bases, Some(store));
-    let size = vms.size(&Default::default());
-
-    vms.fetch(size, "key");
-    vms.fetch(size, "key");
-    while bucket.0.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-        tokio::task::yield_now().await;
-    }
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
-    }
-
-    assert_eq!(bucket.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     Ok(())
 }

@@ -37,7 +37,8 @@ use crate::{
     sandbox::{
         ResourceLimits, SpareHandle,
         firecracker::{
-            api::{BuildSnapshot, CreateVm, Inventory, WantedSnapshot},
+            api::{BuildSnapshot, CreateVm, Inventory},
+            shared_snapshots,
             size::{VmSize, executor_memory_max_bytes},
         },
     },
@@ -51,9 +52,7 @@ const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
 /// waking its guest.
 const IDLE_CELL_USEC: u64 = 2_000;
 const DEPLOYMENT_SNAPSHOT_UNUSED: Duration = Duration::from_secs(6 * 60 * 60);
-/// A build or download is not tried again sooner on this node, whether it worked or not.
-const BUILD_RETRY: Duration = Duration::from_secs(15 * 60);
-const DOWNLOAD_RETRY: Duration = Duration::from_secs(120);
+const UNPUBLISHED_RECHECK: Duration = Duration::from_secs(120);
 /// 28 s for the host to seal its actor and release its lease, then 10 s to park its database.
 const STOP_GRACE: Duration = Duration::from_secs(45);
 const KILL_WAIT: Duration = Duration::from_secs(5);
@@ -66,8 +65,9 @@ pub(super) struct Vms {
     size_snapshots: Arc<SizeSnapshots>,
     code: DeploymentSnapshots,
     store: Option<Arc<SnapshotStore>>,
-    builds: Attempts,
-    downloads: Attempts,
+    /// Builds and downloads in progress, one per snapshot, so two never write the same copy.
+    busy: Mutex<HashSet<(VmSize, String)>>,
+    unpublished: moka::future::Cache<(VmSize, String), ()>,
     parked: ParkedDatabases,
     disks: Arc<BlankDisks>,
     scratch: Arc<BlankDisks>,
@@ -156,8 +156,11 @@ impl Vms {
             cpu: Budget::new(config.cpu_millis),
             code: DeploymentSnapshots::new(config.size_snapshots().join("code")),
             store: store.map(Arc::new),
-            builds: attempts(BUILD_RETRY),
-            downloads: attempts(DOWNLOAD_RETRY),
+            busy: Mutex::default(),
+            unpublished: moka::future::Cache::builder()
+                .max_capacity(4096)
+                .time_to_live(UNPUBLISHED_RECHECK)
+                .build(),
             parked: ParkedDatabases::new(
                 config.parked(),
                 config.parked_retention,
@@ -217,6 +220,8 @@ impl Vms {
             vms: state.vms.keys().cloned().collect(),
             draining: state.draining,
             stopping: state.stopping,
+            runtime: self.store.as_ref().map(|store| store.runtime().to_owned()),
+            uncapped_vcpus: self.config.uncapped_vcpus,
         }
     }
 
@@ -234,9 +239,32 @@ impl Vms {
             .get(&self.config, size)
             .await
             .map_err(CreateError::Failed)?;
-        let reserved = self.reserve(&request, size)?;
+        let code = code_key(&request);
+        match self
+            .reserve_and_start(&request, size, code.as_deref())
+            .await
+        {
+            Err(CreateError::Failed(error)) if error.is::<FromDeploymentSnapshot>() => {
+                tracing::warn!(event = "firecracker_deployment_snapshot_restore_failed",
+                    vm = %request.name, error = %format!("{error:#}"));
+                if let Some(key) = &code {
+                    self.code.discard(size, key).await;
+                }
+                self.reserve_and_start(&request, size, None).await
+            }
+            started => started,
+        }
+    }
+
+    async fn reserve_and_start(
+        self: &Arc<Self>,
+        request: &CreateVm,
+        size: VmSize,
+        code: Option<&str>,
+    ) -> Result<SpareHandle, CreateError> {
+        let reserved = self.reserve(request, size)?;
         let (id, started) = (reserved.id, Instant::now());
-        match self.start(&request, size, reserved).await {
+        match self.start(request, size, reserved, code).await {
             Ok(vm) => {
                 tracing::info!(event = "firecracker_vm_started", vm = %request.name, size = %size.key(),
                     duration_ms = started.elapsed().as_secs_f64() * 1000.0);
@@ -441,32 +469,36 @@ impl Vms {
         request: &CreateVm,
         size: VmSize,
         Reserved { id, cell, standby }: Reserved,
+        code: Option<&str>,
     ) -> Result<SpareHandle> {
         let marks = Marks::start();
         let _permit = self.restores.acquire().await?;
         let queued = marks.lap();
         let (jail, standby_vmm) = self.jail(cell, standby).await?;
-        let code = code_key(request);
-        if let Some(key) = &code {
+        if let Some(key) = code {
             self.fetch(size, key);
         }
-        let furnished = self
-            .furnish_for(request, id, &jail, size, code.as_deref())
-            .await?;
+        let furnished = self.furnish_for(request, id, &jail, size, code).await?;
         let token = token();
         let prepared = marks.lap();
         let vmm = self.launch(request, &jail, standby_vmm, cell, size).await?;
         let spawned = marks.lap();
         self.wire(request, id, &jail, vmm)?;
         let wired = marks.lap();
-        load_snapshot(&jail, furnished.memory, Some(furnished.hot)).await?;
-        let loaded = marks.lap();
         let start = GuestStart {
             token: &token,
             memory_max_bytes: executor_memory_max_bytes(&request.resources),
             timeout: self.config.ready_timeout,
         };
-        let steps = resume(&jail, start, &request.name).await?;
+        let restored = async {
+            load_snapshot(&jail, furnished.memory, Some(furnished.hot)).await?;
+            let loaded = marks.lap();
+            anyhow::Ok((loaded, resume(&jail, start, &request.name).await?))
+        };
+        let (loaded, steps) = match restored.await {
+            Err(error) if furnished.from_code => return Err(error.context(FromDeploymentSnapshot)),
+            restored => restored?,
+        };
         let guest = marks.lap();
         tracing::info!(event = "firecracker_vm_marks", vm = %request.name,
             queued_ms = queued, prepared_ms = prepared, spawned_ms = spawned, wired_ms = wired,
@@ -624,15 +656,16 @@ impl Vms {
             }
         };
         let size = self.size(&request.resources);
-        let key =
-            deployment_snapshots::key(&request.project_id, &bundle.key(), &request.secret_refs);
+        let key = shared_snapshots::key(&request.project_id, &bundle.key(), &request.secret_refs);
         let vms = self.clone();
         tokio::spawn(async move {
-            if !vms.claim(&vms.builds, size, &key).await {
+            if !vms.begin(size, &key) {
                 return;
             }
             let started = Instant::now();
-            match vms.share(&store, &request, &bundle, size, &key).await {
+            let shared = vms.share(&store, &request, &bundle, size, &key).await;
+            vms.end(size, &key);
+            match shared {
                 Ok(()) => {
                     tracing::info!(event = "firecracker_deployment_snapshot_built", size = %size.key(),
                         project_id = %request.project_id,
@@ -647,29 +680,12 @@ impl Vms {
         });
     }
 
-    pub async fn reconcile(&self, wanted: Vec<WantedSnapshot>) -> Result<Vec<usize>> {
-        let store = self
-            .store
-            .as_ref()
-            .context("sandboxd has no snapshot bucket")?;
-        let prefixes: Vec<String> = wanted
-            .iter()
-            .map(|wanted| {
-                let key = deployment_snapshots::key(
-                    &wanted.project_id,
-                    &wanted.bundle_key,
-                    &wanted.secret_refs,
-                );
-                store.prefix(self.size(&wanted.resources), &key)
-            })
-            .collect();
-        let present = store.retain(&prefixes.iter().cloned().collect()).await?;
-        Ok(missing(&prefixes, &present))
+    fn begin(&self, size: VmSize, key: &str) -> bool {
+        self.busy.lock().unwrap().insert((size, key.to_owned()))
     }
 
-    async fn claim(&self, attempts: &Attempts, size: VmSize, key: &str) -> bool {
-        let attempt = attempts.entry((size, key.to_owned())).or_insert(());
-        !self.code.holds(size, key) && attempt.await.is_fresh()
+    fn end(&self, size: VmSize, key: &str) {
+        self.busy.lock().unwrap().remove(&(size, key.to_owned()));
     }
 
     async fn share(
@@ -690,9 +706,8 @@ impl Vms {
             .await
         {
             Ok(()) => store.upload(size, key, &staging).await,
-            Err(error) if error.downcast_ref::<Unsnapshottable>().is_some() => {
-                store.mark_unsnapshottable(size, key).await?;
-                Err(error)
+            Err(error) if error.is::<Unsnapshottable>() => {
+                store.mark_unsnapshottable(size, key).await.and(Err(error))
             }
             Err(error) => Err(error),
         };
@@ -727,34 +742,43 @@ impl Vms {
         deployment_snapshots::build(&self.config, &self.size_snapshots, size, code, staging).await
     }
 
-    /// Starts never wait for it: a VM that finds no deployment snapshot imports its code.
+    /// Starts never wait for a download.
     fn fetch(self: &Arc<Self>, size: VmSize, key: &str) {
         let Some(store) = self.store.clone() else {
             return;
         };
-        if self.code.holds(size, key) {
+        let snapshot = (size, key.to_owned());
+        if self.code.holds(size, key) || self.unpublished.contains_key(&snapshot) {
             return;
         }
-        let (vms, key) = (self.clone(), key.to_owned());
+        let vms = self.clone();
         tokio::spawn(async move {
-            if !vms.claim(&vms.downloads, size, &key).await {
+            if !vms.begin(size, &snapshot.1) {
                 return;
             }
-            if let Err(error) = vms.download(&store, size, &key).await {
-                tracing::warn!(error = %format!("{error:#}"), size = %size.key(),
-                    "deployment snapshot not downloaded");
+            let downloaded = vms.download(&store, size, &snapshot.1).await;
+            vms.end(size, &snapshot.1);
+            match downloaded {
+                Ok(true) => {}
+                Ok(false) => vms.unpublished.insert(snapshot, ()).await,
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), size = %size.key(),
+                        "deployment snapshot not downloaded");
+                    vms.unpublished.insert(snapshot, ()).await;
+                }
             }
         });
     }
 
-    async fn download(&self, store: &SnapshotStore, size: VmSize, key: &str) -> Result<()> {
+    async fn download(&self, store: &SnapshotStore, size: VmSize, key: &str) -> Result<bool> {
         let staging = snapshot_store::staging(self.code.root());
         deployment_snapshots::create_private(&staging).await?;
-        match store.download(size, key, &staging).await {
-            Ok(true) => self.code.keep(size, key, &staging).await,
-            downloaded => {
+        let downloaded = store.download(size, key, &staging).await;
+        match downloaded {
+            Ok(true) => self.code.keep(size, key, &staging).await.map(|()| true),
+            other => {
                 let _ = tokio::fs::remove_dir_all(&staging).await;
-                downloaded.map(drop)
+                other
             }
         }
     }
@@ -1229,34 +1253,23 @@ impl Marks {
     }
 }
 
-type Attempts = moka::future::Cache<(VmSize, String), ()>;
-
-fn attempts(retry: Duration) -> Attempts {
-    moka::future::Cache::builder()
-        .max_capacity(4096)
-        .time_to_live(retry)
-        .build()
-}
-
 fn code_key(request: &CreateVm) -> Option<String> {
     let bundle = ActorBundle::decode(request.code.as_deref()?).ok()?;
     let project = &request.actor.project_id;
-    Some(deployment_snapshots::key(
+    Some(shared_snapshots::key(
         project,
         &bundle.key(),
         &request.secret_refs,
     ))
 }
 
-/// The first index of each wanted snapshot the bucket lacks.
-pub(super) fn missing(prefixes: &[String], present: &HashSet<String>) -> Vec<usize> {
-    let mut seen = HashSet::new();
-    prefixes
-        .iter()
-        .enumerate()
-        .filter(|(_, prefix)| !present.contains(*prefix) && seen.insert(*prefix))
-        .map(|(index, _)| index)
-        .collect()
+#[derive(Debug)]
+struct FromDeploymentSnapshot;
+
+impl std::fmt::Display for FromDeploymentSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the deployment snapshot did not restore")
+    }
 }
 
 /// Jails are named by cell, not by VM: socket paths in them must stay under 108 bytes.
