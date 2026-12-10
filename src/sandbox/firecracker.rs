@@ -499,6 +499,7 @@ fn vm_for(request: &CreateSpareRequest) -> Result<CreateVm> {
         resources: request.resources.clone(),
         reserve_cpu: placement.reserve_cpu,
         code: placement.code.clone(),
+        warming: false,
     })
 }
 

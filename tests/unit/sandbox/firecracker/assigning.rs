@@ -71,6 +71,7 @@ fn vm() -> CreateVm {
         resources: Default::default(),
         reserve_cpu: false,
         code: None,
+        warming: false,
     }
 }
 
