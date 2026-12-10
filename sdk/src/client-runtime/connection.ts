@@ -232,13 +232,14 @@ export class SessionConnection implements ActorConnection {
             }
         if (this.stopped) return
         if (code >= 4000 && code < 4100) return this.stop(code, reason, wasClean)
+        this.readyState = CONNECTING
         this.emit("close", { type: "close", code, reason, wasClean })
+        if (this.stopped) return
         if (code >= 4100 && code < 4200) void this.connect()
         else this.retry()
     }
 
     private retry(): void {
-        this.readyState = CONNECTING
         const delayMs = Math.min(10_000, 250 * 2 ** this.attempts++) * (0.8 + 0.4 * this.random())
         this.cancelTimer = this.schedule(() => void this.connect(), delayMs)
     }
