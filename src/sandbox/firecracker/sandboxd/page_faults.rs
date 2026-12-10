@@ -1,7 +1,7 @@
 //! Firecracker can't map a snapshot's file onto 2 MiB guest pages, so it hands over a userfaultfd
 //! and the file is copied in.
 
-use std::{fs::File, path::PathBuf};
+use std::{fs::File, path::PathBuf, sync::mpsc};
 
 use anyhow::Result;
 use tokio::sync::oneshot;
@@ -12,16 +12,31 @@ pub(super) const SOCKET: &str = "uffd.sock";
 /// Every later restore loads the recorded pages before it resumes.
 #[cfg(any(target_os = "linux", test))]
 const MAX_HOT_BYTES: u64 = 256 << 20;
+/// Caps recording when the VM's actor never reports started.
+pub(super) const RECORDING: std::time::Duration = std::time::Duration::from_millis(1500);
 
+/// Records the pages a restore touches until `started` fires, so later restores load what starting
+/// an actor needs and not what its first calls do.
 pub(super) fn serve(
     jail: &Jail,
     memory: File,
     hot: Option<PathBuf>,
+    started: mpsc::Receiver<()>,
 ) -> Result<oneshot::Receiver<()>> {
     #[cfg(target_os = "linux")]
-    return linux::serve(jail, memory, hot);
+    return linux::serve(jail, memory, hot, started);
     #[cfg(not(target_os = "linux"))]
-    anyhow::bail!("{} needs userfaultfd ({memory:?} {hot:?})", jail.id)
+    anyhow::bail!(
+        "{} needs userfaultfd ({memory:?} {hot:?} {started:?})",
+        jail.id
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn await_started(started: &mpsc::Receiver<()>, limit: std::time::Duration) {
+    if let Err(mpsc::RecvTimeoutError::Disconnected) = started.recv_timeout(limit) {
+        std::thread::sleep(limit);
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -79,15 +94,13 @@ mod linux {
 
     use tokio::sync::oneshot;
 
-    use super::{HotPages, Jail, SOCKET};
+    use super::{HotPages, Jail, RECORDING, SOCKET, await_started};
 
     const CONNECT_TIMEOUT_MS: u16 = 30_000;
     const UFFDIO_COPY: libc::c_ulong = 0xC028_AA03;
     const PAGE_FAULT: u8 = 0x12;
     const MESSAGE_BYTES: usize = 32;
     const FAULT_ADDRESS_AT: usize = 16;
-    /// Long enough to cover a VM's restore and its actor's first call.
-    const RECORDING: Duration = Duration::from_millis(1500);
     /// Every loader takes CPU from the node's actors; staging measured 4 faster than 16 in bursts.
     const HOT_LOADERS: usize = 4;
 
@@ -95,6 +108,7 @@ mod linux {
         jail: &Jail,
         memory: File,
         hot: Option<PathBuf>,
+        actor_started: mpsc::Receiver<()>,
     ) -> Result<oneshot::Receiver<()>> {
         let path = jail.path(SOCKET);
         let _ = std::fs::remove_file(&path);
@@ -103,7 +117,7 @@ mod linux {
         let vm = jail.id.clone();
         let (started, starts) = oneshot::channel();
         std::thread::spawn(move || {
-            if let Err(error) = load(&vm, listener, memory, hot, started) {
+            if let Err(error) = load(&vm, listener, memory, hot, started, actor_started) {
                 tracing::warn!(vm, error = %format!("{error:#}"), "VM memory not served");
             }
         });
@@ -116,9 +130,10 @@ mod linux {
         memory: File,
         hot_file: Option<PathBuf>,
         started: oneshot::Sender<()>,
+        actor_started: mpsc::Receiver<()>,
     ) -> Result<()> {
         let stream = accept(&listener)?;
-        let served = serve_faults(vm, &stream, memory, hot_file, started);
+        let served = serve_faults(vm, &stream, memory, hot_file, started, actor_started);
         if served.is_err() {
             kill_firecracker(&stream);
         }
@@ -138,6 +153,7 @@ mod linux {
         memory: File,
         hot_file: Option<PathBuf>,
         started: oneshot::Sender<()>,
+        actor_started: mpsc::Receiver<()>,
     ) -> Result<()> {
         let (uffd, regions) = receive(stream)?;
         let hot = hot_file.as_deref().and_then(read_hot);
@@ -151,7 +167,7 @@ mod linux {
             }
             let _ = started.send(());
             if let (true, Some(path)) = (recording, hot_file) {
-                background.record(&path, &loading);
+                background.record(&path, &loading, &actor_started);
             }
         });
         guest.answer_faults(stream)
@@ -271,8 +287,8 @@ mod linux {
         }
 
         /// First restores of one snapshot can record at once; the last rename wins.
-        fn record(&self, path: &Path, vm: &str) {
-            std::thread::sleep(RECORDING);
+        fn record(&self, path: &Path, vm: &str, actor_started: &mpsc::Receiver<()>) {
+            await_started(actor_started, RECORDING);
             let Some(waited_on) = self.waited_on.lock().unwrap().take() else {
                 return;
             };

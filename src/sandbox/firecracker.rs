@@ -6,9 +6,12 @@ use std::{
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::{FutureExt, StreamExt, future::BoxFuture};
 
 use super::{
-    CreateSpareRequest, SpareHandle,
+    ActorHostHandle, CreateSpareRequest, SpareHandle,
+    assignment::{self, AssignmentOutcomeUnknown},
     remote::{RemoteSandboxProvider, SandboxCluster},
     secrets::SecretResolver,
 };
@@ -44,11 +47,14 @@ pub(crate) async fn provider(
     connections: super::connections::HostConnections,
 ) -> Result<RemoteSandboxProvider> {
     let fleet = Arc::new(Fleet::new(config, credentials).await?);
+    tokio::spawn(fleet.clone().keep_surveyed());
     RemoteSandboxProvider::new("firecracker", Arc::new(fleet), secrets, connections)
 }
 
 pub(crate) struct Fleet {
     http: reqwest::Client,
+    /// Without a total timeout: an assignment's call may run as long as any call.
+    assigning: reqwest::Client,
     credentials: Arc<dyn Credentials>,
     pods: sandboxd_pods::SandboxdPods,
     config: FirecrackerConfig,
@@ -65,6 +71,13 @@ struct FleetView {
 
 const SURVEY_INTERVAL: Duration = Duration::from_secs(1);
 const HOST_LISTING_INTERVAL: Duration = Duration::from_secs(30);
+/// Under sandboxd's 60 s verdict cache, so a create after a quiet spell is not held up by a
+/// TokenReview or a new connection.
+const KEEP_SURVEYED_EVERY: Duration = Duration::from_secs(25);
+
+/// The assignment a create carries, once the control plane has it; `None` if it never will.
+type PendingAssignment = futures_util::future::Shared<BoxFuture<'static, Option<Bytes>>>;
+pub(crate) type Assigned = (SpareHandle, ActorHostHandle);
 
 impl Fleet {
     pub async fn new(config: FirecrackerConfig, credentials: Arc<dyn Credentials>) -> Result<Self> {
@@ -72,6 +85,10 @@ impl Fleet {
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(1))
                 .timeout(Duration::from_secs(120))
+                .build()?,
+            assigning: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(1))
+                .tcp_keepalive(Duration::from_secs(15))
                 .build()?,
             credentials,
             pods: sandboxd_pods::SandboxdPods::connect(
@@ -104,6 +121,17 @@ impl Fleet {
             }
         });
         Ok(fits)
+    }
+
+    async fn keep_surveyed(self: Arc<Self>) {
+        let mut every = tokio::time::interval(KEEP_SURVEYED_EVERY);
+        loop {
+            every.tick().await;
+            let surveyed = self.view.lock().unwrap().surveyed;
+            if let Err(error) = self.refresh(surveyed).await {
+                tracing::warn!(error = %format!("{error:#}"), "Firecracker fleet not surveyed");
+            }
+        }
     }
 
     fn fits(&self, node: Option<&str>, size: Size) -> Vec<String> {
@@ -213,6 +241,103 @@ impl Fleet {
     }
 }
 
+impl Fleet {
+    async fn create_assigned_on(
+        self: &Arc<Self>,
+        sandboxd: &str,
+        request: &CreateVm,
+        assignment: &PendingAssignment,
+    ) -> Result<Assigned, Placement> {
+        let token = self.credentials.current().map_err(Placement::Failed)?;
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let body = assigned_body(request, assignment.clone(), sent.clone())?;
+        let response = self
+            .assigning
+            .post(format!("http://{sandboxd}/vms"))
+            .bearer_auth(token)
+            .body(body)
+            .send()
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(_) if assignment.peek() == Some(&None) => {
+                return Err(Placement::Failed(anyhow::anyhow!("assignment abandoned")));
+            }
+            Err(error) if !sent.load(std::sync::atomic::Ordering::Acquire) => {
+                return Err(Placement::Unavailable(error.into()));
+            }
+            Err(error) => {
+                // The VM may have started and its host taken the assignment; neither is wanted now.
+                self.retire_attempt(sandboxd.to_owned(), request.name.clone());
+                return Err(Placement::Failed(
+                    anyhow::Error::new(error).context(AssignmentOutcomeUnknown),
+                ));
+            }
+        };
+        assigned_reply(sandboxd, response).await
+    }
+}
+
+/// The VM's line, sent at once so its restore starts, then the assignment's once it comes.
+fn assigned_body(
+    request: &CreateVm,
+    assignment: PendingAssignment,
+    sent: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<reqwest::Body, Placement> {
+    let mut line = serde_json::to_vec(request).map_err(|error| Placement::Failed(error.into()))?;
+    line.push(b'\n');
+    let assignment = async move {
+        let assignment = assignment.await.ok_or_else(|| {
+            std::io::Error::other("the assignment was abandoned before it was sent")
+        })?;
+        sent.store(true, std::sync::atomic::Ordering::Release);
+        Ok::<_, std::io::Error>(assignment)
+    };
+    let lines = futures_util::stream::once(async move { Ok(Bytes::from(line)) })
+        .chain(futures_util::stream::once(assignment));
+    Ok(reqwest::Body::wrap_stream(lines))
+}
+
+async fn assigned_reply(
+    sandboxd: &str,
+    response: reqwest::Response,
+) -> Result<Assigned, Placement> {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        spare: SpareHandle,
+        host: ActorHostHandle,
+    }
+    let status = response.status();
+    if status.is_success() {
+        return response
+            .json::<Reply>()
+            .await
+            .map(|reply| (reply.spare, reply.host))
+            .map_err(|error| {
+                Placement::Failed(anyhow::Error::new(error).context(AssignmentOutcomeUnknown))
+            });
+    }
+    let outcome = response
+        .headers()
+        .get(sandboxd::OUTCOME)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    match outcome.as_deref() {
+        Some("host") if assignment::declined_before_execution(status) => {
+            Err(Placement::Failed(assignment::declined(response).await))
+        }
+        Some(_) => Err(Placement::Failed(
+            anyhow::anyhow!("host did not take its assignment: {status}")
+                .context(AssignmentOutcomeUnknown),
+        )),
+        None => Err(declined(
+            sandboxd,
+            status,
+            response.text().await.unwrap_or_default(),
+        )),
+    }
+}
+
 fn declined(sandboxd: &str, status: reqwest::StatusCode, reason: String) -> Placement {
     match status {
         reqwest::StatusCode::SERVICE_UNAVAILABLE => {
@@ -234,21 +359,11 @@ enum Placement {
 #[async_trait]
 impl SandboxCluster for Arc<Fleet> {
     async fn create_spare(&self, request: &CreateSpareRequest) -> Result<SpareHandle> {
-        let placement = request
-            .placement
-            .as_ref()
-            .context("Firecracker VMs start for one actor; set the spare pool's idle count to 0")?;
-        let vm = CreateVm {
-            name: request.name.clone(),
-            actor: placement.actor.clone(),
-            resources: request.resources.clone(),
-            reserve_cpu: placement.reserve_cpu,
-            code: placement.code.clone(),
-        };
+        let vm = vm_for(request)?;
         let size = Size::of(&vm);
         let mut last =
             anyhow::Error::new(super::NoCapacity).context("no sandboxd has room for the VM");
-        for sandboxd in self.candidates(placement.node.as_deref(), size).await? {
+        for sandboxd in self.candidates(vm_node(request), size).await? {
             self.placed(&sandboxd, size);
             match self.create_on(&sandboxd, &vm).await {
                 Ok(spare) => {
@@ -256,6 +371,45 @@ impl SandboxCluster for Arc<Fleet> {
                         canonical_region: request.canonical_region.clone(),
                         ..spare
                     });
+                }
+                Err(Placement::Full(error)) => {
+                    self.full(&sandboxd);
+                    last = error;
+                }
+                Err(Placement::Unavailable(error)) => {
+                    tracing::warn!(error = %format!("{error:#}"), sandboxd, "sandboxd did not start the VM");
+                    self.full(&sandboxd);
+                    self.retire_attempt(sandboxd, vm.name.clone());
+                    last = error;
+                }
+                Err(Placement::Failed(error)) => return Err(error),
+            }
+        }
+        Err(last)
+    }
+
+    async fn create_assigned(
+        &self,
+        request: &CreateSpareRequest,
+        assignment: tokio::sync::oneshot::Receiver<Vec<u8>>,
+    ) -> Result<Assigned> {
+        let assignment: PendingAssignment = assignment
+            .map(|sent| sent.ok().map(Bytes::from))
+            .boxed()
+            .shared();
+        let vm = vm_for(request)?;
+        let size = Size::of(&vm);
+        let mut last =
+            anyhow::Error::new(super::NoCapacity).context("no sandboxd has room for the VM");
+        for sandboxd in self.candidates(vm_node(request), size).await? {
+            self.placed(&sandboxd, size);
+            match self.create_assigned_on(&sandboxd, &vm, &assignment).await {
+                Ok((spare, host)) => {
+                    let spare = SpareHandle {
+                        canonical_region: request.canonical_region.clone(),
+                        ..spare
+                    };
+                    return Ok((spare, host));
                 }
                 Err(Placement::Full(error)) => {
                     self.full(&sandboxd);
@@ -317,6 +471,24 @@ impl SandboxCluster for Arc<Fleet> {
         .collect();
         stopped(spares, &running)
     }
+}
+
+fn vm_for(request: &CreateSpareRequest) -> Result<CreateVm> {
+    let placement = request
+        .placement
+        .as_ref()
+        .context("Firecracker VMs start for one actor; set the spare pool's idle count to 0")?;
+    Ok(CreateVm {
+        name: request.name.clone(),
+        actor: placement.actor.clone(),
+        resources: request.resources.clone(),
+        reserve_cpu: placement.reserve_cpu,
+        code: placement.code.clone(),
+    })
+}
+
+fn vm_node(request: &CreateSpareRequest) -> Option<&str> {
+    request.placement.as_ref()?.node.as_deref()
 }
 
 /// VMs outlive a sandboxd that is gone or doesn't answer, so only its own inventory says a VM

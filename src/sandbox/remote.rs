@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -24,7 +23,16 @@ pub(crate) struct RemoteSandboxProvider {
 /// A project's secrets, and the milliseconds resolving them took.
 type Secrets = (CustomerSecrets, u64);
 type SecretFetch = tokio::task::JoinHandle<Result<Secrets>>;
-type Start = tokio::task::JoinHandle<Result<(SpareHandle, Secrets)>>;
+pub(super) type Assigned = (SpareHandle, ActorHostHandle);
+
+/// A VM started for one host. Its create carries the host's assignment once `assignment` sends
+/// it; dropping `assignment` abandons the VM.
+struct Start {
+    created: tokio::task::JoinHandle<Result<Assigned>>,
+    assignment: tokio::sync::oneshot::Sender<Vec<u8>>,
+    secrets: SecretFetch,
+    began: std::time::Instant,
+}
 
 fn joined<T>(task: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
     task.unwrap_or_else(|error| Err(error.into()))
@@ -52,10 +60,6 @@ impl RemoteSandboxProvider {
         &self,
         request: &EnsureHostRequest,
     ) -> Result<(SpareHandle, Result<Secrets>)> {
-        if request.spare.is_none() && self.cluster.starts_for_actors() {
-            let (spare, secrets) = joined(self.start_for(request)?.await)?;
-            return Ok((spare, Ok(secrets)));
-        }
         let secrets = self.secret_fetch(request)?;
         if let Some(spare) = &request.spare {
             self.abandon_prestart(&actor_sandbox_name(&request.session_id));
@@ -104,20 +108,66 @@ impl RemoteSandboxProvider {
 
     fn start(&self, request: CreateSpareRequest, secrets: SecretFetch) -> Start {
         let cluster = self.cluster.clone();
-        tokio::spawn(async move {
+        let (assignment, pending) = tokio::sync::oneshot::channel();
+        let created = tokio::spawn(async move {
             validate_image(&request.image_ref)?;
-            let (spare, secrets) = tokio::join!(cluster.create_spare(&request), secrets);
-            let spare = spare?;
-            match joined(secrets) {
-                Ok(secrets) => Ok((spare, secrets)),
-                Err(error) => {
-                    if let Err(cleanup) = cluster.retire_spare(&spare).await {
-                        tracing::warn!(%cleanup, resource = %spare.resource_id, "failed to retire unassigned sandbox");
-                    }
-                    Err(error)
-                }
+            cluster.create_assigned(&request, pending).await
+        });
+        Start {
+            created,
+            assignment,
+            secrets,
+            began: std::time::Instant::now(),
+        }
+    }
+
+    /// Starts the host's VM, or takes the one prestarted for it, and sends its assignment once the
+    /// secrets resolve.
+    async fn start_assigned(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle> {
+        let started_at_ms = now_ms()?;
+        let start = self.start_for(request)?;
+        let (secrets, secrets_ms) = joined(start.secrets.await)?;
+        let assignment = assignment::AssignmentRequest {
+            environment: assignment_environment(request, None)?,
+            secrets,
+            operation: request.initial_operation.clone(),
+        };
+        let sent = start.began.elapsed();
+        let _ = start.assignment.send(serde_json::to_vec(&assignment)?);
+        drop(assignment);
+        let has_operation = request.initial_operation.is_some();
+        let (spare, mut handle) =
+            joined(start.created.await).map_err(|error| unknown_only_with(error, has_operation))?;
+        let created = start.began.elapsed();
+        if let Err(error) = validate_assigned(request, &spare, &handle) {
+            if let Err(cleanup) = self.retire_spare(&spare).await {
+                tracing::warn!(%cleanup, resource = %spare.resource_id, "failed to retire assigned sandbox");
             }
-        })
+            return Err(error);
+        }
+        let completed_at_ms = now_ms()?;
+        handle.provisioning = Some(ActorHostProvisioning {
+            provider: self.name.into(),
+            node: spare.node.clone(),
+            resource_id: spare.resource_id,
+            reused: false,
+            started_at_ms,
+            completed_at_ms,
+            secrets_ms: Some(secrets_ms),
+            assignment_sent: Some(sent),
+            created: Some(created),
+            input_parsed_at_ms: None,
+            sdk_loaded_at_ms: None,
+            resources_resolved_at_ms: None,
+            sandbox_scheduled_at_ms: None,
+            host_ready_observed_at_ms: Some(completed_at_ms),
+            route_read_at_ms: None,
+            command_spawned_at_ms: None,
+            request_written_at_ms: None,
+            process_completed_at_ms: None,
+            response_decoded_at_ms: None,
+        });
+        Ok(handle)
     }
 
     fn secret_fetch(&self, request: &EnsureHostRequest) -> Result<SecretFetch> {
@@ -145,7 +195,7 @@ impl RemoteSandboxProvider {
             spare.canonical_region == request.canonical_region,
             "spare region mismatch"
         );
-        let environment = assignment_environment(request, spare)?;
+        let environment = assignment_environment(request, Some(spare))?;
         let handle = self
             .assignment
             .assign(
@@ -155,33 +205,53 @@ impl RemoteSandboxProvider {
                 request.initial_operation.clone(),
             )
             .await?;
-        let validated = (|| -> Result<()> {
-            let lease = handle
-                .lease
-                .as_ref()
-                .context("assigned host did not acquire ownership")?;
-            ensure!(
-                handle.host_id == request.host_id
-                    && lease.id == request.host_id
-                    && lease.session_id == request.session_id
-                    && lease.expires_at_ms > now_ms()?
-                    && handle.owner_epoch > 0
-                    && handle.route == spare.route
-                    && lease.route == spare.route
-                    && handle.canonical_region == request.canonical_region,
-                "assigned host identity mismatch"
-            );
-            Ok(())
-        })();
-        validated.map_err(|error| {
-            if handle.initial_reply.is_some() {
-                error.context(assignment::AssignmentOutcomeUnknown)
-            } else {
-                error
-            }
-        })?;
+        validate_assigned(request, spare, &handle)?;
         Ok(handle)
     }
+}
+
+fn validate_assigned(
+    request: &EnsureHostRequest,
+    spare: &SpareHandle,
+    handle: &ActorHostHandle,
+) -> Result<()> {
+    let validated = (|| -> Result<()> {
+        ensure!(
+            request.initial_operation.is_none() || handle.initial_reply.is_some(),
+            "assignment omitted operation result"
+        );
+        let lease = handle
+            .lease
+            .as_ref()
+            .context("assigned host did not acquire ownership")?;
+        ensure!(
+            handle.host_id == request.host_id
+                && lease.id == request.host_id
+                && lease.session_id == request.session_id
+                && lease.expires_at_ms > now_ms()?
+                && handle.owner_epoch > 0
+                && handle.route == spare.route
+                && lease.route == spare.route
+                && handle.canonical_region == request.canonical_region,
+            "assigned host identity mismatch"
+        );
+        Ok(())
+    })();
+    validated.map_err(|error| {
+        if handle.initial_reply.is_some() || request.initial_operation.is_some() {
+            error.context(assignment::AssignmentOutcomeUnknown)
+        } else {
+            error
+        }
+    })
+}
+
+/// Only an assignment carrying a call has an outcome its caller must not repeat.
+fn unknown_only_with(error: anyhow::Error, has_operation: bool) -> anyhow::Error {
+    if has_operation || !error.is::<assignment::AssignmentOutcomeUnknown>() {
+        return error;
+    }
+    anyhow::anyhow!("{error:#}")
 }
 
 #[async_trait]
@@ -224,21 +294,15 @@ impl SandboxProvider for RemoteSandboxProvider {
         self.prestarts.lock().unwrap().insert(name, start);
     }
 
+    /// Dropping the start's assignment abandons its VM.
     fn abandon_prestart(&self, name: &str) {
-        let Some(task) = self.prestarts.lock().unwrap().remove(name) else {
-            return;
-        };
-        let cluster = self.cluster.clone();
-        tokio::spawn(async move {
-            if let Ok(Ok((spare, _))) = task.await {
-                if let Err(error) = cluster.retire_spare(&spare).await {
-                    tracing::warn!(%error, resource = %spare.resource_id, "failed to retire prestarted sandbox");
-                }
-            }
-        });
+        self.prestarts.lock().unwrap().remove(name);
     }
 
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle> {
+        if request.spare.is_none() && self.cluster.starts_for_actors() {
+            return self.start_assigned(request).await;
+        }
         let started_at_ms = now_ms()?;
         let reused = request.spare.is_some();
         let (spare, secrets) = self.spare_and_secrets(request).await?;
@@ -261,6 +325,8 @@ impl SandboxProvider for RemoteSandboxProvider {
                     started_at_ms,
                     completed_at_ms,
                     secrets_ms: Some(secrets_ms),
+                    assignment_sent: None,
+                    created: None,
                     input_parsed_at_ms: None,
                     sdk_loaded_at_ms: None,
                     resources_resolved_at_ms: None,
@@ -288,9 +354,10 @@ impl SandboxProvider for RemoteSandboxProvider {
     }
 }
 
+/// Without `spare`, the sandbox's own daemon names the host's route.
 fn assignment_environment(
     request: &EnsureHostRequest,
-    spare: &SpareHandle,
+    spare: Option<&SpareHandle>,
 ) -> Result<HashMap<String, String>> {
     let artifact = request
         .code_snapshot
@@ -334,7 +401,6 @@ fn assignment_environment(
             "DURABLE_ACTORS_REGION".into(),
             request.canonical_region.clone(),
         ),
-        ("DURABLE_ACTORS_HOST_ROUTE".into(), spare.route.clone()),
         ("DURABLE_ACTORS_HOST_BIND".into(), "0.0.0.0:7101".into()),
         (
             "DURABLE_ACTORS_HOST_IDLE_TIMEOUT_MS".into(),
@@ -361,6 +427,9 @@ fn assignment_environment(
     if let Some(claim) = &request.ownership_claim {
         environment.insert("DURABLE_ACTORS_OWNERSHIP_CLAIM".into(), claim.clone());
     }
+    if let Some(spare) = spare {
+        environment.insert("DURABLE_ACTORS_HOST_ROUTE".into(), spare.route.clone());
+    }
     Ok(environment)
 }
 
@@ -383,10 +452,10 @@ fn spare_request(request: &EnsureHostRequest) -> CreateSpareRequest {
 }
 
 /// The host's token, naming the slot of a sandbox created for it now that its pod has a UID.
-fn host_token(request: &EnsureHostRequest, spare: &SpareHandle) -> Result<String> {
+fn host_token(request: &EnsureHostRequest, spare: Option<&SpareHandle>) -> Result<String> {
     match (
         &request.slot_token,
-        crate::sandbox::slot_of(&spare.resource_id),
+        spare.and_then(|spare| crate::sandbox::slot_of(&spare.resource_id)),
     ) {
         (Some(token), Some(slot)) => (token.0)(slot),
         _ => Ok(request.host_token.clone()),
@@ -418,6 +487,14 @@ pub(super) trait SandboxCluster: Send + Sync {
         Ok(())
     }
     async fn create_spare(&self, request: &CreateSpareRequest) -> Result<SpareHandle>;
+    /// Starts a VM for one host and hands it `assignment` once that arrives.
+    async fn create_assigned(
+        &self,
+        _request: &CreateSpareRequest,
+        _assignment: tokio::sync::oneshot::Receiver<Vec<u8>>,
+    ) -> Result<Assigned> {
+        anyhow::bail!("this cluster starts no VM for one host")
+    }
     /// Runs as `spare` is handed to an actor, without delaying the assignment.
     fn claimed(&self, _spare: &SpareHandle) {}
     fn starts_for_actors(&self) -> bool {
@@ -441,10 +518,6 @@ trait HostAssignment: Send + Sync {
         operation: Option<assignment::InitialOperation>,
     ) -> Result<ActorHostHandle>;
 }
-
-/// How long a host assigned no call gets to start its actor: a large database restores for
-/// minutes first.
-const ASSIGNMENT_TIMEOUT: Duration = Duration::from_secs(600);
 
 struct HttpAssignment(HostConnections);
 #[async_trait]
@@ -481,7 +554,7 @@ impl HostAssignment for HttpAssignment {
         // An operation's call runs inside the assignment and may take as long as a call to a
         // ready host, which has no time limit either: keep-alive pings notice a sandbox that is gone.
         if !has_operation {
-            request = request.timeout(ASSIGNMENT_TIMEOUT);
+            request = request.timeout(assignment::ASSIGNMENT_TIMEOUT);
         }
         let response = request.send().await.map_err(|error| {
             if has_operation && !error.is_connect() {

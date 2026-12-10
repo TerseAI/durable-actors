@@ -363,7 +363,13 @@ fn serve(mut connection: VsockStream, host: Pid) {
 fn handle(line: &str, host: Pid) -> Result<Value> {
     let request: Value = serde_json::from_str(line)?;
     match request["op"].as_str() {
-        Some("resume") => resume(&request),
+        Some("resume") => resume(&request, host),
+        Some("started") => {
+            let timeout = request["await_s"].as_f64().context("await_s missing")?;
+            // The host writes its readiness, a JSON object, once its actor has started.
+            await_state("started", |state| state.starts_with('{'), timeout)?;
+            Ok(json!({}))
+        }
         Some("clock") => {
             set_clock(&request)?;
             Ok(json!({}))
@@ -378,8 +384,14 @@ fn handle(line: &str, host: Pid) -> Result<Value> {
     }
 }
 
-fn resume(request: &Value) -> Result<Value> {
+fn resume(request: &Value, host: Pid) -> Result<Value> {
     let started = Instant::now();
+    // The host waits for these disks only once it has an actor, so the guest answers sooner.
+    thread::spawn(move || {
+        if mount_disks().is_err() {
+            let _ = kill(host, Signal::SIGKILL);
+        }
+    });
     let entropy = set_clock_and_entropy(request)?;
     randomize_ports(&entropy)?;
     let clock_ms = elapsed_ms(started);
@@ -390,19 +402,23 @@ fn resume(request: &Value) -> Result<Value> {
         mount_code()?;
     }
     hand_to_host(RESUME, token.as_bytes())?;
-    mount_slot()?;
-    mount_scratch()?;
-    fs::write(SLOT_MOUNTED, "")?;
-    let mounted_ms = elapsed_ms(started);
+    let handed_ms = elapsed_ms(started);
     let timeout = request["await_s"].as_f64().context("await_s missing")?;
-    await_state(&["ready"], Duration::from_secs_f64(timeout))?;
+    await_state("ready", |state| state == "ready", timeout)?;
     Ok(json!({
         "clock_ms": clock_ms,
         "limit_ms": limited_ms - clock_ms,
-        "mount_ms": mounted_ms - limited_ms,
-        "ready_ms": elapsed_ms(started) - mounted_ms,
+        "code_ms": handed_ms - limited_ms,
+        "ready_ms": elapsed_ms(started) - handed_ms,
         "realtime_ns": now_ns()?,
     }))
+}
+
+fn mount_disks() -> Result<()> {
+    mount_slot()?;
+    mount_scratch()?;
+    fs::write(SLOT_MOUNTED, "")?;
+    Ok(())
 }
 
 fn limit_memory(max_bytes: Option<u64>) -> Result<()> {
@@ -554,19 +570,19 @@ fn flush(device: &str) -> Result<()> {
     Ok(())
 }
 
-fn await_state(states: &[&str], timeout: Duration) -> Result<String> {
+fn await_state(name: &str, reached: impl Fn(&str) -> bool, timeout_s: f64) -> Result<()> {
     let changes = ready_file_changes()?;
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_s);
     loop {
         let state = read_state().unwrap_or_default();
-        if states.contains(&state.as_str()) {
-            return Ok(state);
+        if reached(&state) {
+            return Ok(());
         }
         if let Some(reason) = state.strip_prefix("failed: ") {
             bail!("the host failed: {reason}");
         }
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-            bail!("the host did not reach {states:?}");
+            bail!("the host did not reach {name}");
         };
         let mut poll = libc::pollfd {
             fd: std::os::fd::AsRawFd::as_raw_fd(&std::os::fd::AsFd::as_fd(changes)),

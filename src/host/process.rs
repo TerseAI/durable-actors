@@ -102,16 +102,10 @@ pub(super) async fn serve_assigned_host(
         sockets.clone(),
     );
     let mut started = false;
+    let mut activated_at_ms = None;
     let initialized = async {
-        let owner_epoch = initialize_executor(
-            &executor_connection,
-            &host,
-            &sockets,
-            &database,
-            &control_plane,
-            telemetry.as_ref(),
-        )
-        .await?;
+        let owner_epoch = host.activate().await?.owner_epoch;
+        activated_at_ms = Some(timings.elapsed_ms());
         let mut ready = HostReadiness {
             initial_reply: None,
             host_id: host_id.clone(),
@@ -141,6 +135,7 @@ pub(super) async fn serve_assigned_host(
         anyhow::Ok(ready)
     }
     .await;
+    timings.actor_activated_at_ms = activated_at_ms;
     let ready = match initialized {
         Ok(ready) => ready,
         Err(error) => {
@@ -237,27 +232,6 @@ pub(super) async fn serve_assigned_host(
     unregister_result
 }
 
-async fn initialize_executor(
-    connection: &ActorExecutorConnection,
-    host: &Arc<ActorHost>,
-    sockets: &Arc<super::sockets::HostSockets>,
-    database: &Arc<super::HostDatabase>,
-    control_plane: &Arc<ControlPlaneClient>,
-    telemetry: Option<&HostTelemetry>,
-) -> Result<u64> {
-    connection
-        .mark_ready(
-            host.actor().clone(),
-            Some(sockets.clone()),
-            Some(sockets.clone()),
-            Some(database.background(host.actor().clone())),
-            Some(control_plane.clone()),
-            telemetry.map(HostTelemetry::log_sink),
-        )
-        .await?;
-    Ok(host.activate().await?.owner_epoch)
-}
-
 struct PreparedActorHostResources {
     control_plane: Arc<ControlPlaneClient>,
     storage: Arc<super::storage::HostStorage>,
@@ -348,6 +322,12 @@ async fn prepare_actor_host(
         replication,
         node_cache.clone(),
     );
+    let sockets = Arc::new(super::sockets::HostSockets::new(
+        assignment.actor.clone(),
+        storage.clone(),
+        control_plane.clone(),
+    ));
+    let telemetry = HostTelemetry::from_env(control_plane.authorization())?;
     let started = timings.started_at;
     let storage_ready = async {
         let result = prepare_storage(
@@ -391,7 +371,20 @@ async fn prepare_actor_host(
             .await
         };
         timings.executor_ready_at_ms = Some(started.elapsed().as_secs_f64() * 1_000.0);
-        result
+        let (connection, javascript) = result?;
+        // Attaching needs no database, so it runs while the database opens.
+        connection
+            .mark_ready(
+                assignment.actor.clone(),
+                Some(sockets.clone()),
+                Some(sockets.clone()),
+                Some(database.background(assignment.actor.clone())),
+                Some(control_plane.clone()),
+                telemetry.as_ref().map(HostTelemetry::log_sink),
+            )
+            .await?;
+        timings.executor_attached_at_ms = Some(started.elapsed().as_secs_f64() * 1_000.0);
+        Ok((connection, javascript))
     };
     let (lease, executor) = tokio::join!(storage_ready, executor_ready);
     let (lease, renewal) = lease?;
@@ -403,12 +396,6 @@ async fn prepare_actor_host(
             return Err(error);
         }
     };
-    let sockets = Arc::new(super::sockets::HostSockets::new(
-        assignment.actor.clone(),
-        storage.clone(),
-        control_plane.clone(),
-    ));
-    let telemetry = HostTelemetry::from_env(control_plane.authorization())?;
     let executor = executor_connection.executor();
     let executor: Arc<dyn ActorExecutor> = match ExecutorCgroup::from_env() {
         Some(cgroup) => Arc::new(MemoryWatchedExecutor::new(
@@ -518,6 +505,9 @@ pub(super) struct HostStartupTimings {
     storage_ready_at_ms: Option<f64>,
     database_ready_at_ms: Option<f64>,
     executor_ready_at_ms: Option<f64>,
+    executor_attached_at_ms: Option<f64>,
+    actor_activated_at_ms: Option<f64>,
+    pub(super) assignment_waited_ms: Option<f64>,
     replication_ready_at_ms: Option<f64>,
     javascript_spawned_at_ms: Option<f64>,
     lease_registered_at_ms: Option<f64>,
@@ -534,6 +524,9 @@ impl HostStartupTimings {
             storage_ready_at_ms: None,
             database_ready_at_ms: None,
             executor_ready_at_ms: None,
+            executor_attached_at_ms: None,
+            actor_activated_at_ms: None,
+            assignment_waited_ms: None,
             replication_ready_at_ms: None,
             javascript_spawned_at_ms: None,
             lease_registered_at_ms: None,
@@ -568,6 +561,9 @@ fn log_startup(
         storage_ready_at_ms = timings.storage_ready_at_ms,
         database_ready_at_ms = timings.database_ready_at_ms,
         executor_ready_at_ms = timings.executor_ready_at_ms,
+        executor_attached_at_ms = timings.executor_attached_at_ms,
+        actor_activated_at_ms = timings.actor_activated_at_ms,
+        assignment_waited_ms = timings.assignment_waited_ms,
         replication_ready_at_ms = timings.replication_ready_at_ms,
         javascript_spawned_at_ms = timings.javascript_spawned_at_ms,
         lease_registered_at_ms = timings.lease_registered_at_ms,

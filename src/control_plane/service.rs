@@ -1790,6 +1790,7 @@ impl SandboxHostProvisioner {
         if let Some(operation) = &mut request.initial_operation {
             operation.routing_ms += elapsed_ms(started_at);
         }
+        let prepared_at_ms = elapsed_ms(started_at);
         let handle = match self.ensure_host(&request).await {
             Ok(handle) => handle,
             Err(error) => {
@@ -1908,6 +1909,9 @@ impl SandboxHostProvisioner {
             provider_route_read_at_ms = provisioning.as_ref().and_then(|value| value.route_read_at_ms),
             provider_provider_completed_at_ms = provisioning.as_ref().map(|value| value.completed_at_ms),
             secrets_ms = provisioning.as_ref().and_then(|value| value.secrets_ms),
+            assignment_sent_ms = provisioning.as_ref().and_then(|value| value.assignment_sent).map(|sent| sent.as_secs_f64() * 1000.0),
+            created_ms = provisioning.as_ref().and_then(|value| value.created).map(|created| created.as_secs_f64() * 1000.0),
+            prepared_at_ms,
             lease_validated_at_ms,
             completed_at_ms = elapsed_ms(started_at),
             outcome = "ready",
