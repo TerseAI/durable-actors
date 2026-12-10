@@ -389,6 +389,20 @@ impl ControlPlaneService {
             .await
     }
 
+    pub(super) async fn served_home_region(
+        &self,
+        actor: &ActorKey,
+        requested: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(requested) = requested else {
+            return Ok(None);
+        };
+        let spec = self.runtime_deployment(&actor.project_id).await?;
+        Ok(spec
+            .is_some_and(|spec| served_region(&spec, actor, self.region.as_deref(), requested))
+            .then(|| requested.into()))
+    }
+
     pub(super) fn validate_home_region(&self, assignment: Option<&str>) -> Result<()> {
         if let Some(assignment) = assignment {
             crate::placement::validate_region(assignment)?;
@@ -428,16 +442,6 @@ impl ControlPlaneService {
         actor.validate()?;
         self.validate_home_region(home_region)?;
         if let Some(RouteEntry::Active(cached)) = self.routes.get(actor).await {
-            if let Some(assigned) = home_region
-                && (assigned != cached.placement.home_region
-                    || (!cached.overrides_regions
-                        && self
-                            .region
-                            .as_deref()
-                            .is_some_and(|region| region != assigned)))
-            {
-                return Err(RegionConflict.into());
-            }
             return self.issue_actor_target(
                 actor,
                 RoutedActor {
@@ -835,20 +839,17 @@ impl ControlPlaneService {
             .sandboxes
             .get(&actor.actor_name)
             .is_some_and(|options| options.regions.is_some());
-        if !overrides_regions && let (Some(default), Some(assigned)) = (&self.region, home_region) {
-            if default != assigned {
-                return Err(RegionConflict.into());
-            }
-        }
+        let home_region = home_region
+            .filter(|assigned| served_region(&spec, actor, self.region.as_deref(), assigned));
         if let Some(timings) = timings.as_deref_mut() {
             timings.deployment_loaded_at_ms = Some(timings.elapsed_ms());
         }
         let (current, owner_hint) = owner?;
-        if let (Some(assigned), Some(placement)) = (home_region, current.as_ref())
-            && assigned != placement.home_region
-        {
-            return Err(RegionConflict.into());
-        }
+        let home_region = home_region.filter(|assigned| {
+            current
+                .as_ref()
+                .is_none_or(|placement| placement.home_region == *assigned)
+        });
         let regions =
             placement_regions(&spec, actor, storage_region, home_region, current.as_ref())?;
         if let Some(timings) = timings.as_deref_mut() {
@@ -939,7 +940,9 @@ impl ControlPlaneService {
                         .filter(|placement| placement.lease.expires_at_ms > now);
                     if let Some(placement) = &current {
                         if !regions.contains(&placement.home_region) {
-                            return Err(RegionConflict.into());
+                            return Err(
+                                RegionConflict::new(&placement.home_region, &regions).into()
+                            );
                         }
                         if let Some(mut target) = self.active_target(actor, &current, spec).await? {
                             target.host_state = HostState::Cold;
@@ -1301,8 +1304,10 @@ fn placement_regions(
     if let Some(region) =
         assignment.or_else(|| current.map(|placement| placement.home_region.as_str()))
     {
-        if allowed.is_some_and(|regions| !regions.iter().any(|allowed| allowed == region)) {
-            return Err(RegionConflict.into());
+        if let Some(regions) = allowed
+            && !regions.iter().any(|allowed| allowed == region)
+        {
+            return Err(RegionConflict::new(region, regions).into());
         }
         return Ok(vec![region.into()]);
     }
@@ -1320,13 +1325,46 @@ fn placement_regions(
     Ok(regions)
 }
 
+/// A requested homeRegion is a hint: one this deployment cannot serve falls back to the actor's
+/// owner region, then the class's allowed regions, then the control-plane region.
+fn served_region(
+    spec: &HostLaunchSpec,
+    actor: &ActorKey,
+    control_plane: Option<&str>,
+    region: &str,
+) -> bool {
+    match spec
+        .sandboxes
+        .get(&actor.actor_name)
+        .and_then(|options| options.regions.as_ref())
+    {
+        Some(allowed) => allowed.iter().any(|allowed| allowed == region),
+        None => control_plane.is_none_or(|served| served == region),
+    }
+}
+
 #[derive(Debug)]
-pub(super) struct RegionConflict;
+pub(super) struct RegionConflict {
+    region: String,
+    allowed: Vec<String>,
+}
+
+impl RegionConflict {
+    fn new(region: &str, allowed: &[String]) -> Self {
+        Self {
+            region: region.into(),
+            allowed: allowed.to_vec(),
+        }
+    }
+}
 
 impl std::fmt::Display for RegionConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "homeRegion conflicts with the control-plane region, allowed sandbox regions, or existing actor ownership",
+        write!(
+            f,
+            "actor home region {} is not among the allowed regions {}",
+            self.region,
+            self.allowed.join(", ")
         )
     }
 }

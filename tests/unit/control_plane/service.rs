@@ -467,7 +467,7 @@ async fn sandbox_regions_constrain_new_and_existing_actors() -> Result<()> {
     for (existing, assigned, failures, succeeds, attempts) in [
         (None, None, vec![], true, 1),
         (None, Some("canada"), vec![], true, 1),
-        (None, Some("europe-west"), vec![], false, 0),
+        (None, Some("europe-west"), vec![], true, 1),
         (Some("canada"), None, vec![], true, 1),
         (Some("europe-west"), None, vec![], false, 0),
         (None, None, vec!["north-america-east"], true, 2),
@@ -532,7 +532,7 @@ async fn sandbox_regions_constrain_new_and_existing_actors() -> Result<()> {
                 .all(|region| ["canada", "north-america-east"].contains(&region.as_str()))
         );
         if succeeds {
-            if let Some(region) = existing.or(assigned) {
+            if let Some(region) = existing.or(assigned.filter(|region| *region != "europe-west")) {
                 assert_eq!(calls[0], region);
             }
         }
@@ -1989,29 +1989,18 @@ async fn regional_discovery_allows_omitted_home_region() -> Result<()> {
                     server.abort();
                     continue;
                 }
-                body["homeRegion"] = "north-america-east".into();
-                assert_eq!(
-                    client
+                for requested in ["north-america-east", "north-america-west"] {
+                    body["homeRegion"] = requested.into();
+                    let grant: serde_json::Value = client
                         .post(&url)
                         .bearer_auth("api-key")
                         .json(&body)
                         .send()
                         .await?
-                        .status(),
-                    reqwest::StatusCode::CONFLICT
-                );
-                if existing {
-                    body["homeRegion"] = "north-america-west".into();
-                    assert_eq!(
-                        client
-                            .post(&url)
-                            .bearer_auth("api-key")
-                            .json(&body)
-                            .send()
-                            .await?
-                            .status(),
-                        reqwest::StatusCode::CONFLICT
-                    );
+                        .error_for_status()?
+                        .json()
+                        .await?;
+                    assert_eq!(grant["homeRegion"], expected_region);
                 }
                 server.abort();
             }
