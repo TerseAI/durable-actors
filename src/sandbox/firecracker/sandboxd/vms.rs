@@ -138,7 +138,7 @@ impl Vms {
         let memory = Budget::new(config.memory_mib);
         Arc::new(Self {
             size_snapshots: Arc::new(SizeSnapshots::new(memory.clone())),
-            code: CodeDisks::new(&config, memory.clone()),
+            code: CodeDisks::new(&config, memory.clone(), bases.bucket()),
             memory,
             cpu: Budget::new(config.cpu_millis),
             parked: ParkedDatabases::new(
@@ -582,7 +582,7 @@ impl Vms {
         parked: Option<PathBuf>,
         bundle: Option<&ActorBundle>,
     ) -> Result<Furnished> {
-        let code = self.code.link_into(&self.config, jail, bundle)?;
+        let code = self.code.link_into(&self.config, jail, bundle).await?;
         let snapshot = self
             .size_snapshots
             .get(&self.config, size)

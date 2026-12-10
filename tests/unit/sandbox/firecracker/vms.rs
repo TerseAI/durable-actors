@@ -75,6 +75,7 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
             rootfs: "rootfs.ext4".into(),
             netns_script: "netns.sh".into(),
             bun: "bun".into(),
+            bun_version: None,
         },
         guest: GuestSettings {
             dns: "169.254.169.254".into(),
