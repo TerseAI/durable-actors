@@ -82,20 +82,41 @@ fn bundle() -> ActorBundle {
 mod compiling {
     use super::*;
 
-    const ACTOR: &str = r#"import { Actor } from "durable-actors";
-    class Counter extends Actor {
-        count = 0;
-        async increment() { return ++this.count; }
-    }
-    export const actors = { Counter };
-    export const version = 1;
-    export const schemas = [{ actorName: "Counter", fields: [] }];
+    const BUILDER: &str = r#"
+    import { mkdir, symlink, writeFile } from "node:fs/promises";
+    import path from "node:path";
+    const [sdk, root] = process.argv.slice(1);
+    const { buildActor } = await import(path.join(sdk, "dist/compiler/actor-build.js"));
+    const dependency = path.join(root, "node_modules/commonjs-dependency");
+    await mkdir(dependency, { recursive: true });
+    await mkdir(path.join(root, "src"));
+    await symlink(sdk, path.join(root, "node_modules/durable-actors"), "dir");
+    await writeFile(path.join(root, "package.json"), JSON.stringify({ type: "module" }));
+    await writeFile(path.join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: {
+        target: "ES2022", module: "NodeNext", strict: true, skipLibCheck: true,
+        typeRoots: [path.join(sdk, "node_modules/@types")] } }));
+    await writeFile(path.join(dependency, "package.json"), JSON.stringify({ main: "index.js", types: "index.d.ts" }));
+    await writeFile(path.join(dependency, "index.d.ts"), "declare const dependency: Record<string, string>\nexport = dependency\n");
+    await writeFile(path.join(dependency, "index.js"),
+        'module.exports = { events: typeof require("node:events").EventEmitter, dirname: __dirname }');
+    await writeFile(path.join(root, "src/actors.ts"), `import { Actor } from "durable-actors";
+        import dependency from "commonjs-dependency";
+        export class Counter extends Actor {
+            static readonly dependency = dependency;
+            async read(): Promise<number> { return 7 }
+        }`);
+    await buildActor(path.join(root, "src/actors.ts"), path.join(root, "files/actors.mjs"));
     "#;
 
-    const LOADER: &str = r#"const [sdk, entry] = process.argv.slice(1);
-    const { loadActorEntrypoint } = await import(`${sdk}/host/actor-entrypoint.ts`);
-    const exports = Object.keys(await import(entry)).sort();
-    console.log(JSON.stringify({ exports, actors: await loadActorEntrypoint(entry) }));
+    const LOADER: &str = r#"
+    const [sdk, entry] = process.argv.slice(1);
+    const { loadActorEntrypoint } = await import(`${sdk}/dist/host/actor-entrypoint.js`);
+    const artifact = await import(entry);
+    console.log(JSON.stringify({
+        exports: Object.keys(artifact).sort(),
+        actors: await loadActorEntrypoint(entry),
+        dependency: artifact.actors.Counter.dependency,
+    }));
     "#;
 
     #[tokio::test]
@@ -162,36 +183,41 @@ mod compiling {
     }
 
     #[tokio::test]
-    #[ignore = "needs the SDK's dependencies, installed after the unit tests in CI"]
-    async fn a_compiled_actor_loads_with_its_exports_and_the_sdk() -> Result<()> {
+    #[ignore = "needs the built SDK, which CI builds after the unit tests"]
+    async fn an_actor_from_the_sdk_compiler_loads_from_bytecode() -> Result<()> {
         let bun = bun().context("bun is not installed")?;
-        let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk/src");
+        let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk");
         let root = tempfile::tempdir()?;
-        let package = root.path().join("node_modules/durable-actors");
-        std::fs::create_dir_all(&package)?;
-        std::fs::write(
-            package.join("package.json"),
-            r#"{"type":"module","main":"index.js"}"#,
-        )?;
-        let index = format!("export * from {:?};\n", sdk.join("index.ts"));
-        std::fs::write(package.join("index.js"), index)?;
-        let files = code(root.path(), ACTOR)?;
+        let files = root.path().join("files");
+        let built = std::process::Command::new(&bun)
+            .args(["-e", BUILDER])
+            .args([&sdk, root.path()])
+            .output()?;
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
 
         assert!(compile(&bun, &files, &bundle()).await);
 
+        assert!(files.join(BYTECODE).exists());
         let loaded = std::process::Command::new(&bun)
+            .env("BUN_JSC_verboseDiskCache", "1")
             .args(["-e", LOADER])
             .args([sdk, files.join(ENTRY)])
             .output()?;
-        let stdout = String::from_utf8_lossy(&loaded.stdout);
-        assert!(
-            loaded.status.success(),
-            "{}",
-            String::from_utf8_lossy(&loaded.stderr)
-        );
+        let stderr = String::from_utf8_lossy(&loaded.stderr);
+        assert!(loaded.status.success(), "{stderr}");
+        assert!(stderr.contains("Cache hit for sourceCode"), "{stderr}");
+        let loaded: serde_json::Value = serde_json::from_slice(&loaded.stdout)?;
         assert_eq!(
-            stdout.trim(),
-            r#"{"exports":["actors","schemas","version"],"actors":["Counter"]}"#
+            loaded,
+            serde_json::json!({
+                "exports": ["actors", "schemas", "version"],
+                "actors": ["Counter"],
+                "dependency": { "events": "function", "dirname": files },
+            })
         );
         Ok(())
     }

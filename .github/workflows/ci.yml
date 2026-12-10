@@ -96,6 +96,8 @@ jobs:
             - run: bun run --bun --cwd sdk build
             - name: Check the npm package and packaged actors on Bun
               run: bun run --bun --cwd sdk package:check
+            - name: Load code compiled to bytecode with the built SDK
+              run: cargo test --locked --lib code_disk -- --ignored
             - run: cargo build --locked
             - name: Run the alarm retry end-to-end test
               working-directory: sdk
