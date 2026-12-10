@@ -245,9 +245,10 @@ impl Vms {
             .await
         {
             Err(CreateError::Failed(error)) if error.is::<FromDeploymentSnapshot>() => {
+                let rejected = error.downcast_ref::<SnapshotRejected>().is_some();
                 tracing::warn!(event = "firecracker_deployment_snapshot_restore_failed",
-                    vm = %request.name, error = %format!("{error:#}"));
-                if let Some(key) = &code {
+                    vm = %request.name, discarded = rejected, error = %format!("{error:#}"));
+                if let (true, Some(key)) = (rejected, &code) {
                     self.code.discard(size, key).await;
                 }
                 self.reserve_and_start(&request, size, None).await
@@ -1155,16 +1156,27 @@ pub(super) async fn load_snapshot(
 }
 
 async fn load(jail: &Jail, memory: serde_json::Value) -> Result<()> {
-    jail.api(
-        "PUT",
-        "/snapshot/load",
-        json!({
-            "snapshot_path": "vmstate",
-            "mem_backend": memory,
-            "resume_vm": true,
-        }),
-    )
-    .await
+    let loaded = jail
+        .api(
+            "PUT",
+            "/snapshot/load",
+            json!({
+                "snapshot_path": "vmstate",
+                "mem_backend": memory,
+                "resume_vm": true,
+            }),
+        )
+        .await;
+    loaded.map_err(rejected_by_firecracker)
+}
+
+/// Only Firecracker's own refusal says the snapshot is bad; a refused connection or a timeout
+/// says nothing about it.
+fn rejected_by_firecracker(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<reqwest::Error>() {
+        Some(_) => error,
+        None => error.context(SnapshotRejected),
+    }
 }
 
 struct Furnished {
@@ -1293,6 +1305,15 @@ fn code_key(request: &CreateVm) -> Option<String> {
 
 #[derive(Debug)]
 struct FromDeploymentSnapshot;
+
+#[derive(Debug)]
+struct SnapshotRejected;
+
+impl std::fmt::Display for SnapshotRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Firecracker rejected the snapshot")
+    }
+}
 
 impl std::fmt::Display for FromDeploymentSnapshot {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

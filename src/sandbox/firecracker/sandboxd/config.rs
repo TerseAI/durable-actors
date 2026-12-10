@@ -74,7 +74,10 @@ impl SandboxdConfig {
             },
             cells: or("SANDBOXD_CELLS", "256").parse()?,
             restore_concurrency: or("SANDBOXD_RESTORE_CONCURRENCY", "128").parse()?,
-            standby_vmms: or("SANDBOXD_STANDBY_VMMS", "16").parse()?,
+            standby_vmms: match std::env::var("SANDBOXD_STANDBY_VMMS") {
+                Ok(count) => count.parse()?,
+                Err(_) => standby_vmms_for(online_cpus()?, or("SANDBOXD_CELLS", "256").parse()?),
+            },
             huge_pages: or("SANDBOXD_HUGE_PAGES", "0") == "1",
             uncapped_vcpus: match std::env::var("SANDBOXD_UNCAPPED_VCPUS") {
                 Ok(vcpus) => vcpus.parse()?,
@@ -145,6 +148,12 @@ impl SandboxdConfig {
 }
 
 /// Firecracker runs at most 32 vCPUs in a VM.
+/// A burst beyond the standby VMMs spawns Firecracker as it restores; four per vCPU covered every
+/// burst measured, and an idle one holds only a few MiB.
+pub(super) fn standby_vmms_for(vcpus: u32, cells: u32) -> usize {
+    (vcpus as usize * 4).max(16).min(cells as usize)
+}
+
 fn node_vcpus() -> Result<u32> {
     Ok(online_cpus()?.min(32))
 }
