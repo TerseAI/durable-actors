@@ -50,7 +50,8 @@ impl SizeSnapshot {
         Self {
             vmstate: directory.join("vmstate"),
             memory: directory.join("memory"),
-            hot: directory.join("hot"),
+            // Named anew when what a restore records changes, so nodes record again.
+            hot: directory.join("hot.v2"),
         }
     }
 

@@ -14,18 +14,28 @@ pub(crate) struct HostConnections {
 
 impl HostConnections {
     pub fn new() -> Result<Self> {
-        let mut builder = TokioResolver::builder_tokio()?;
-        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
-        Self::with_resolver(Arc::new(DnsResolver(builder.build()?)))
+        Self::pinging(Duration::from_secs(20), Duration::from_secs(5))
     }
 
-    fn with_resolver(resolver: Arc<dyn Resolve>) -> Result<Self> {
+    /// Pings each connection every `interval` and drops it when a ping goes unanswered for
+    /// `timeout`, failing its calls.
+    pub fn pinging(interval: Duration, timeout: Duration) -> Result<Self> {
+        let mut builder = TokioResolver::builder_tokio()?;
+        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
+        Self::with_resolver(Arc::new(DnsResolver(builder.build()?)), interval, timeout)
+    }
+
+    fn with_resolver(
+        resolver: Arc<dyn Resolve>,
+        interval: Duration,
+        timeout: Duration,
+    ) -> Result<Self> {
         Ok(Self {
             client: reqwest::Client::builder()
                 .dns_resolver(resolver.clone())
                 .http2_prior_knowledge()
-                .http2_keep_alive_interval(Duration::from_secs(20))
-                .http2_keep_alive_timeout(Duration::from_secs(5))
+                .http2_keep_alive_interval(interval)
+                .http2_keep_alive_timeout(timeout)
                 .http2_keep_alive_while_idle(true)
                 .pool_idle_timeout(Duration::from_secs(60))
                 .pool_max_idle_per_host(1)

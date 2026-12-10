@@ -209,7 +209,13 @@ impl Vms {
         })
     }
 
-    pub async fn create(self: &Arc<Self>, request: CreateVm) -> Result<SpareHandle, CreateError> {
+    /// `received` is when its request arrived, before the caller was authorized.
+    pub async fn create(
+        self: &Arc<Self>,
+        request: CreateVm,
+        received: Instant,
+    ) -> Result<SpareHandle, CreateError> {
+        let received_ms = received.elapsed().as_secs_f64() * 1000.0;
         let size = self.size(&request.resources);
         // A new size's snapshot is built before the VM's memory is held, so the two never add up.
         self.size_snapshots
@@ -221,7 +227,7 @@ impl Vms {
         match self.start(&request, size, reserved).await {
             Ok(vm) => {
                 tracing::info!(event = "firecracker_vm_started", vm = %request.name, size = %size.key(),
-                    duration_ms = started.elapsed().as_secs_f64() * 1000.0);
+                    received_ms, duration_ms = started.elapsed().as_secs_f64() * 1000.0);
                 Ok(vm)
             }
             Err(error) => {
@@ -446,15 +452,20 @@ impl Vms {
             code: furnished.code,
             timeout: self.config.ready_timeout,
         };
-        load_snapshot(&jail, furnished.memory, Some(furnished.hot)).await?;
+        let recording = !furnished.hot.exists();
+        let (actor_started, starts) = std::sync::mpsc::channel();
+        load_snapshot(&jail, furnished.memory, Some(furnished.hot), starts).await?;
         let loaded = marks.lap();
         let steps = resume(&jail, start, &request.name).await?;
         let guest = marks.lap();
+        if recording {
+            tokio::spawn(stop_recording_once_started(jail.clone(), actor_started));
+        }
         tracing::info!(event = "firecracker_vm_marks", vm = %request.name,
             queued_ms = queued, prepared_ms = prepared, spawned_ms = spawned, wired_ms = wired,
             loaded_ms = loaded, guest_ms = guest, code_disk = furnished.code,
             guest_clock_ms = steps.clock_ms, guest_limit_ms = steps.limit_ms,
-            guest_mount_ms = steps.mount_ms, guest_ready_ms = steps.ready_ms);
+            guest_code_ms = steps.code_ms, guest_ready_ms = steps.ready_ms);
         Ok(self.handle(&request.name, cell, token))
     }
 
@@ -912,10 +923,11 @@ pub(super) async fn load_snapshot(
     jail: &Jail,
     memory: Option<File>,
     hot: Option<PathBuf>,
+    actor_started: std::sync::mpsc::Receiver<()>,
 ) -> Result<()> {
     let (memory, starts) = match memory {
         Some(memory) => {
-            let starts = super::page_faults::serve(jail, memory, hot)?;
+            let starts = super::page_faults::serve(jail, memory, hot, actor_started)?;
             (
                 json!({"backend_type": "Uffd", "backend_path": super::page_faults::SOCKET}),
                 Some(starts),
@@ -965,7 +977,7 @@ struct GuestStart<'a> {
 struct GuestSteps {
     clock_ms: f64,
     limit_ms: f64,
-    mount_ms: f64,
+    code_ms: f64,
     ready_ms: f64,
 }
 
@@ -986,9 +998,15 @@ async fn resume(jail: &Jail, start: GuestStart<'_>, name: &str) -> Result<GuestS
     Ok(GuestSteps {
         clock_ms: step("clock_ms"),
         limit_ms: step("limit_ms"),
-        mount_ms: step("mount_ms"),
+        code_ms: step("code_ms"),
         ready_ms: step("ready_ms"),
     })
+}
+
+async fn stop_recording_once_started(jail: Jail, actor_started: std::sync::mpsc::Sender<()>) {
+    let waiting = json!({"op": "started", "await_s": super::page_faults::RECORDING.as_secs_f64()});
+    let _ = jail.guest(waiting).await;
+    let _ = actor_started.send(());
 }
 
 /// The clock a guest was given lagged by the time its request took to arrive; sets it again now

@@ -16,6 +16,7 @@ use super::{
 };
 use crate::sandbox::SpareHandle;
 
+mod assigning;
 mod bases;
 mod code_disk;
 mod config;
@@ -28,6 +29,7 @@ mod size_snapshots;
 mod telemetry;
 mod vms;
 
+pub(crate) use assigning::OUTCOME;
 use config::SandboxdConfig;
 use vms::{CreateError, Retired, Vms};
 
@@ -54,6 +56,7 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
         .route("/drain", post(drain))
         .route("/size_snapshots", post(prepare_sizes))
         .layer(middleware::from_fn_with_state(verifier, authorize))
+        .layer(axum::Extension(hosts()?))
         .with_state(vms.clone());
     axum::serve(listener, routes)
         .with_graceful_shutdown(drained(vms, shutdown))
@@ -127,9 +130,12 @@ async fn copy_images(config: &SandboxdConfig) -> Result<()> {
 /// 500, not 503: the control plane would take 503 to mean the node is full.
 async fn authorize(
     State(verifier): State<Arc<dyn Verifier>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
+    request
+        .extensions_mut()
+        .insert(Received(std::time::Instant::now()));
     let token = request
         .headers()
         .get(axum::http::header::AUTHORIZATION)
@@ -164,26 +170,35 @@ async fn inventory(State(vms): State<Arc<Vms>>) -> Json<Inventory> {
 
 async fn create(
     State(vms): State<Arc<Vms>>,
-    Json(request): Json<CreateVm>,
-) -> Result<Json<SpareHandle>, (StatusCode, String)> {
-    valid_name(&request.name).map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
-    // A caller that gives up must not cancel a start halfway: its cell and memory would be lost.
-    let created = tokio::spawn(async move { vms.create(request).await }).await;
-    match created.unwrap_or_else(|error| Err(CreateError::Failed(error.into()))) {
-        Ok(spare) => Ok(Json(spare)),
-        Err(error) => {
-            let status = match &error {
-                CreateError::Exists => StatusCode::CONFLICT,
-                CreateError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-                CreateError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            if let CreateError::Failed(_) = &error {
-                tracing::warn!(event = "firecracker_vm_start_failed", error = %error,
-                    "Firecracker VM did not start");
-            }
-            Err((status, error.to_string()))
-        }
+    axum::Extension(hosts): axum::Extension<reqwest::Client>,
+    axum::Extension(Received(received)): axum::Extension<Received>,
+    body: axum::body::Body,
+) -> Response {
+    assigning::create(Arc::new(vms), hosts, body, received).await
+}
+
+#[async_trait::async_trait]
+impl assigning::Starter for Arc<Vms> {
+    async fn start(
+        &self,
+        request: CreateVm,
+        received: std::time::Instant,
+    ) -> Result<SpareHandle, CreateError> {
+        self.create(request, received).await
     }
+
+    async fn retire(&self, name: &str) {
+        Vms::retire(self, name).await;
+    }
+}
+
+/// When a request arrived, before its caller was authorized.
+#[derive(Clone, Copy)]
+struct Received(std::time::Instant);
+
+/// Its keep-alive pings notice a host that is gone while its call, which has no time limit, runs.
+fn hosts() -> Result<reqwest::Client> {
+    Ok(crate::sandbox::connections::HostConnections::new()?.client)
 }
 
 async fn retire(State(vms): State<Arc<Vms>>, Path(name): Path<String>) -> StatusCode {

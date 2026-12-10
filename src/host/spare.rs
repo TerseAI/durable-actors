@@ -46,6 +46,7 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     let runtime = executor_runtime(None, configured_runtime.as_deref())?;
     let mut javascript = spawn_executor_process(true, &mut ipc, runtime)?;
     let resumes = std::env::var_os("DURABLE_ACTORS_SPARE_RESUME_FILE");
+    let restored = resumes.is_some();
     let (executor, storage, mut connections, node_cache, token) = match resumes {
         Some(resume) => {
             Box::pin(warm_across_snapshot(
@@ -59,6 +60,7 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
         None => Box::pin(warm(ipc, &javascript)).await?,
     };
     ensure!(token.len() >= 32, "spare token is too short");
+    let resumed = std::time::Instant::now();
     let (send, mut receive) = tokio::sync::oneshot::channel();
     let stop = tokio_util::sync::CancellationToken::new();
     let stop_guard = stop.clone().drop_guard();
@@ -101,7 +103,8 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     };
     let (control_plane, guest_keys) = connections.context("spare connections missing")?;
     tokio::fs::remove_file(&ready).await?;
-    let timings = HostStartupTimings::start();
+    let mut timings = HostStartupTimings::start();
+    timings.assignment_waited_ms = Some(resumed.elapsed().as_secs_f64() * 1000.0);
     let configured = assigned_config(&assigned.environment, runtime).and_then(|config| {
         if let Some(keys) = &guest_keys {
             keys.set(&assigned.environment, &config.invocation_auth.public_keys)?;
@@ -109,7 +112,13 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
         Ok(config)
     });
     let result = match configured {
-        Ok(config) => {
+        Ok(mut config) => {
+            // Its guest stops recording the VM's hot memory once the host writes its readiness here.
+            if restored {
+                config
+                    .ready_file
+                    .get_or_insert_with(|| ready.clone().into());
+            }
             let warm = WarmHost {
                 secrets: assigned.secrets,
                 operation: assigned.operation,

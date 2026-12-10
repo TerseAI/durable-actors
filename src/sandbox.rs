@@ -221,6 +221,12 @@ pub struct ActorHostProvisioning {
     /// How long resolving the project's secrets took, beside or ahead of the sandbox's start.
     #[serde(default)]
     pub secrets_ms: Option<u64>,
+    /// From the VM's create to its assignment following, the control plane's own work meanwhile.
+    #[serde(skip)]
+    pub assignment_sent: Option<std::time::Duration>,
+    /// From the VM's create to its host's readiness.
+    #[serde(skip)]
+    pub created: Option<std::time::Duration>,
     #[serde(default)]
     pub command_spawned_at_ms: Option<u64>,
     #[serde(default)]

@@ -25,6 +25,7 @@ impl Segment {
             1,
         );
         let prepared = storage.prepared.lock().unwrap().take();
+        let preopened = prepared.is_some();
         let prepared = match prepared {
             Some(prepared) => {
                 ensure!(
@@ -68,6 +69,7 @@ impl Segment {
                 .map(|replica| replica.bucket.as_str())
                 .collect::<Vec<_>>()
                 .join(","),
+            preopened,
             open_ms,
             manifest_ms = started.elapsed().as_secs_f64() * 1000.0 - open_ms,
             duration_ms = started.elapsed().as_secs_f64() * 1000.0
