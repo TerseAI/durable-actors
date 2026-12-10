@@ -44,6 +44,8 @@ const CGROUPS: &str = "/sys/fs/cgroup";
 const VM_CGROUP: &str = "/sys/fs/cgroup/vm";
 const HOST_CGROUP: &str = "/sys/fs/cgroup/vm/host";
 const ACTOR_CGROUP: &str = "/sys/fs/cgroup/vm/actor";
+// Half the VM's 128 MiB over the actor's limit, which the kernel and the host process share.
+const SQLITE_HEAP_LIMIT_MIB: &str = "64";
 /// Size snapshots attach the drives in this order.
 const SLOT_DISK: &str = "/dev/vdb";
 const CODE_DISK: &str = "/dev/vdc";
@@ -183,6 +185,10 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
         ("DURABLE_ACTORS_GUEST_SLOT_MOUNTED", SLOT_MOUNTED),
         ("DURABLE_ACTORS_EXECUTOR_SOCKET", "/tmp/executor.sock"),
         ("DURABLE_ACTORS_EXECUTOR_CGROUP", ACTOR_CGROUP),
+        (
+            "DURABLE_ACTORS_SQLITE_HEAP_LIMIT_MIB",
+            SQLITE_HEAP_LIMIT_MIB,
+        ),
         ("DURABLE_ACTORS_EXECUTOR_UID", executor_uid.as_str()),
         ("DURABLE_ACTORS_EXECUTOR_RUNTIME", "typescript"),
         ("DURABLE_ACTORS_BUN", "/usr/local/bin/bun"),
@@ -254,8 +260,9 @@ pub(crate) fn exit_reason(code: i32, oom_killed: bool) -> String {
     }
 }
 
+/// Counts the host process too: the kernel kills it, not the actor, when the VM runs out.
 fn oom_killed() -> bool {
-    crate::host::executor_cgroup::oom_kills(Path::new(ACTOR_CGROUP)) > 0
+    crate::host::executor_cgroup::oom_kills(Path::new(VM_CGROUP)) > 0
 }
 
 /// Customer code writes these lines, so each and the queue are capped rather than growing guest

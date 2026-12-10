@@ -806,6 +806,9 @@ async fn commit_outcome(
             } else {
                 Recovery::Reset
             };
+            if scope.ran_out_of_memory() {
+                return (Ok(failed(OUT_OF_MEMORY, SQLITE_OUT_OF_MEMORY)), recovery);
+            }
             let code = match failure.code.as_str() {
                 "resource_exhausted" => "resource_exhausted",
                 OUT_OF_MEMORY => OUT_OF_MEMORY,
@@ -906,6 +909,8 @@ fn complete_with_state(
     }
     Ok(ActorExecutionResult::Completed { result, effects })
 }
+
+const SQLITE_OUT_OF_MEMORY: &str = "the actor's SQL query ran out of memory";
 
 fn failed(code: &str, message: impl Into<String>) -> ActorExecutionResult {
     ActorExecutionResult::Failed {

@@ -24,6 +24,7 @@ mod session;
 mod sqlite;
 use session::DatabaseSession;
 pub(super) use sqlite::ALLOWED_PRAGMAS as READ_PRAGMAS;
+pub(super) use sqlite::limit_heap as limit_sqlite_heap;
 
 #[async_trait]
 pub(crate) trait ActorStorage: Send + Sync {
@@ -180,6 +181,7 @@ impl HostDatabase {
                 committed: AtomicU64::new(0),
                 active: AtomicBool::new(true),
                 rows_written: AtomicU64::new(0),
+                out_of_memory: AtomicBool::new(false),
             }),
         })
     }
@@ -321,6 +323,10 @@ impl DatabaseInvocation {
         self.scope.rows_written.load(Ordering::Relaxed)
     }
 
+    pub(super) fn ran_out_of_memory(&self) -> bool {
+        self.scope.out_of_memory.load(Ordering::Acquire)
+    }
+
     /// `result` is `None` when it passes on as it arrives, which only a call that wrote nothing
     /// can do.
     pub(super) async fn complete(
@@ -373,6 +379,7 @@ struct InvocationScope {
     committed: AtomicU64,
     active: AtomicBool,
     rows_written: AtomicU64,
+    out_of_memory: AtomicBool,
 }
 
 #[derive(Default)]
@@ -574,6 +581,9 @@ impl DatabaseService {
                 scope
                     .rows_written
                     .fetch_add(rows_written, Ordering::Relaxed);
+                if sqlite::out_of_memory(&error) {
+                    scope.out_of_memory.store(true, Ordering::Release);
+                }
                 let _ = reply.send(Err(error));
                 true
             }

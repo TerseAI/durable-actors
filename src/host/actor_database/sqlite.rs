@@ -39,6 +39,26 @@ const MAX_NESTING: usize = 127;
 // A write that would grow the file past this fails with SQLITE_FULL, before the sandbox runs out of disk.
 const MAX_DATABASE_BYTES: i64 = 10_000_000_000;
 
+/// SQLite runs in the host process, outside the actor's memory limit, so the guest caps it.
+pub(crate) fn limit_heap() -> Result<()> {
+    let Some(mib) = std::env::var("DURABLE_ACTORS_SQLITE_HEAP_LIMIT_MIB").ok() else {
+        return Ok(());
+    };
+    let bytes = mib.parse::<i64>()? << 20;
+    unsafe { rusqlite::ffi::sqlite3_hard_heap_limit64(bytes) };
+    Ok(())
+}
+
+pub(crate) fn out_of_memory(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ErrorCode::OutOfMemory
+        )
+    })
+}
+
 pub(crate) struct SqliteDatabase {
     engine: Arc<Mutex<Engine>>,
 }

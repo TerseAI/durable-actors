@@ -637,3 +637,37 @@ async fn writes_past_the_size_limit_fail_and_the_database_stays_usable() -> Resu
     assert_eq!(count.rows, [[SqlValue::Integer(1)]]);
     Ok(())
 }
+
+// The heap limit is process-wide, so the query runs in a child test process.
+#[test]
+fn a_query_past_the_heap_limit_runs_out_of_memory_and_the_database_keeps_working() -> Result<()> {
+    const NAME: &str = "host::actor_database::sqlite::tests::a_query_past_the_heap_limit_runs_out_of_memory_and_the_database_keeps_working";
+    if std::env::var_os("DURABLE_ACTORS_SQLITE_HEAP_LIMIT_MIB").is_none() {
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env("DURABLE_ACTORS_SQLITE_HEAP_LIMIT_MIB", "16")
+            .output()?;
+        ensure!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        return Ok(());
+    }
+    limit_heap()?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let (_directory, database) = database().await?;
+        let call = DatabaseCall::Exec {
+            sql: "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 64) \
+                  SELECT length(group_concat(randomblob(1048576), '')) FROM n"
+                .into(),
+            bindings: vec![],
+            immediate: false,
+        };
+        let failed = database.call(call, rows::ignored()).await?.result;
+
+        assert!(out_of_memory(&failed.unwrap_err()));
+        assert_eq!(select(&database, "SELECT 1").await?.rows.len(), 1);
+        Ok(())
+    })
+}

@@ -34,6 +34,7 @@ pub async fn serve_role(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     return_large_allocations_when_freed()?;
+    actor_database::limit_sqlite_heap()?;
     match role {
         "spare" => Box::pin(serve_spare(shutdown)).await,
         "host" => serve_actor_host(shutdown).await,
