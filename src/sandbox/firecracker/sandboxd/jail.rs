@@ -65,9 +65,6 @@ impl Limits {
     }
 
     pub fn actor(request: &CreateVm, memory_mib: u32) -> Self {
-        if request.warming {
-            return Self::idle(memory_mib);
-        }
         let cpu_weight = match request.reserved_cpu_millis() {
             0 => 100,
             millis => millis.clamp(1, 10_000) as u32,

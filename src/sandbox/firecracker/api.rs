@@ -12,9 +12,6 @@ pub(crate) struct CreateVm {
     pub reserve_cpu: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
-    /// Restored by sandboxd itself to record a size snapshot's hot set; yields the CPU to actors.
-    #[serde(skip)]
-    pub warming: bool,
 }
 
 impl CreateVm {

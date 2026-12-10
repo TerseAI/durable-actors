@@ -52,7 +52,6 @@ const IDLE_CELL_USEC: u64 = 2_000;
 const STOP_GRACE: Duration = Duration::from_secs(45);
 const KILL_WAIT: Duration = Duration::from_secs(5);
 const DRAIN_POLL: Duration = Duration::from_millis(250);
-const WARM_RECORDING: Duration = Duration::from_secs(10);
 
 pub(super) struct Vms {
     config: Arc<SandboxdConfig>,
@@ -70,7 +69,6 @@ pub(super) struct Vms {
     state: Mutex<State>,
     standby_wanted: Notify,
     actors: Mutex<HashMap<ActorKey, Arc<tokio::sync::Mutex<()>>>>,
-    warming: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -160,12 +158,11 @@ impl Vms {
             }),
             standby_wanted: Notify::new(),
             actors: Mutex::default(),
-            warming: tokio::sync::Mutex::new(()),
             config,
         })
     }
 
-    pub async fn prepare(self: &Arc<Self>) -> Result<()> {
+    pub async fn prepare(&self) -> Result<()> {
         tokio::fs::create_dir_all(self.config.parked()).await?;
         self.code.prepare(&self.config).await?;
         tokio::spawn(super::jail::create_cell_cgroups(
@@ -173,21 +170,17 @@ impl Vms {
         ));
         tokio::spawn(self.disks.clone().refill());
         tokio::spawn(self.scratch.clone().refill());
-        let resources = self.config.default_resources.clone();
         self.size_snapshots
-            .get(&self.config, self.size(&resources))
+            .get(&self.config, self.size(&self.config.default_resources))
             .await?;
-        tokio::spawn(self.clone().warm(resources));
         Ok(())
     }
 
     pub fn prepare_sizes(self: &Arc<Self>, resources: Vec<ResourceLimits>) {
         let vms = self.clone();
         tokio::spawn(async move {
-            for resources in resources {
-                if vms.prepare_size(vms.size(&resources)).await {
-                    vms.clone().warm(resources).await;
-                }
+            for resources in &resources {
+                vms.prepare_size(vms.size(resources)).await;
             }
         });
     }
@@ -364,54 +357,11 @@ impl Vms {
         VmSize::of(resources).uncapped(resources, self.config.uncapped_vcpus)
     }
 
-    async fn prepare_size(&self, size: VmSize) -> bool {
-        let Err(error) = self.size_snapshots.prepare(&self.config, size).await else {
-            return true;
-        };
-        tracing::warn!(event = "firecracker_size_snapshot_not_prepared", size = %size.key(),
-            error = %format!("{error:#}"), "size snapshot left to the size's first VM");
-        false
-    }
-
-    /// Restores and retires one VM of a size whose snapshot has no hot set yet, so it is recorded
-    /// before an actor's start would record it.
-    async fn warm(self: Arc<Self>, resources: ResourceLimits) {
-        let _one_at_a_time = self.warming.lock().await;
-        let size = self.size(&resources);
-        let Ok(snapshot) = self.size_snapshots.get(&self.config, size).await else {
-            return;
-        };
-        if snapshot.hot.exists() {
-            return;
+    async fn prepare_size(&self, size: VmSize) {
+        if let Err(error) = self.size_snapshots.prepare(&self.config, size).await {
+            tracing::warn!(event = "firecracker_size_snapshot_not_prepared", size = %size.key(),
+                error = %format!("{error:#}"), "size snapshot left to the size's first VM");
         }
-        let name = format!("warm-{}", size.key());
-        let request = CreateVm {
-            name: name.clone(),
-            actor: ActorKey {
-                project_id: "sandboxd".into(),
-                actor_name: "Warm".into(),
-                actor_id: size.key(),
-            },
-            resources,
-            reserve_cpu: false,
-            code: None,
-            warming: true,
-        };
-        let started = Instant::now();
-        if let Err(error) = self.create(request, started).await {
-            tracing::warn!(event = "firecracker_size_not_warmed", size = %size.key(),
-                error = %format!("{error:#}"));
-            return;
-        }
-        let recorded = tokio::time::timeout(WARM_RECORDING, async {
-            while !snapshot.hot.exists() {
-                tokio::time::sleep(DRAIN_POLL).await;
-            }
-        });
-        let recorded = recorded.await.is_ok();
-        self.retire(&name).await;
-        tracing::info!(event = "firecracker_size_warmed", size = %size.key(), recorded,
-            duration_ms = started.elapsed().as_secs_f64() * 1000.0);
     }
 
     fn reserve(&self, request: &CreateVm, size: VmSize) -> Result<Reserved, CreateError> {

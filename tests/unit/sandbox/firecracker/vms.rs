@@ -99,7 +99,6 @@ fn request(name: &str) -> CreateVm {
         resources: Default::default(),
         reserve_cpu: false,
         code: None,
-        warming: false,
     }
 }
 
@@ -238,16 +237,4 @@ fn standby_vmms_follow_the_node_within_its_cells() {
     assert_eq!(standby_vmms_for(2, 256), 16);
     assert_eq!(standby_vmms_for(8, 256), 32);
     assert_eq!(standby_vmms_for(288, 256), 256);
-}
-
-#[test]
-fn a_warming_vm_yields_the_cpu_to_actors() {
-    let warming = CreateVm {
-        warming: true,
-        ..explicit("warm")
-    };
-    assert_eq!(
-        super::super::jail::Limits::actor(&warming, 256).cpu_weight,
-        1
-    );
 }
