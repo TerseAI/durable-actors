@@ -313,7 +313,10 @@ impl DatabaseSession {
             cached.owner_epoch == owner_epoch,
             "database completion ownership changed"
         );
-        let publication = match (cached.unpublished(committed.filter(|_| cached.written)), result) {
+        let publication = match (
+            cached.unpublished(committed.filter(|_| cached.written)),
+            result,
+        ) {
             (Some(txid), Some(result)) => {
                 self.publish_result(invocation, owner_epoch, &mut cached, result, txid, origin)
                     .await

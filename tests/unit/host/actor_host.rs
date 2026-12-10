@@ -215,10 +215,18 @@ impl ActorExecutor for DefaultsExecutor {
         if invocation.request_id != "restored" {
             let defaults = [("count", "0"), ("label", "\"new\"")]
                 .into_iter()
-                .map(|(name, value)| Ok((name.to_owned(), serde_json::value::RawValue::from_string(value.into())?)))
+                .map(|(name, value)| {
+                    Ok((
+                        name.to_owned(),
+                        serde_json::value::RawValue::from_string(value.into())?,
+                    ))
+                })
                 .collect::<Result<_>>()?;
             database
-                .call(DatabaseCall::InitializeFields { fields: defaults }, rows::ignored())
+                .call(
+                    DatabaseCall::InitializeFields { fields: defaults },
+                    rows::ignored(),
+                )
                 .await?;
         }
         let mut values = fields(&*database).await?;
@@ -281,7 +289,11 @@ async fn a_new_actors_first_write_saves_its_defaults_with_it() -> Result<()> {
     );
     host.drain(Duration::from_secs(1)).await?;
     let snapshots = writes.writes.lock().unwrap().clone();
-    assert_eq!(snapshots.len(), 1, "the first write is the first publication");
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "the first write is the first publication"
+    );
 
     let restored = defaults_host(
         FakeAuthority {
