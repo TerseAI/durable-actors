@@ -65,7 +65,7 @@ async fn a_shared_disk_is_downloaded_instead_of_built() -> Result<()> {
         .await?;
     let disks = disks(root.path(), Arc::new(bucket));
 
-    assert_eq!(disks.download("key").await, Some(true));
+    assert!(disks.obtain(&bundle(), "key").await);
 
     assert!(disks.building.lock().unwrap().is_empty());
     assert!(disks.disks.lock().unwrap().contains_key("key"));

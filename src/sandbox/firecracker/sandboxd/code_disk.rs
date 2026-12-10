@@ -131,13 +131,10 @@ impl CodeDisks {
     ) -> Result<bool> {
         if let Some(bundle) = bundle {
             let key = bundle.key();
-            if self.link_kept(jail, &key)? {
+            if self.link_kept(jail, &key)?
+                || self.obtain(bundle, &key).await && self.link_kept(jail, &key)?
+            {
                 return Ok(true);
-            }
-            match self.download(&key).await {
-                Some(true) if self.link_kept(jail, &key)? => return Ok(true),
-                Some(_) => self.build_in_background(bundle.clone(), key),
-                None => {}
             }
         }
         jail.link(&empty(config), NAME)?;
@@ -155,28 +152,30 @@ impl CodeDisks {
         Ok(true)
     }
 
-    /// Whether the shared disk is now kept here, or `None` while it is still downloading.
-    async fn download(self: &Arc<Self>, key: &str) -> Option<bool> {
+    /// Whether the disk is now kept here. A disk not shared, or not downloaded, builds in the
+    /// background for a later VM.
+    async fn obtain(self: &Arc<Self>, bundle: &ActorBundle, key: &str) -> bool {
         if self.shared.is_none() || self.building.lock().unwrap().contains_key(key) {
-            return Some(false);
+            self.build_in_background(bundle.clone(), key.to_owned());
+            return false;
         }
         let download = self
             .downloading
             .lock()
             .unwrap()
             .entry(key.to_owned())
-            .or_insert_with(|| self.start_download(key.to_owned()))
+            .or_insert_with(|| self.start_download(bundle.clone(), key.to_owned()))
             .clone();
-        tokio::time::timeout(DOWNLOAD_WAIT, download).await.ok()
+        tokio::time::timeout(DOWNLOAD_WAIT, download)
+            .await
+            .unwrap_or(false)
     }
 
-    fn start_download(self: &Arc<Self>, key: String) -> Download {
+    fn start_download(self: &Arc<Self>, bundle: ActorBundle, key: String) -> Download {
         let disks = self.clone();
         tokio::spawn(async move {
             let started = Instant::now();
-            let downloaded = disks.fetch(&key).await;
-            disks.downloading.lock().unwrap().remove(&key);
-            match downloaded {
+            let downloaded = match disks.fetch(&key).await {
                 Ok(Some(bytes)) => {
                     tracing::info!(
                         event = "firecracker_code_disk_downloaded",
@@ -191,7 +190,12 @@ impl CodeDisks {
                         error = %format!("{error:#}"), "shared code disk not downloaded");
                     false
                 }
+            };
+            if !downloaded {
+                disks.build_in_background(bundle, key.clone());
             }
+            disks.downloading.lock().unwrap().remove(&key);
+            downloaded
         })
         .map(|downloaded| downloaded.unwrap_or(false))
         .boxed()
