@@ -1,3 +1,5 @@
+ARG BUN_VERSION=1.4.2
+
 FROM rust:1.91.0-bookworm AS builder
 
 WORKDIR /build
@@ -14,7 +16,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && mkdir -p /out \
     && cp target/release/durable-actors target/release/durable-actors-host /out/
 
-FROM oven/bun:1.4.2 AS sdk-builder
+FROM oven/bun:${BUN_VERSION} AS sdk-builder
 WORKDIR /build
 COPY package.json bun.lock bunfig.toml ./
 COPY sdk/package.json ./sdk/package.json
@@ -40,7 +42,7 @@ COPY sdk-python/pyproject.toml sdk-python/README.md sdk-python/LICENSE.md ./
 COPY sdk-python/src ./src
 RUN pip install --no-cache-dir .
 
-FROM oven/bun:1.4.2 AS bun
+FROM oven/bun:${BUN_VERSION} AS bun
 
 FROM golang:1.26.0-bookworm AS collector-builder
 WORKDIR /build
@@ -124,6 +126,7 @@ RUN rm -f /rootfs/etc/resolv.conf && ln -s /tmp/resolv.conf /rootfs/etc/resolv.c
     && mke2fs -q -t ext4 -L rootfs -d /rootfs /rootfs.ext4 "$(( $(du -sm /rootfs | cut -f1) * 3 / 2 + 64 ))M"
 
 FROM debian:bookworm-slim AS sandboxd
+ARG BUN_VERSION
 RUN apt-get update -qq \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bubblewrap ca-certificates conntrack e2fsprogs iproute2 iptables procps squashfs-tools \
     && rm -rf /var/lib/apt/lists/*
@@ -131,5 +134,5 @@ COPY --from=firecracker-images /firecracker /jailer /vmlinux /rootfs.ext4 /work/
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=builder /out/durable-actors /usr/local/bin/durable-actors
 COPY --chmod=755 firecracker/netns.sh /work/netns.sh
-ENV DURABLE_ACTORS_PROCESS_ROLE=sandboxd RUST_LOG=warn,durable_actors=info
+ENV DURABLE_ACTORS_PROCESS_ROLE=sandboxd RUST_LOG=warn,durable_actors=info SANDBOXD_BUN_VERSION=${BUN_VERSION}
 ENTRYPOINT ["/usr/local/bin/durable-actors"]

@@ -26,8 +26,10 @@ async fn builds_wait_for_a_permit_and_give_way_when_memory_is_short() -> Result<
         root: root.path().to_owned(),
         bun: "bun".into(),
         storage: OnceCell::new(),
+        shared: None,
         disks: Mutex::default(),
         building: Mutex::default(),
+        downloading: Mutex::default(),
         builds: Semaphore::new(1),
         memory: Budget::new(BUILD_MEMORY_MIB - 1),
     });
@@ -49,6 +51,56 @@ async fn builds_wait_for_a_permit_and_give_way_when_memory_is_short() -> Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn a_shared_disk_is_downloaded_instead_of_built() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let bucket = crate::bucket::FileBucket::new(root.path().join("bucket"))?;
+    let image = squashfs(8192);
+    bucket
+        .compare_and_swap(
+            "code-disks/key-1.4.2.squashfs",
+            None,
+            Payload::Memory(image.into()),
+        )
+        .await?;
+    let disks = disks(root.path(), Arc::new(bucket));
+
+    assert_eq!(disks.download("key").await, Some(true));
+
+    assert!(disks.building.lock().unwrap().is_empty());
+    assert!(disks.disks.lock().unwrap().contains_key("key"));
+    let kept = std::fs::metadata(disks.path("key"))?;
+    assert_eq!(kept.len(), CAPACITY_BYTES);
+    assert_eq!(kept.permissions().mode() & 0o777, 0o444);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_built_disk_is_shared_without_its_padding() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let bucket = Arc::new(crate::bucket::FileBucket::new(root.path().join("bucket"))?);
+    let disks = disks(root.path(), bucket.clone());
+    let image = root.path().join("built.img");
+    std::fs::write(&image, squashfs(8192))?;
+    pad(&image).await?;
+
+    disks.keep("key", &image).await?;
+    disks.share("key", 8192);
+
+    let shared = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(object) = bucket.get("code-disks/key-1.4.2.squashfs").await? {
+                return anyhow::Ok(object.bytes);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(shared.len(), 8192);
+    assert!(disks.disks.lock().unwrap().contains_key("key"));
+    Ok(())
+}
+
 #[test]
 fn disks_over_the_budget_or_unused_go_least_recently_used_first() {
     let (minute, hour) = (Duration::from_secs(60), Duration::from_secs(3600));
@@ -64,6 +116,32 @@ fn disks_over_the_budget_or_unused_go_least_recently_used_first() {
 
     assert_eq!(evicted, ["middle", "oldest"]);
     assert_eq!(evict(&mut disks, start + 3 * hour, hour, 50).len(), 1);
+}
+
+fn disks(root: &Path, bucket: Arc<dyn Bucket>) -> Arc<CodeDisks> {
+    let disks = root.join("disks");
+    std::fs::create_dir(&disks).unwrap();
+    Arc::new(CodeDisks {
+        root: disks,
+        bun: "bun".into(),
+        storage: OnceCell::new(),
+        shared: Some(SharedDisks {
+            bucket,
+            bun_version: "1.4.2".into(),
+        }),
+        disks: Mutex::default(),
+        building: Mutex::default(),
+        downloading: Mutex::default(),
+        builds: Semaphore::new(1),
+        memory: Budget::new(BUILD_MEMORY_MIB),
+    })
+}
+
+fn squashfs(len: usize) -> Vec<u8> {
+    let mut image = vec![0; len];
+    image[..4].copy_from_slice(SQUASHFS_MAGIC);
+    image[40..48].copy_from_slice(&(len as u64 - 100).to_le_bytes());
+    image
 }
 
 fn bundle() -> ActorBundle {
