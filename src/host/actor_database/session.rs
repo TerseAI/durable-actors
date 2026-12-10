@@ -202,11 +202,16 @@ impl DatabaseSession {
                 });
             }
         };
+        let first_write = executed.wrote && !cached.written;
+        cached.written |= executed.wrote;
         if executed.committed {
             let previous = cached.synced;
             cached.synced = self.replication.sync(&cached.sqlite.path()).await?;
             // SQLite counts a row rewritten with identical bytes as a change but appends no WAL frames.
-            if immediate && cached.synced > previous {
+            // A first write that leaves the data unchanged still publishes the defaults it settles.
+            let unpublished_defaults =
+                first_write && cached.published.is_none() && cached.synced > 0;
+            if immediate && (cached.synced > previous || unpublished_defaults) {
                 self.publish_immediate(invocation, owner_epoch, cached, origin)
                     .await?;
             }
@@ -312,7 +317,10 @@ impl DatabaseSession {
             cached.owner_epoch == owner_epoch,
             "database completion ownership changed"
         );
-        let publication = match (cached.unpublished(committed), result) {
+        let publication = match (
+            cached.unpublished(committed.filter(|_| cached.written)),
+            result,
+        ) {
             (Some(txid), Some(result)) => {
                 self.publish_result(invocation, owner_epoch, &mut cached, result, txid, origin)
                     .await
@@ -485,6 +493,7 @@ impl DatabaseSession {
         cached.sqlite_head = parent.filter(|_| cached.synced > 0);
         cached.state_version = state_version;
         cached.published = Some(cached.synced);
+        cached.written = true;
         Ok(cached)
     }
 
@@ -900,6 +909,9 @@ struct ResidentDatabase {
     owner_epoch: u64,
     state_version: u64,
     published: Option<u64>,
+    /// Whether the actor has changed its data. Until then its stored fields are only its defaults,
+    /// which its next activation recreates, so nothing is published.
+    written: bool,
     synced: u64,
     last_request_id: Option<String>,
     last_result: Option<JsonText>,
@@ -927,6 +939,7 @@ impl ResidentDatabase {
             owner_epoch,
             state_version: 0,
             published: None,
+            written: false,
             last_request_id: None,
             last_result: None,
             next_write: None,
