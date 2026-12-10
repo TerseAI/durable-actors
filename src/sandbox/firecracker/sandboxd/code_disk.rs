@@ -29,6 +29,14 @@ const BUILDS: usize = 2;
 const BUILD_MEMORY_MIB: u64 = 1024;
 const ENTRY: &str = "actors.mjs";
 const COMPILED: &str = "actors.js";
+const BYTECODE: &str = "actors.js.jsc";
+/// Bun writes no bytecode for CommonJS that still reads `import.meta`, as SDK bundles do, and
+/// inlines the build's `__dirname` and `__filename`.
+const COMMONJS_GLOBALS: [(&str, &str); 3] = [
+    ("require", "require"),
+    ("dirname", "module.path"),
+    ("filename", "module.filename"),
+];
 
 type Disks = HashMap<String, Kept>;
 
@@ -209,6 +217,7 @@ async fn bytecode(bun: &Path, files: &Path) -> Result<()> {
             "--no-macros",
             "--external=*",
         ])
+        .args(COMMONJS_GLOBALS.map(|(from, to)| format!("--define=import.meta.{from}={to}")))
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
@@ -220,7 +229,14 @@ async fn bytecode(bun: &Path, files: &Path) -> Result<()> {
         "bun build failed: {}",
         String::from_utf8_lossy(&compiled.stderr).trim()
     );
-    for name in [COMPILED, "actors.js.jsc"] {
+    let outputs = [COMPILED, BYTECODE];
+    for name in outputs {
+        ensure!(
+            tokio::fs::try_exists(out.path().join(name)).await?,
+            "no_bytecode_output"
+        );
+    }
+    for name in outputs {
         tokio::fs::rename(out.path().join(name), files.join(name)).await?;
     }
     tokio::fs::write(files.join(ENTRY), "export * from \"./actors.js\";\n").await?;
