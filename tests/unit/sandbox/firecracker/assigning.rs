@@ -41,15 +41,20 @@ async fn serve(router: axum::Router) -> Result<String> {
 
 /// A sandboxd on this machine, whose VMs' hosts answer `/assign` with `host`.
 async fn sandboxd(host: axum::Router) -> Result<(String, Arc<Node>)> {
+    let host = serve(host.layer(axum::extract::DefaultBodyLimit::disable())).await?;
+    sandboxd_reaching(host, reqwest::Client::new()).await
+}
+
+async fn sandboxd_reaching(host: String, hosts: reqwest::Client) -> Result<(String, Arc<Node>)> {
     let node = Arc::new(Node {
-        host: serve(host).await?,
+        host,
         started: tokio::sync::Notify::new(),
         retired: Mutex::default(),
     });
     let starter: Arc<dyn Starter> = node.clone();
     let route = axum::routing::post(move |body: Body| {
-        let starter = starter.clone();
-        async move { create(starter, reqwest::Client::new(), body, Instant::now()).await }
+        let (starter, hosts) = (starter.clone(), hosts.clone());
+        async move { create(starter, hosts, body, Instant::now()).await }
     });
     let address = serve(axum::Router::new().route("/vms", route)).await?;
     Ok((address.trim_start_matches("http://").into(), node))
@@ -115,6 +120,31 @@ fn assignment() -> AssignmentRequest {
     }
 }
 
+fn invoking(args: Vec<serde_json::Value>) -> AssignmentRequest {
+    let invocation = crate::actor::ActorInvocation {
+        actor: vm().actor,
+        request_id: "first".into(),
+        method: "write".into(),
+        args: args.into(),
+    };
+    AssignmentRequest {
+        operation: Some(crate::sandbox::assignment::InitialOperation {
+            request: crate::sandbox::assignment::InitialRequest::Invoke {
+                invocation,
+                grant: None,
+            },
+            routing_ms: 0.0,
+        }),
+        ..assignment()
+    }
+}
+
+fn assigned(created: Result<Assigned, Placement>) -> Result<Assigned> {
+    created.map_err(|placement| match placement {
+        Placement::Full(error) | Placement::Unavailable(error) | Placement::Failed(error) => error,
+    })
+}
+
 use futures_util::FutureExt;
 
 #[tokio::test]
@@ -134,12 +164,7 @@ async fn a_vms_host_gets_its_assignment_from_its_node_and_the_reply_carries_its_
         ),
     );
     let node = sandboxd(host).await?;
-    let (spare, host) = match create_through(&node, Some(assignment())).await {
-        Ok(assigned) => assigned,
-        Err(Placement::Full(error) | Placement::Unavailable(error) | Placement::Failed(error)) => {
-            return Err(error.context("the assigned create failed"));
-        }
-    };
+    let (spare, host) = assigned(create_through(&node, Some(assignment())).await)?;
     assert_eq!(spare.name, "do-actor-one");
     assert_eq!(host.owner_epoch, 4);
     assert!(node.1.retired.lock().unwrap().is_empty());
@@ -185,5 +210,60 @@ async fn a_hosts_decline_reaches_the_control_plane_with_its_reason() -> Result<(
     );
     assert_eq!(decline.message, "boom");
     assert_eq!(*node.1.retired.lock().unwrap(), ["do-actor-one"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cold_call_larger_than_32_mib_reaches_its_host() -> Result<()> {
+    let argument = "x".repeat(33 << 20);
+    let host = axum::Router::new().route(
+        "/assign",
+        axum::routing::post(|Json(assignment): Json<AssignmentRequest>| async move {
+            let Some(operation) = assignment.operation else {
+                return Err(StatusCode::BAD_REQUEST);
+            };
+            let crate::sandbox::assignment::InitialRequest::Invoke { invocation, .. } =
+                operation.request
+            else {
+                return Err(StatusCode::BAD_REQUEST);
+            };
+            assert!(invocation.args.text().get().len() > 33 << 20);
+            Ok(Json(readiness()))
+        }),
+    );
+    let node = sandboxd(host).await?;
+    let call = invoking(vec![argument.into()]);
+    assigned(create_through(&node, Some(call)).await)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_call_to_a_host_that_stops_answering_fails_once_its_pings_go_unanswered() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let host = format!("http://{}", listener.local_addr()?);
+    let frozen = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((connection, _)) = listener.accept().await {
+            open.push(connection);
+        }
+    });
+    let hosts = crate::sandbox::connections::HostConnections::pinging(
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_millis(200),
+    )?
+    .client;
+    let node = sandboxd_reaching(host, hosts).await?;
+    let created = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        create_through(&node, Some(invoking(Vec::new()))),
+    )
+    .await
+    .context("the call to the frozen host hung")?;
+    let Err(Placement::Failed(error)) = created else {
+        anyhow::bail!("the call to the frozen host did not fail");
+    };
+    assert!(error.is::<crate::sandbox::assignment::AssignmentOutcomeUnknown>());
+    assert_eq!(*node.1.retired.lock().unwrap(), ["do-actor-one"]);
+    frozen.abort();
     Ok(())
 }
