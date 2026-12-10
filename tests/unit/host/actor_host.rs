@@ -229,6 +229,10 @@ impl ActorExecutor for DefaultsExecutor {
                 )
                 .await?;
         }
+        if invocation.request_id == "assign-default" {
+            persist_fields(&*database, json!({"label": "new"}), true).await?;
+            anyhow::bail!("the method throws after assigning");
+        }
         let mut values = fields(&*database).await?;
         if invocation.request_id.starts_with("write") {
             values["count"] = json!(values["count"].as_u64().unwrap_or(0) + 1);
@@ -308,6 +312,16 @@ async fn a_new_actors_first_write_saves_its_defaults_with_it() -> Result<()> {
         returned(json!({"count": 1, "label": "new"}))
     );
     restored.drain(Duration::from_secs(1)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn assigning_a_new_actors_default_saves_it_immediately() -> Result<()> {
+    let writes = Arc::new(FakeStateTransport::default());
+    let host = defaults_host(FakeAuthority::default(), writes.clone()).await;
+    let _ = invoke(&host, "assign-default").await?;
+    assert_eq!(writes.writes.lock().unwrap().len(), 1);
+    host.drain(Duration::from_secs(1)).await?;
     Ok(())
 }
 

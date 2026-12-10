@@ -202,12 +202,16 @@ impl DatabaseSession {
                 });
             }
         };
+        let first_write = executed.wrote && !cached.written;
         cached.written |= executed.wrote;
         if executed.committed {
             let previous = cached.synced;
             cached.synced = self.replication.sync(&cached.sqlite.path()).await?;
             // SQLite counts a row rewritten with identical bytes as a change but appends no WAL frames.
-            if immediate && cached.synced > previous {
+            // A first write that leaves the data unchanged still publishes the defaults it settles.
+            let unpublished_defaults =
+                first_write && cached.published.is_none() && cached.synced > 0;
+            if immediate && (cached.synced > previous || unpublished_defaults) {
                 self.publish_immediate(invocation, owner_epoch, cached, origin)
                     .await?;
             }
