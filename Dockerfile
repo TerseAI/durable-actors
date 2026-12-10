@@ -101,8 +101,14 @@ ENV DURABLE_ACTORS_PROCESS_ROLE=control_plane
 FROM typescript AS firecracker-guest
 USER root
 RUN apt-get update -qq \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl git procps \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+        curl git make procps python3-minimal ripgrep \
     && rm -rf /var/lib/apt/lists/* \
+    && ln -s bun /usr/local/bin/node \
+    && ln -s bun /usr/local/bin/bunx \
+    && printf '#!/bin/sh\nexec bun x npm "$@"\n' > /usr/local/bin/npm \
+    && printf '#!/bin/sh\nexec bun x "$@"\n' > /usr/local/bin/npx \
+    && chmod 755 /usr/local/bin/npm /usr/local/bin/npx \
     && mkdir /slot /scratch \
     && useradd --uid 10001 --no-create-home --home-dir /tmp/home executor
 COPY --from=sdk-warmup /out/warmup /node_modules/durable-actors/warmup
