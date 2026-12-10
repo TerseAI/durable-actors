@@ -2128,3 +2128,37 @@ async fn with_socket_gateway(mut service: ControlPlaneService) -> Result<Control
     )?);
     Ok(service)
 }
+
+#[tokio::test]
+async fn a_call_waiting_on_a_parking_host_moves_on_once_it_stops() -> Result<()> {
+    let service = routing_service(
+        FailingProvisioner::new(|| anyhow::anyhow!("unused"), 0),
+        vec![],
+    )
+    .await?;
+    let actor = counter();
+    let identity = RouteIdentity {
+        host: fixture_host("parking"),
+        session: "session".into(),
+        epoch: 1,
+    };
+    service
+        .routes
+        .put(&actor, RouteEntry::Draining(identity.clone()))
+        .await;
+    let parking = ShuttingDownHost {
+        lease: test_lease(&identity.host),
+        identity: identity.clone(),
+    };
+    let routes = service.routes.clone();
+    let (stopper, waiting) = (actor.clone(), std::time::Instant::now());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        routes.put(&stopper, RouteEntry::Stopped(identity)).await;
+    });
+
+    service.wait_for_shutdown(&actor, &parking).await?;
+
+    assert!(waiting.elapsed() < Duration::from_millis(150));
+    Ok(())
+}

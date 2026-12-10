@@ -811,9 +811,10 @@ impl ControlPlaneService {
         }
     }
 
+    /// Polled rather than notified: the host's `Stopped` report may reach another replica.
     async fn wait_for_shutdown(&self, actor: &ActorKey, host: &ShuttingDownHost) -> Result<()> {
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
             if host.lease.expires_at_ms <= crate::clock::Clock::now_ms(&crate::clock::SystemClock)?
                 || self.routes.get(actor).await != Some(RouteEntry::Draining(host.identity.clone()))
             {
