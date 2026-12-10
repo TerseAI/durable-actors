@@ -129,12 +129,7 @@ pub(super) enum Exit {
 }
 
 impl Vms {
-    pub fn new(
-        config: Arc<SandboxdConfig>,
-        telemetry: Telemetry,
-        bases: ParkedBases,
-        code: Arc<CodeDisks>,
-    ) -> Arc<Self> {
+    pub fn new(config: Arc<SandboxdConfig>, telemetry: Telemetry, bases: ParkedBases) -> Arc<Self> {
         let blank = |image: &str| {
             let image = config.local_images().join(image);
             BlankDisks::new(image, config.blank_disks(), config.standby_vmms)
@@ -143,9 +138,9 @@ impl Vms {
         let memory = Budget::new(config.memory_mib);
         Arc::new(Self {
             size_snapshots: Arc::new(SizeSnapshots::new(memory.clone())),
+            code: CodeDisks::new(&config, memory.clone()),
             memory,
             cpu: Budget::new(config.cpu_millis),
-            code,
             parked: ParkedDatabases::new(
                 config.parked(),
                 config.parked_retention,

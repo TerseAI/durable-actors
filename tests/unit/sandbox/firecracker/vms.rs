@@ -104,9 +104,7 @@ fn request(name: &str) -> CreateVm {
 async fn vms(directory: &std::path::Path) -> Result<Arc<Vms>> {
     let telemetry = Telemetry::connect(None, "node-a").await?;
     let bases = ParkedBases::connect(None, directory.join("bases")).await?;
-    let config = Arc::new(config(directory));
-    let code = CodeDisks::new(&config);
-    Ok(Vms::new(config, telemetry, bases, code))
+    Ok(Vms::new(Arc::new(config(directory)), telemetry, bases))
 }
 
 fn running(vms: &Arc<Vms>, name: &str) -> Result<()> {
@@ -129,8 +127,7 @@ async fn a_sandboxd_short_of_disk_reports_itself_full() -> Result<()> {
     };
     let telemetry = Telemetry::connect(None, "node-a").await?;
     let bases = ParkedBases::connect(None, directory.path().join("bases")).await?;
-    let code = CodeDisks::new(&config);
-    let vms = Vms::new(Arc::new(config), telemetry, bases, code);
+    let vms = Vms::new(Arc::new(config), telemetry, bases);
 
     assert_eq!(vms.inventory().free_mib(), 0);
     assert!(
@@ -164,8 +161,7 @@ async fn reserving(directory: &std::path::Path, cpu_millis: u64) -> Result<Arc<V
     };
     let telemetry = Telemetry::connect(None, "node-a").await?;
     let bases = ParkedBases::connect(None, directory.join("bases")).await?;
-    let code = CodeDisks::new(&config);
-    Ok(Vms::new(Arc::new(config), telemetry, bases, code))
+    Ok(Vms::new(Arc::new(config), telemetry, bases))
 }
 
 fn explicit(name: &str) -> CreateVm {

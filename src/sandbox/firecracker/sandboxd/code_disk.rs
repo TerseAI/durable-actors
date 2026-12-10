@@ -9,9 +9,12 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use google_cloud_storage::client::Storage;
-use tokio::{process::Command, sync::OnceCell};
+use tokio::{
+    process::Command,
+    sync::{OnceCell, Semaphore},
+};
 
-use super::{config::SandboxdConfig, jail::Jail};
+use super::{config::SandboxdConfig, jail::Jail, vms::Budget};
 use crate::bundle::{ActorBundle, MARKER};
 
 pub(super) const NAME: &str = "code.img";
@@ -22,6 +25,8 @@ const UNUSED: Duration = Duration::from_secs(6 * 60 * 60);
 const BUDGET_BYTES: u64 = 20 << 30;
 const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(120);
+const BUILDS: usize = 2;
+const BUILD_MEMORY_MIB: u64 = 1024;
 const ENTRY: &str = "actors.mjs";
 const COMPILED: &str = "actors.js";
 
@@ -35,6 +40,8 @@ pub(super) struct CodeDisks {
     storage: OnceCell<Storage>,
     disks: Mutex<Disks>,
     building: Mutex<HashMap<String, Option<Instant>>>,
+    builds: Semaphore,
+    memory: Arc<Budget>,
 }
 
 struct Kept {
@@ -47,13 +54,15 @@ pub(super) fn empty(config: &SandboxdConfig) -> PathBuf {
 }
 
 impl CodeDisks {
-    pub fn new(config: &SandboxdConfig) -> Arc<Self> {
+    pub fn new(config: &SandboxdConfig, memory: Arc<Budget>) -> Arc<Self> {
         Arc::new(Self {
             root: config.code_disks(),
             bun: config.images.bun.clone(),
             storage: OnceCell::new(),
             disks: Mutex::default(),
             building: Mutex::default(),
+            builds: Semaphore::new(BUILDS),
+            memory,
         })
     }
 
@@ -111,6 +120,11 @@ impl CodeDisks {
         }
         let disks = self.clone();
         tokio::spawn(async move {
+            let _permit = disks.builds.acquire().await;
+            let Some(_memory) = disks.memory.take(BUILD_MEMORY_MIB) else {
+                disks.building.lock().unwrap().remove(&key);
+                return;
+            };
             let started = Instant::now();
             let built = disks.build(&bundle, &key).await;
             let mut building = disks.building.lock().unwrap();
@@ -180,18 +194,21 @@ async fn compile(bun: &Path, files: &Path, bundle: &ActorBundle) -> bool {
 
 async fn bytecode(bun: &Path, files: &Path) -> Result<()> {
     let out = tempfile::tempdir_in(files.parent().context("code files have a directory")?)?;
-    let compiling = Command::new(bun)
-        .arg("build")
-        .arg(files.join(ENTRY))
-        .args(["--target=bun", "--format=cjs", "--bytecode", "--minify"])
+    let compiling = confined(bun, files, out.path())
         .args([
-            "--external",
-            "durable-actors",
-            "--external",
-            "durable-actors/*",
+            "build",
+            "/files/actors.mjs",
+            "--outdir=/out",
+            "--target=bun",
+            "--format=cjs",
         ])
-        .arg("--outdir")
-        .arg(out.path())
+        .args([
+            "--bytecode",
+            "--minify-syntax",
+            "--minify-whitespace",
+            "--no-macros",
+            "--external=*",
+        ])
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
@@ -208,6 +225,53 @@ async fn bytecode(bun: &Path, files: &Path) -> Result<()> {
     }
     tokio::fs::write(files.join(ENTRY), "export * from \"./actors.js\";\n").await?;
     Ok(())
+}
+
+/// Customer code is untrusted: the compiler sees only Bun, its libraries and the code, as nobody,
+/// without the network or the node's processes.
+fn confined(bun: &Path, files: &Path, out: &Path) -> Command {
+    let mut command = Command::new("bwrap");
+    command
+        .args([
+            "--unshare-all",
+            "--unshare-user",
+            "--uid",
+            "65534",
+            "--gid",
+            "65534",
+        ])
+        .args([
+            "--cap-drop",
+            "ALL",
+            "--die-with-parent",
+            "--new-session",
+            "--clearenv",
+        ])
+        .args([
+            "--ro-bind",
+            "/usr/lib",
+            "/usr/lib",
+            "--ro-bind-try",
+            "/usr/lib64",
+            "/usr/lib64",
+        ])
+        .args([
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+        ])
+        .args(["--proc", "/proc", "--dev", "/dev"])
+        .arg("--ro-bind")
+        .args([bun, Path::new("/bun")])
+        .arg("--ro-bind")
+        .args([files, Path::new("/files")])
+        .arg("--bind")
+        .args([out, Path::new("/out")])
+        .args(["--chdir", "/", "/bun"]);
+    command
 }
 
 fn evict(disks: &mut Disks, now: Instant, unused: Duration, budget: u64) -> Vec<String> {
