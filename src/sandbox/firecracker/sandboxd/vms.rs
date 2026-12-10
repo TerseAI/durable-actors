@@ -774,7 +774,11 @@ impl Vms {
                         size = %size.key(), project_id, bytes,
                         duration_ms = started.elapsed().as_secs_f64() * 1000.0);
                 }
-                Ok(None) => vms.unpublished.insert(snapshot, ()).await,
+                Ok(None) => {
+                    tracing::info!(event = "firecracker_deployment_snapshot_not_published",
+                        size = %size.key(), project_id);
+                    vms.unpublished.insert(snapshot, ()).await;
+                }
                 Err(error) => {
                     tracing::warn!(event = "firecracker_deployment_snapshot_download_failed",
                         error = %format!("{error:#}"), size = %size.key(), project_id,

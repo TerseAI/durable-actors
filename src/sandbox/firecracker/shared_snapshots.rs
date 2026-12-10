@@ -83,7 +83,10 @@ impl SharedSnapshots {
             true => self.sweep(&objects, &wanted_prefixes).await,
             false => (manifests(&objects), 0, 0),
         };
-        let missing = wanted.len() - present.len();
+        let missing = wanted
+            .keys()
+            .filter(|prefix| !present.contains(*prefix))
+            .count();
         let mut sent = 0;
         for (prefix, wanted) in &wanted {
             if sent == MAX_BUILDS_PER_PASS {
