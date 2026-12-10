@@ -30,6 +30,19 @@ test("calls and messages share one socket opened with the session token", async 
     await assert.rejects(denied, invocationError("forbidden"))
 })
 
+test("calls over 32 MiB fail as payload_too_large without closing the socket", async () => {
+    const f = fixture()
+    const connection = f.connect()
+    const socket = await f.opened()
+    const huge = "x".repeat(32 * 1024 * 1024)
+    await assert.rejects(connection.invoke("Room", "one", "addStroke", [huge]), invocationError("payload_too_large"))
+    assert.throws(() => connection.send(huge))
+    assert.equal(socket.sent.length, 0)
+    const sent = connection.invoke("Room", "one", "addStroke", [])
+    socket.close(1009, "message exceeds 32 MiB")
+    await assert.rejects(sent, invocationError("payload_too_large"))
+})
+
 test("the session is renewed on the open socket before it expires", async () => {
     const f = fixture()
     f.connect()

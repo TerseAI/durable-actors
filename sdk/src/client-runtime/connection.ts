@@ -117,7 +117,9 @@ export class SessionConnection implements ActorConnection {
 
     send(data: unknown): void {
         if (this.stopped) throw new Error("Actor connection is closed")
-        this.write({ frame: JSON.stringify(data) })
+        const frame = JSON.stringify(data)
+        if (tooLarge(frame)) throw new Error("Actor connection messages are limited to 32 MiB")
+        this.write({ frame })
     }
 
     invoke(actorName: string, actorId: string, method: string, args: readonly unknown[]): Promise<unknown> {
@@ -125,9 +127,14 @@ export class SessionConnection implements ActorConnection {
             throw new Error(`This connection is for ${this.options.actorName}/${this.options.actorId}`)
         if (this.stopped) return Promise.reject(new Error("Actor connection is closed"))
         const call = ++this.nextCall
+        const frame = JSON.stringify({ $call: call, method, args })
+        if (tooLarge(frame))
+            return Promise.reject(
+                new ActorInvocationError("payload_too_large", String(call), "the call exceeds 32 MiB")
+            )
         return new Promise((resolve, reject) => {
             this.calls.set(call, { resolve, reject, sent: false })
-            this.write({ frame: JSON.stringify({ $call: call, method, args }), call })
+            this.write({ frame, call })
         })
     }
 
@@ -223,11 +230,13 @@ export class SessionConnection implements ActorConnection {
             if (call.sent) {
                 this.calls.delete(id)
                 call.reject(
-                    new ActorInvocationError(
-                        "outcome_unknown",
-                        String(id),
-                        "the connection closed before the call's outcome arrived"
-                    )
+                    code === MESSAGE_TOO_BIG
+                        ? new ActorInvocationError("payload_too_large", String(id), reason)
+                        : new ActorInvocationError(
+                              "outcome_unknown",
+                              String(id),
+                              "the connection closed before the call's outcome arrived"
+                          )
                 )
             }
         if (this.stopped) return
@@ -298,4 +307,12 @@ function socketUrl(session: ActorSession, options: ActorConnectionOptions): stri
     url.searchParams.set("actorName", options.actorName)
     url.searchParams.set("actorId", options.actorId)
     return url.toString()
+}
+
+const MAX_MESSAGE_BYTES = 32 * 1024 * 1024
+const MESSAGE_TOO_BIG = 1009
+
+function tooLarge(frame: string): boolean {
+    if (frame.length * 3 <= MAX_MESSAGE_BYTES) return false
+    return frame.length > MAX_MESSAGE_BYTES || new TextEncoder().encode(frame).byteLength > MAX_MESSAGE_BYTES
 }
