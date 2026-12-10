@@ -592,24 +592,21 @@ async fn customer_secrets(
             (store, None)
         }
     };
-    Ok((cached_secrets(store, key, redis)?, writer))
+    use crate::sandbox::secrets::{AdvancingWriter, CachedSecrets};
+    let cache = secret_cache(redis)?;
+    let writer = writer.map(|writer| {
+        Arc::new(AdvancingWriter::new(writer, cache.clone())) as Arc<dyn SecretWriter>
+    });
+    Ok((Arc::new(CachedSecrets::new(store, cache, key)), writer))
 }
 
 /// Resolved sets are cached in Redis, which every replica shares, or in memory without it.
-fn cached_secrets(
-    store: Arc<dyn crate::sandbox::secrets::SecretStore>,
-    key: Arc<crate::sandbox::secrets::SecretKey>,
-    redis: Option<&Redis>,
-) -> Result<Arc<dyn SecretResolver>> {
-    use crate::sandbox::secrets::{
-        CachedSecrets, SecretCache,
-        cache::{MemorySecretCache, RedisSecretCache},
-    };
-    let cache: Arc<dyn SecretCache> = match redis {
+fn secret_cache(redis: Option<&Redis>) -> Result<Arc<dyn crate::sandbox::secrets::SecretCache>> {
+    use crate::sandbox::secrets::cache::{MemorySecretCache, RedisSecretCache};
+    Ok(match redis {
         Some(redis) => Arc::new(RedisSecretCache::new(redis, SECRET_CACHE_NAMESPACE)?),
         None => Arc::new(MemorySecretCache::default()),
-    };
-    Ok(Arc::new(CachedSecrets::new(store, cache, key)))
+    })
 }
 
 /// Runs the one replica that fills, trims and cleans up the warm pool for every serving replica.
