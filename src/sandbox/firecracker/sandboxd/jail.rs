@@ -112,12 +112,6 @@ impl Jail {
         Ok(())
     }
 
-    pub async fn seclude(&self) -> Result<()> {
-        let directory = self.root.parent().context("a jail root has a parent")?;
-        tokio::fs::set_permissions(directory, PermissionsExt::from_mode(0o700)).await?;
-        Ok(())
-    }
-
     pub fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }

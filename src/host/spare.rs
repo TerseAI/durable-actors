@@ -22,7 +22,6 @@ pub(super) struct WarmHost {
     pub control_plane: Option<WarmControlPlane>,
     pub node_cache: Option<crate::node_cache::NodeCacheConnection>,
     pub replication: Arc<dyn Replicator>,
-    pub prepared: Option<String>,
 }
 
 pub(super) struct WarmControlPlane {
@@ -47,7 +46,7 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     let runtime = executor_runtime(None, configured_runtime.as_deref())?;
     let mut javascript = spawn_executor_process(true, &mut ipc, runtime)?;
     let resumes = std::env::var_os("DURABLE_ACTORS_SPARE_RESUME_FILE");
-    let (executor, storage, mut connections, node_cache, token, prepared) = match resumes {
+    let (executor, storage, mut connections, node_cache, token) = match resumes {
         Some(resume) => {
             Box::pin(warm_across_snapshot(
                 ipc,
@@ -72,9 +71,7 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     tokio::fs::write(&ready, b"ready\n").await?;
     tokio::pin!(shutdown);
     let assigned = {
-        // A deployment snapshot may carry another node's code cache address.
-        let code_cache = node_cache.as_ref().filter(|_| prepared.is_none());
-        let reconnecting = reconnect(node_cache.as_ref(), code_cache);
+        let reconnecting = reconnect(node_cache.as_ref());
         tokio::pin!(reconnecting);
         let assigned = loop {
             tokio::select! {
@@ -124,7 +121,6 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
                 control_plane,
                 node_cache,
                 replication,
-                prepared,
             };
             let timings = timings.configuration_loaded();
             serve_assigned_host(config, timings, Some(warm), shutdown).await
@@ -151,7 +147,6 @@ type Warmed = (
     Option<Connections>,
     Option<crate::node_cache::NodeCacheConnection>,
     String,
-    Option<String>,
 );
 
 async fn warm(ipc: ActorExecutorListener, javascript: &tokio::process::Child) -> Result<Warmed> {
@@ -174,7 +169,6 @@ async fn warm(ipc: ActorExecutorListener, javascript: &tokio::process::Child) ->
         Some((Some(control_plane?), None)),
         node_cache?,
         token,
-        None,
     ))
 }
 
@@ -186,7 +180,7 @@ async fn warm_across_snapshot(
     ready: &str,
     resume: std::path::PathBuf,
 ) -> Result<Warmed> {
-    let (mut executor, storage, ()) = tokio::try_join!(
+    let (executor, storage, ()) = tokio::try_join!(
         warm_executor(ipc, javascript),
         WarmStorage::new(),
         super::actor_database::warm_sqlite("/tmp/warm.sqlite3".into()),
@@ -194,11 +188,11 @@ async fn warm_across_snapshot(
     // Built before the snapshot: every restored VM would otherwise load the trust roots again.
     let node_cache = crate::node_cache::NodeCacheConnection::from_env()?;
     tokio::fs::write(ready, b"parked\n").await?;
-    let (token, prepared) = wait_for_token(&resume, &mut executor, ready).await?;
+    let token = wait_for_token(&resume).await?;
     super::actor_database::reseed_sqlite();
     // A resumed clone reports ready before its first storage connection, which takes longer.
     storage.preconnect_in_background();
-    Ok((executor, storage, None, node_cache, token, prepared))
+    Ok((executor, storage, None, node_cache, token))
 }
 
 async fn warm_executor(
@@ -214,7 +208,6 @@ async fn warm_executor(
 
 async fn reconnect(
     node_cache: Option<&crate::node_cache::NodeCacheConnection>,
-    code_cache: Option<&crate::node_cache::NodeCacheConnection>,
 ) -> Result<Connections> {
     let resumed = std::time::Instant::now();
     let ms = |since: std::time::Instant| since.elapsed().as_secs_f64() * 1000.0;
@@ -226,7 +219,7 @@ async fn reconnect(
         },
         async {
             let code = async {
-                if let Some(cache) = code_cache {
+                if let Some(cache) = node_cache {
                     cache.preconnect_code().await;
                 }
             };
@@ -276,52 +269,14 @@ fn spool_on(directory: &Path) -> Result<()> {
         .map_err(|set| anyhow::anyhow!("temporary files already go to {}", set.display()))
 }
 
-async fn wait_for_token(
-    resume: &Path,
-    executor: &mut WarmExecutor,
-    ready: &str,
-) -> Result<(String, Option<String>)> {
-    let prepare = std::env::var_os("DURABLE_ACTORS_SPARE_PREPARE_FILE");
-    let mut prepared = None;
+async fn wait_for_token(resume: &Path) -> Result<String> {
     let mut arrivals = FileArrivals::watch(resume)?;
     loop {
         if let Some(token) = read_if_present(resume).await? {
-            return Ok((token.trim().to_owned(), prepared));
-        }
-        if let (None, Some(path)) = (&prepared, &prepare)
-            && tokio::fs::try_exists(path).await?
-        {
-            let imported = import_prepared(Path::new(path), executor).await;
-            if let Err(error) = &imported {
-                tokio::fs::write(ready, format!("failed: {error:#}\n")).await?;
-            }
-            prepared = Some(imported?);
-            tokio::fs::write(ready, b"prepared\n").await?;
+            return Ok(token.trim().to_owned());
         }
         arrivals.next().await;
     }
-}
-
-#[derive(serde::Deserialize)]
-struct PreparedCode {
-    bundle: String,
-    #[serde(default)]
-    secrets: crate::sandbox::secrets::CustomerSecrets,
-}
-
-async fn import_prepared(path: &Path, executor: &mut WarmExecutor) -> Result<String> {
-    // The parser's error can quote the secrets.
-    let code: PreparedCode = serde_json::from_slice(&tokio::fs::read(path).await?)
-        .map_err(|_| anyhow::anyhow!("the code to prepare is malformed"))?;
-    tokio::fs::remove_file(path).await?;
-    let bundle = crate::bundle::ActorBundle::decode(&code.bundle)?;
-    ensure!(
-        bundle.installed_in(Path::new("/customer")).await,
-        "the VM's code disk does not hold its bundle"
-    );
-    let entrypoint = format!("/customer/{}", bundle.entrypoint()?);
-    executor.prepare(&entrypoint, code.secrets).await?;
-    Ok(bundle.key())
 }
 
 struct FileArrivals(tokio::sync::mpsc::UnboundedReceiver<()>);

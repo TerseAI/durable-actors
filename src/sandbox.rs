@@ -112,7 +112,6 @@ pub struct SparePlacement {
     pub reserve_cpu: bool,
     pub node: Option<String>,
     pub code: Option<String>,
-    pub secret_refs: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

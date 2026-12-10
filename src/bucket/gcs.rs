@@ -40,6 +40,11 @@ pub(crate) struct GcsClients {
     pub transfers: Arc<tokio::sync::Semaphore>,
 }
 
+pub(crate) async fn storage() -> Result<Storage> {
+    let credentials = google_cloud_auth::credentials::Builder::default().build()?;
+    Ok(GcsClients::new(credentials, None).await?.storage)
+}
+
 impl GcsBucket {
     pub(crate) fn with_clients(bucket: &str, clients: GcsClients) -> Result<Self> {
         Ok(Self {
@@ -282,27 +287,6 @@ impl Bucket for GcsBucket {
                         .is_some_and(|status| status.code.name() == "FAILED_PRECONDITION") =>
             {
                 Ok(false)
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    async fn delete(&self, key: &str) -> Result<()> {
-        match self
-            .clients
-            .control
-            .delete_object()
-            .set_bucket(&self.bucket)
-            .set_object(key)
-            .send()
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(error)
-                if error.http_status_code() == Some(404)
-                    || error.status().is_some_and(|s| s.code.name() == "NOT_FOUND") =>
-            {
-                Ok(())
             }
             Err(error) => Err(error.into()),
         }

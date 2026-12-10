@@ -26,7 +26,6 @@ pub(super) struct SandboxdConfig {
     /// Sparse VM disks grow as guests write.
     pub min_free_disk_share: f64,
     pub base_bucket: Option<String>,
-    pub snapshot_bucket: Option<String>,
     pub default_resources: ResourceLimits,
     pub images: Images,
     pub guest: GuestSettings,
@@ -39,6 +38,8 @@ pub(super) struct Images {
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
     pub netns_script: PathBuf,
+    /// The guest's own Bun: bytecode only loads in the Bun version that compiled it.
+    pub bun: PathBuf,
 }
 
 pub(super) struct GuestSettings {
@@ -91,7 +92,6 @@ impl SandboxdConfig {
             parked_disk_share: or("SANDBOXD_PARKED_DISK_SHARE", "0.8").parse()?,
             min_free_disk_share: or("SANDBOXD_MIN_FREE_DISK_SHARE", "0.1").parse()?,
             base_bucket: std::env::var("SANDBOXD_BASE_BUCKET").ok(),
-            snapshot_bucket: std::env::var("SANDBOXD_SNAPSHOT_BUCKET").ok(),
             default_resources: match std::env::var("SANDBOXD_DEFAULT_RESOURCES") {
                 Ok(json) => serde_json::from_str(&json)
                     .context("SANDBOXD_DEFAULT_RESOURCES must be resource limits JSON")?,
@@ -103,6 +103,7 @@ impl SandboxdConfig {
                 kernel: work("SANDBOXD_KERNEL", "vmlinux"),
                 rootfs: work("SANDBOXD_ROOTFS", "rootfs.ext4"),
                 netns_script: work("SANDBOXD_NETNS_SCRIPT", "netns.sh"),
+                bun: or("SANDBOXD_BUN", "/usr/local/bin/bun").into(),
             },
             guest: GuestSettings {
                 dns: or("SANDBOXD_GUEST_DNS", "169.254.169.254"),
@@ -145,15 +146,19 @@ impl SandboxdConfig {
     pub fn blank_disks(&self) -> PathBuf {
         self.directory.join("blank-disks")
     }
+
+    pub fn code_disks(&self) -> PathBuf {
+        self.directory.join("code-disks")
+    }
 }
 
-/// Firecracker runs at most 32 vCPUs in a VM.
 /// A burst beyond the standby VMMs spawns Firecracker as it restores; four per vCPU covered every
 /// burst measured, and an idle one holds only a few MiB.
 pub(super) fn standby_vmms_for(vcpus: u32, cells: u32) -> usize {
     (vcpus as usize * 4).max(16).min(cells as usize)
 }
 
+/// Firecracker runs at most 32 vCPUs in a VM.
 fn node_vcpus() -> Result<u32> {
     Ok(online_cpus()?.min(32))
 }

@@ -80,7 +80,7 @@ try {
             if (message.type !== "residency") return attach(message, parts)
         }
     }
-    assert.deepEqual(await receive(), { type: "warm", protocol: 34, random_draws: 0 })
+    assert.deepEqual(await receive(), { type: "warm", protocol: 34 })
     send({ type: "load", entrypoint, environment: {} })
     assert.deepEqual(await receive(), { type: "attach", protocol: 34, actor_names: ["Counter"] })
     send({ type: "attached", protocol: 34, actor: { project_id: "default", actor_name: "Counter", actor_id: "one" } })

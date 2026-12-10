@@ -23,7 +23,7 @@ use super::{
 use crate::sandbox::firecracker::size::VmSize;
 
 /// VMs use cells 1 and up.
-pub(super) const SNAPSHOT_CELL: u32 = 0;
+const SNAPSHOT_CELL: u32 = 0;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 const MIB: u64 = 1 << 20;
 
@@ -46,7 +46,7 @@ pub(super) struct Linked {
 }
 
 impl SizeSnapshot {
-    pub fn at(directory: &std::path::Path) -> Self {
+    fn at(directory: &std::path::Path) -> Self {
         Self {
             vmstate: directory.join("vmstate"),
             memory: directory.join("memory"),
@@ -104,11 +104,7 @@ impl SizeSnapshots {
         Ok(SizeSnapshot::at(directory))
     }
 
-    pub async fn building(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.building.lock().await
-    }
-
-    pub fn build_memory(&self, size: VmSize) -> Result<Lease> {
+    fn build_memory(&self, size: VmSize) -> Result<Lease> {
         self.memory
             .take(u64::from(size.memory_mib))
             .context("the node's VM memory is full")
@@ -122,10 +118,15 @@ async fn build(config: &SandboxdConfig, size: VmSize, ahead: bool) -> Result<Pat
         tokio::fs::remove_dir_all(&directory).await?;
     }
     tokio::fs::create_dir_all(&directory).await?;
-    let jail = Jail::create(&config.jails(), &format!("size-snapshot-{}", size.key()), 0).await?;
+    let jail = Jail::create(
+        &config.jails(),
+        &format!("size-snapshot-{}", size.key()),
+        SNAPSHOT_CELL,
+    )
+    .await?;
     let result = boot_and_snapshot(config, size, &jail, ahead).await;
     if result.is_ok() {
-        publish_snapshot(config, &jail, "", &directory).await?;
+        publish_snapshot(config, &jail, &directory).await?;
     }
     jail.remove().await;
     result?;
@@ -140,7 +141,7 @@ async fn boot_and_snapshot(
     jail: &Jail,
     ahead: bool,
 ) -> Result<()> {
-    link_images(config, jail, &code_disk::empty(config)).await?;
+    link_images(config, jail).await?;
     let limits = match ahead {
         true => Limits::idle(size.memory_mib + 256),
         false => Limits::build(size.memory_mib + 256),
@@ -171,30 +172,20 @@ async fn boot_and_snapshot(
     super::disks::dig_holes(&jail.path("memory")).await
 }
 
-pub(super) async fn publish_snapshot(
-    config: &SandboxdConfig,
-    jail: &Jail,
-    prefix: &str,
-    directory: &Path,
-) -> Result<()> {
+async fn publish_snapshot(config: &SandboxdConfig, jail: &Jail, directory: &Path) -> Result<()> {
     let memory_mode = if config.huge_pages { 0o400 } else { 0o444 };
     for (file, mode) in [("vmstate", 0o444), ("memory", memory_mode)] {
-        let written = jail.path(&format!("{prefix}{file}"));
-        publish(written, directory.join(file), mode).await?;
+        publish(jail.path(file), directory.join(file), mode).await?;
     }
     Ok(())
 }
 
 /// Every path is relative to the jail, so VMs restored in their own jails open their own copies.
-pub(super) async fn link_images(
-    config: &SandboxdConfig,
-    jail: &Jail,
-    code_disk: &Path,
-) -> Result<()> {
+async fn link_images(config: &SandboxdConfig, jail: &Jail) -> Result<()> {
     let local = config.local_images();
     jail.link(&local.join("vmlinux"), "vmlinux")?;
     jail.link(&local.join("rootfs.ext4"), "rootfs.ext4")?;
-    jail.link(code_disk, code_disk::NAME)?;
+    jail.link(&code_disk::empty(config), code_disk::NAME)?;
     for (image, name) in [(SLOT_IMAGE, "slot.img"), (SCRATCH_IMAGE, SCRATCH)] {
         let pending = jail.path(&format!("{name}.pending"));
         super::disks::copy_sparse(&local.join(image), &pending).await?;

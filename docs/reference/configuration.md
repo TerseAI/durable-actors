@@ -313,10 +313,8 @@ control plane, pool manager ── service-account token ──► sandboxd (one
 | `DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_NAMESPACE` | sandboxd's namespace | Namespace of the placeholder Deployment. |
 | `DURABLE_ACTORS_FIRECRACKER_MIN_NODES` | `2` | Fewest nodes the pool manager sizes the pool to; 1–1000. |
 | `DURABLE_ACTORS_FIRECRACKER_MAX_NODES` | `24` | Most nodes the pool manager sizes the pool to; 1–1000 and at least the minimum. |
-| `DURABLE_ACTORS_FIRECRACKER_SNAPSHOT_BUCKET` | Unset | Pool manager: the bucket of shared deployment snapshots, the same one sandboxd uses. Unset, no deployment snapshots are built. |
 
 - Set `DURABLE_ACTORS_SPARE_IDLE=0`: each VM starts for one actor. `DURABLE_ACTORS_GKE_ZONE` or `DURABLE_ACTORS_GKE_ZONES` name where actors run.
 - sandboxd admits only the control plane's service account, checked with the Kubernetes TokenReview API. Give sandboxd's service account the `system:auth-delegator` role.
-- Deployment snapshots hold the project's secrets: sandboxd alone reads and writes them, and the pool manager may only list and delete them.
-- With a snapshot bucket, the pool manager reads project secrets for builds, so give it the same [secret store](#secrets) settings and key as the control plane.
+- sandboxd reads each deployment's code from the artifact bucket and compiles it on its node, so give its identity read access to that bucket.
 - sandboxd drains its VMs when its pod stops. Give the pod a termination grace period longer than the drain, 15 minutes by default.

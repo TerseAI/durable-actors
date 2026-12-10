@@ -55,14 +55,6 @@ test("a version 7 UUID keeps its timestamp and draws the rest from the given sou
     assert.equal(Bun.randomUUIDv7("base64").length, 24)
 })
 
-test("every draw is counted", () => {
-    const before = random.draws
-    Math.random()
-    crypto.randomUUID()
-    nodeCrypto.randomBytes(1)
-    assert.equal(random.draws, before + 3)
-})
-
 test("Math.random draws ahead only from what the source gives after it is told to", () => {
     source = 0
     assert.equal(Math.random(), 0)

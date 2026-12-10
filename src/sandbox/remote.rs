@@ -378,7 +378,6 @@ fn spare_request(request: &EnsureHostRequest) -> CreateSpareRequest {
             reserve_cpu: request.reserve_cpu,
             node: request.preferred_node.clone(),
             code: request.code_snapshot.clone(),
-            secret_refs: request.secret_refs.clone(),
         }),
     }
 }

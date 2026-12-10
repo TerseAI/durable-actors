@@ -27,7 +27,9 @@ use async_trait::async_trait;
 pub use crate::payload::Payload;
 pub use file::FileBucket;
 pub use gcs::GcsBucket;
-pub(crate) use gcs::{WarmStorage, bearer as bearer_headers, forwarded_token};
+pub(crate) use gcs::{
+    WarmStorage, bearer as bearer_headers, forwarded_token, storage as gcs_storage,
+};
 pub(crate) use runtime::{CachedBase, advance};
 pub use runtime::{LoadedActor, RuntimeStorage, RuntimeStorageReader};
 
@@ -60,9 +62,6 @@ pub trait Bucket: Send + Sync {
         let mut keys = self.list(prefix).await?;
         keys.retain(|key| key.ends_with(suffix));
         Ok((keys, String::new()))
-    }
-    async fn delete(&self, key: &str) -> Result<()> {
-        anyhow::bail!("this bucket cannot delete {key}")
     }
     /// Writes the object to a new file at `path` and returns its size, or `None` when missing.
     async fn download_to(&self, key: &str, path: &std::path::Path) -> Result<Option<u64>> {
