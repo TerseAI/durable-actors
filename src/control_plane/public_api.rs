@@ -252,13 +252,18 @@ async fn find_websocket(
         .invocations
         .validate_home_region(request.home_region.as_deref())
         .map_err(ApiError::assignment)?;
+    let actor = path.into_actor();
+    let home_region = state
+        .invocations
+        .served_home_region(&actor, request.home_region.as_deref())
+        .await
+        .map_err(ApiError::internal)?;
     let grant = super::socket_ticket::SocketGrant {
-        actor: path.into_actor(),
-        region: request
-            .home_region
+        actor,
+        region: home_region
             .clone()
             .unwrap_or_else(|| state.invocations.default_region().into()),
-        home_region: request.home_region.clone(),
+        home_region,
         metadata: request.metadata,
     };
     grant.validate().map_err(ApiError::bad_request)?;

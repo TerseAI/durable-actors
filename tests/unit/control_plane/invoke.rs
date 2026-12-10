@@ -142,6 +142,64 @@ async fn combined_invocation_resolves_and_dispatches_with_a_scoped_host_token() 
 }
 
 #[tokio::test]
+async fn unserved_home_regions_fall_back_to_the_served_region() -> Result<()> {
+    let fixture = Fixture::start_with_routes(
+        vec![(StatusCode::OK, json!({"type":"completed", "result":null}))],
+        false,
+        None,
+        Some("north-america-west"),
+    )
+    .await?;
+    let grant: Value = fixture
+        .post(
+            "find-websocket",
+            "api-key",
+            json!({"metadata":{}, "homeRegion":"north-america-south"}),
+        )
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(grant["homeRegion"], "north-america-west");
+    let actor = ActorKey {
+        project_id: "default".into(),
+        actor_name: "ChatRoom".into(),
+        actor_id: "one".into(),
+    };
+    let issued_before_the_fix = fixture.admin.issue_socket(
+        super::super::super::socket_ticket::SocketGrant {
+            actor: actor.clone(),
+            region: "north-america-south".into(),
+            home_region: Some("north-america-south".into()),
+            metadata: json!({}),
+        },
+        &fixture.origin,
+    )?;
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(issued_before_the_fix["websocketUrl"].as_str().unwrap())
+            .await?;
+    assert_eq!(
+        next_message(&mut socket).await?,
+        Message::Text("ready".into())
+    );
+    let response = fixture
+        .call(
+            "api-key",
+            json!({"requestId":"r", "method":"sendMessage", "args":[], "homeRegion":"north-america-south"}),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(fixture.host.calls.load(Ordering::SeqCst), 1);
+    let owner = fixture
+        .placements
+        .ownerships
+        .get_owner(&actor.storage_key())
+        .await?;
+    assert_eq!(owner.unwrap().home_region, "north-america-west");
+    Ok(())
+}
+
+#[tokio::test]
 async fn invocations_without_a_request_id_get_one() -> Result<()> {
     let fixture = Fixture::start(vec![(
         StatusCode::OK,
@@ -573,13 +631,14 @@ impl Fixture {
         replies: Vec<(StatusCode, Value)>,
         existing: bool,
     ) -> Result<Self> {
-        Self::start_with_routes(replies, existing, None).await
+        Self::start_with_routes(replies, existing, None, None).await
     }
 
     async fn start_with_routes(
         replies: Vec<(StatusCode, Value)>,
         existing: bool,
         route_store: Option<Arc<dyn crate::control_plane::routes::RouteStore>>,
+        region: Option<&str>,
     ) -> Result<Self> {
         let host = Arc::new(HostFixture {
             assign_operation: false.into(),
@@ -676,6 +735,7 @@ impl Fixture {
         if let Some(route_store) = route_store {
             service.routes = route_store;
         }
+        service.region = region.map(Into::into);
         let hub = super::super::super::socket_bus::MemorySocketHub::default();
         let (origin, server, gateway) = serve_replica(&service, &admin, &issuer, &hub).await?;
         let (replica, replica_server, _) = serve_replica(&service, &admin, &issuer, &hub).await?;

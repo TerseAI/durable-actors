@@ -1989,29 +1989,18 @@ async fn regional_discovery_allows_omitted_home_region() -> Result<()> {
                     server.abort();
                     continue;
                 }
-                body["homeRegion"] = "north-america-east".into();
-                assert_eq!(
-                    client
+                for requested in ["north-america-east", "north-america-west"] {
+                    body["homeRegion"] = requested.into();
+                    let grant: serde_json::Value = client
                         .post(&url)
                         .bearer_auth("api-key")
                         .json(&body)
                         .send()
                         .await?
-                        .status(),
-                    reqwest::StatusCode::CONFLICT
-                );
-                if existing {
-                    body["homeRegion"] = "north-america-west".into();
-                    assert_eq!(
-                        client
-                            .post(&url)
-                            .bearer_auth("api-key")
-                            .json(&body)
-                            .send()
-                            .await?
-                            .status(),
-                        reqwest::StatusCode::CONFLICT
-                    );
+                        .error_for_status()?
+                        .json()
+                        .await?;
+                    assert_eq!(grant["homeRegion"], expected_region);
                 }
                 server.abort();
             }
