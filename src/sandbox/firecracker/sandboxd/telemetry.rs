@@ -33,6 +33,7 @@ pub(super) struct Telemetry {
 pub(super) struct Sample {
     pub sandbox: String,
     pub memory_bytes: u64,
+    pub memory_peak_bytes: Option<u64>,
     pub cores: Option<f64>,
 }
 
@@ -87,6 +88,10 @@ impl Telemetry {
             .map(|vm| {
                 let memory = json!({"asInt": vm.memory_bytes.to_string()});
                 let mut metrics = vec![gauge("container.memory.working_set", at, memory)];
+                if let Some(peak) = vm.memory_peak_bytes {
+                    let peak = json!({"asInt": peak.to_string()});
+                    metrics.push(gauge("container.memory.peak", at, peak));
+                }
                 if let Some(cores) = vm.cores {
                     metrics.push(gauge("container.cpu.usage", at, json!({"asDouble": cores})));
                 }

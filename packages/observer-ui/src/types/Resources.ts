@@ -15,6 +15,8 @@ export interface UsagePoint {
     atMs: number
     cpuCores: number | null
     memoryBytes: number | null
+    /** The most the sandbox has held since it started; read points only. */
+    memoryPeakBytes?: number
 }
 
 export interface DatabasePoint {

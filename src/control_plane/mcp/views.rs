@@ -515,6 +515,8 @@ struct UsageSample {
     cpu_cores: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_peak_bytes: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]

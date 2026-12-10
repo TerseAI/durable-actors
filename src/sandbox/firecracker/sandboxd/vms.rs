@@ -102,7 +102,7 @@ struct Vm {
     retiring: bool,
     cpu_usec: Option<(u64, Instant)>,
     cell_usec: Option<u64>,
-    memory_bytes: Option<u64>,
+    memory: Option<(u64, Option<u64>)>,
     oom_kills: u64,
     furnished: bool,
 }
@@ -421,7 +421,7 @@ impl Vms {
                 retiring: false,
                 cpu_usec: None,
                 cell_usec: None,
-                memory_bytes: None,
+                memory: None,
                 oom_kills: 0,
                 furnished: false,
             },
@@ -773,7 +773,7 @@ impl Vms {
         let mut state = self.state.lock().unwrap();
         for (name, vm) in state.vms.iter_mut().filter(|(_, vm)| vm.vmm.is_some()) {
             let cell_usec = telemetry::cpu_usec(&vm.jail.cgroup());
-            let quiet = matches!((vm.cell_usec, cell_usec, vm.memory_bytes),
+            let quiet = matches!((vm.cell_usec, cell_usec, vm.memory),
                 (Some(before), Some(now), Some(_)) if now.saturating_sub(before) < IDLE_CELL_USEC);
             vm.cell_usec = cell_usec;
             match quiet {
@@ -792,10 +792,11 @@ impl Vms {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
         let idle = idle.into_iter().filter_map(|sandbox| {
-            let memory_bytes = state.vms.get(&sandbox)?.memory_bytes?;
+            let (memory_bytes, memory_peak_bytes) = state.vms.get(&sandbox)?.memory?;
             Some(Sample {
                 sandbox,
                 memory_bytes,
+                memory_peak_bytes,
                 cores: Some(0.0),
             })
         });
@@ -806,15 +807,17 @@ impl Vms {
                 let vm = state.vms.get_mut(&sandbox)?;
                 let used = usage["cpu_usec"].as_u64()?;
                 let memory_bytes = usage["memory_bytes"].as_u64()?;
+                let memory_peak_bytes = usage["memory_peak_bytes"].as_u64();
                 let cores = vm.cpu_usec.map(|(before, at)| {
                     used.saturating_sub(before) as f64
                         / now.duration_since(at).as_micros().max(1) as f64
                 });
                 vm.cpu_usec = Some((used, now));
-                vm.memory_bytes = Some(memory_bytes);
+                vm.memory = Some((memory_bytes, memory_peak_bytes));
                 Some(Sample {
                     sandbox,
                     memory_bytes,
+                    memory_peak_bytes,
                     cores,
                 })
             })

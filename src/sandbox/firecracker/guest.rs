@@ -447,12 +447,23 @@ fn mount_code() -> Result<()> {
 }
 
 fn usage() -> Result<Value> {
-    let memory = fs::read_to_string(format!("{ACTOR_CGROUP}/memory.current"))
-        .context("read the actor's memory")?;
+    let read = |file: &str| fs::read_to_string(format!("{ACTOR_CGROUP}/{file}"));
+    let current = read("memory.current").context("read the actor's memory")?;
     Ok(json!({
-        "memory_bytes": memory.trim().parse::<u64>()?,
+        "memory_bytes": working_set(current.trim().parse()?, &read("memory.stat")?),
+        "memory_peak_bytes": read("memory.peak")?.trim().parse::<u64>()?,
         "cpu_usec": cpu_usec(&fs::read_to_string("/proc/stat")?),
     }))
+}
+
+/// Page cache the kernel can drop without the actor noticing does not count, as with kubelet.
+pub(crate) fn working_set(current: u64, stat: &str) -> u64 {
+    let inactive_file = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("inactive_file "))
+        .and_then(|bytes| bytes.trim().parse().ok())
+        .unwrap_or(0);
+    current.saturating_sub(inactive_file)
 }
 
 pub(crate) fn cpu_usec(stat: &str) -> u64 {

@@ -52,6 +52,7 @@ export function CpuCard({ resources, failed, timeWindow }: ResourceCardProps) {
 export function MemoryCard({ resources, kills, failed, timeWindow }: ResourceCardProps & { kills: ActorKill[] }) {
     const samples = resources?.usage ?? []
     const latest = latestValue(samples, sample => sample.memoryBytes)
+    const peak = latestValue(samples, sample => sample.memoryPeakBytes ?? null)
     const mebibytes = (bytes: number) => `${formatMebibytes(bytes)} MiB`
     const reserved = reservations(resources, timeWindow, {
         request: sandbox => sandbox.memoryMib * mebibyte,
@@ -72,6 +73,7 @@ export function MemoryCard({ resources, kills, failed, timeWindow }: ResourceCar
             timeWindow={timeWindow}
         >
             {latest === undefined && <span>{noSamples}</span>}
+            {peak !== undefined && <span>peak {mebibytes(peak)}</span>}
             <Legend color={color} reserved={reserved} />
             <Kills kills={kills} />
         </ResourceCard>

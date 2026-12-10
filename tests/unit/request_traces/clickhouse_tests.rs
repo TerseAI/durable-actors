@@ -847,6 +847,7 @@ async fn resources_count_only_samples_from_the_actors_claimed_sandboxes() -> Res
             "container.memory.working_set",
             200.0 * 1024.0 * 1024.0,
         ),
+        (&pod, 13, "container.memory.peak", 300.0 * 1024.0 * 1024.0),
         (&other_pod, 13, "container.cpu.usage", 2.0),
     ];
     for (pod_name, at_seconds, metric, value) in samples {
@@ -893,6 +894,7 @@ async fn resources_count_only_samples_from_the_actors_claimed_sandboxes() -> Res
             at_ms: 10_000,
             cpu_cores: Some(0.5),
             memory_bytes: Some(200 * 1024 * 1024),
+            memory_peak_bytes: Some(300 * 1024 * 1024),
         }]
     );
     assert_eq!(
@@ -923,6 +925,7 @@ async fn resources_count_only_samples_from_the_actors_claimed_sandboxes() -> Res
             at_ms: 12_000,
             cpu_cores: Some(0.5),
             memory_bytes: Some(200 * 1024 * 1024),
+            memory_peak_bytes: Some(300 * 1024 * 1024),
         }]
     );
     Ok(())
