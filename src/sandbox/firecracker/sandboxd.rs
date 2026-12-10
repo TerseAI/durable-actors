@@ -196,12 +196,9 @@ impl assigning::Starter for Arc<Vms> {
 #[derive(Clone, Copy)]
 struct Received(std::time::Instant);
 
-/// The client this node hands assignments to its own VMs with.
+/// Its keep-alive pings notice a host that is gone while its call, which has no time limit, runs.
 fn hosts() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(1))
-        .no_proxy()
-        .build()?)
+    Ok(crate::sandbox::connections::HostConnections::new()?.client)
 }
 
 async fn retire(State(vms): State<Arc<Vms>>, Path(name): Path<String>) -> StatusCode {

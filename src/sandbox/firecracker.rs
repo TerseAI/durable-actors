@@ -53,7 +53,8 @@ pub(crate) async fn provider(
 
 pub(crate) struct Fleet {
     http: reqwest::Client,
-    /// Without a total timeout: an assignment's call may run as long as any call.
+    /// Without a total timeout: an assignment's call may run as long as any call, while keep-alive
+    /// pings notice a sandboxd that is gone.
     assigning: reqwest::Client,
     credentials: Arc<dyn Credentials>,
     pods: sandboxd_pods::SandboxdPods,
@@ -88,7 +89,10 @@ impl Fleet {
                 .build()?,
             assigning: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(1))
-                .tcp_keepalive(Duration::from_secs(15))
+                .http2_prior_knowledge()
+                .http2_keep_alive_interval(Duration::from_secs(20))
+                .http2_keep_alive_timeout(Duration::from_secs(5))
+                .http2_keep_alive_while_idle(true)
                 .build()?,
             credentials,
             pods: sandboxd_pods::SandboxdPods::connect(

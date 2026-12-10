@@ -22,7 +22,6 @@ use crate::sandbox::{
 };
 
 const MAX_CREATE_BYTES: usize = 64 << 10;
-const MAX_ASSIGNMENT_BYTES: usize = 32 << 20;
 const MAX_DECLINE_BYTES: usize = 64 << 10;
 /// Bounds a control plane that started a VM and then went quiet.
 const ASSIGNMENT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -136,10 +135,6 @@ async fn read_assignment(
 ) -> Result<AssignmentRequest> {
     while let Some(chunk) = body.next().await {
         assignment.extend_from_slice(&chunk.context("read the assignment")?);
-        ensure!(
-            assignment.len() <= MAX_ASSIGNMENT_BYTES,
-            "assignment too large"
-        );
     }
     if assignment.is_empty() {
         bail!("assignment abandoned");
