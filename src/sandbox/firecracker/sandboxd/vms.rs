@@ -352,7 +352,12 @@ impl Vms {
             collect.tick().await;
             self.code.collect(DEPLOYMENT_SNAPSHOT_UNUSED).await;
             match self.parked.collect().await {
-                Ok(disk) => telemetry::node_capacity(&self.inventory(), self.config.cells, &disk),
+                Ok(disk) => telemetry::node_capacity(
+                    &self.inventory(),
+                    self.config.cells,
+                    &disk,
+                    self.disk_short(),
+                ),
                 Err(error) => {
                     tracing::warn!(error = %format!("{error:#}"), "parked actors not collected");
                 }
@@ -476,7 +481,7 @@ impl Vms {
         let queued = marks.lap();
         let (jail, standby_vmm) = self.jail(cell, standby).await?;
         if let Some(key) = code {
-            self.fetch(size, key);
+            self.fetch(size, key, &request.actor.project_id);
         }
         let furnished = self.furnish_for(request, id, &jail, size, code).await?;
         let token = token();
@@ -674,6 +679,7 @@ impl Vms {
                 Err(error) => {
                     tracing::warn!(event = "firecracker_deployment_snapshot_failed",
                         error = %format!("{error:#}"), project_id = %request.project_id,
+                        size = %size.key(), unsnapshottable = error.is::<Unsnapshottable>(),
                         "deployment snapshot not built");
                 }
             }
@@ -743,7 +749,7 @@ impl Vms {
     }
 
     /// Starts never wait for a download.
-    fn fetch(self: &Arc<Self>, size: VmSize, key: &str) {
+    fn fetch(self: &Arc<Self>, size: VmSize, key: &str, project_id: &str) {
         let Some(store) = self.store.clone() else {
             return;
         };
@@ -752,17 +758,30 @@ impl Vms {
             return;
         }
         let vms = self.clone();
+        let project_id = project_id.to_owned();
         tokio::spawn(async move {
             if !vms.begin(size, &snapshot.1) {
                 return;
             }
+            tracing::info!(event = "firecracker_deployment_snapshot_download_started",
+                size = %size.key(), project_id);
+            let started = Instant::now();
             let downloaded = vms.download(&store, size, &snapshot.1).await;
             vms.end(size, &snapshot.1);
             match downloaded {
-                Ok(true) => {}
-                Ok(false) => vms.unpublished.insert(snapshot, ()).await,
+                Ok(Some(bytes)) => {
+                    tracing::info!(event = "firecracker_deployment_snapshot_downloaded",
+                        size = %size.key(), project_id, bytes,
+                        duration_ms = started.elapsed().as_secs_f64() * 1000.0);
+                }
+                Ok(None) => {
+                    tracing::info!(event = "firecracker_deployment_snapshot_not_published",
+                        size = %size.key(), project_id);
+                    vms.unpublished.insert(snapshot, ()).await;
+                }
                 Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), size = %size.key(),
+                    tracing::warn!(event = "firecracker_deployment_snapshot_download_failed",
+                        error = %format!("{error:#}"), size = %size.key(), project_id,
                         "deployment snapshot not downloaded");
                     vms.unpublished.insert(snapshot, ()).await;
                 }
@@ -770,12 +789,21 @@ impl Vms {
         });
     }
 
-    async fn download(&self, store: &SnapshotStore, size: VmSize, key: &str) -> Result<bool> {
+    async fn download(
+        &self,
+        store: &SnapshotStore,
+        size: VmSize,
+        key: &str,
+    ) -> Result<Option<u64>> {
         let staging = snapshot_store::staging(self.code.root());
         deployment_snapshots::create_private(&staging).await?;
         let downloaded = store.download(size, key, &staging).await;
         match downloaded {
-            Ok(true) => self.code.keep(size, key, &staging).await.map(|()| true),
+            Ok(Some(bytes)) => self
+                .code
+                .keep(size, key, &staging)
+                .await
+                .map(|()| Some(bytes)),
             other => {
                 let _ = tokio::fs::remove_dir_all(&staging).await;
                 other

@@ -87,6 +87,7 @@ pub(super) trait SweepStore: Send + Sync {
 pub(super) struct Summary {
     pub actors: u64,
     pub objects: u64,
+    pub deleted: u64,
     pub bytes: u64,
     pub failed: u64,
 }
@@ -124,6 +125,7 @@ pub(crate) async fn serve(
                 event = "history_sweep",
                 actors = summary.actors,
                 objects = summary.objects,
+                deleted = summary.deleted,
                 bytes = summary.bytes,
                 failed = summary.failed,
                 dry_run = config.dry_run,
@@ -218,16 +220,18 @@ async fn sweep_actor(
     for object in plan(&objects, cutoff) {
         summary.objects += 1;
         summary.bytes += object.bytes;
-        tracing::info!(
-            event = "history_sweep_object",
-            key = object.name,
-            bytes = object.bytes,
-            dry_run
-        );
         if object.name.ends_with(".manifest") || object.name.ends_with(".manifest.sweeping") {
-            sweep_segment(store, &object.name, dry_run).await?;
+            sweep_segment(store, &object.name, dry_run)
+                .await
+                .with_context(|| format!("sweep {}", object.name))?;
         } else if !dry_run {
-            store.delete(None, &object.name, None).await?;
+            store
+                .delete(None, &object.name, None)
+                .await
+                .with_context(|| format!("delete {}", object.name))?;
+        }
+        if !dry_run {
+            summary.deleted += 1;
         }
     }
     Ok(())
@@ -315,12 +319,6 @@ async fn sweep_segment(store: &dyn SweepStore, key: &str, dry_run: bool) -> Resu
         store.delete(None, original, None).await?;
     }
     for replica in &manifest.replicas {
-        tracing::info!(
-            event = "history_sweep_object",
-            key = replica.object,
-            bucket = replica.bucket,
-            dry_run
-        );
         if !dry_run {
             store
                 .delete(

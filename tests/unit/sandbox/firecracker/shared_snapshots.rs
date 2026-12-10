@@ -28,9 +28,10 @@ async fn objects_no_live_kind_of_node_wants_are_deleted() -> Result<()> {
     let shared = SharedSnapshots::new(bucket.clone(), Arc::new(crate::sandbox::secrets::NoSecrets));
     let wanted = HashSet::from(["live/v1-m512/kept/".to_owned()]);
 
-    let present = shared.sweep(&bucket.list("").await?, &wanted).await;
+    let (present, deleted, failed) = shared.sweep(&bucket.list("").await?, &wanted).await;
 
     assert_eq!(present, wanted);
+    assert_eq!((deleted, failed), (2, 0));
     assert_eq!(
         bucket.list("").await?,
         [

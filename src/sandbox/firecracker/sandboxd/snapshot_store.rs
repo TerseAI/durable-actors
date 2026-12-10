@@ -107,11 +107,13 @@ impl SnapshotStore {
         Ok(())
     }
 
-    pub async fn download(&self, size: VmSize, key: &str, into: &Path) -> Result<bool> {
+    /// The compressed bytes fetched, or `None` when no snapshot is published.
+    pub async fn download(&self, size: VmSize, key: &str, into: &Path) -> Result<Option<u64>> {
         let Some(Manifest { build: Some(build) }) = self.manifest(size, key).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let snapshot = prefix(&self.runtime, size, key);
+        let mut bytes = 0;
         for name in FILES {
             let compressed = into.join(format!("{name}.zst"));
             let object = format!("{snapshot}{build}/{name}.zst");
@@ -119,6 +121,7 @@ impl SnapshotStore {
                 .download_to(&object, &compressed)
                 .await?
                 .with_context(|| format!("{object} is missing"))?;
+            bytes += tokio::fs::metadata(&compressed).await?.len();
             let to = into.join(name);
             zstd([
                 "-d".as_ref(),
@@ -129,7 +132,7 @@ impl SnapshotStore {
             ])
             .await?;
         }
-        Ok(true)
+        Ok(Some(bytes))
     }
 
     async fn manifest(&self, size: VmSize, key: &str) -> Result<Option<Manifest>> {

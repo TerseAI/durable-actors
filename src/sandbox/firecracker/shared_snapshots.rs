@@ -79,10 +79,14 @@ impl SharedSnapshots {
         let wanted = wanted(deployments, defaults, &daemons);
         let objects = self.bucket.list("").await?;
         let wanted_prefixes = wanted.keys().cloned().collect();
-        let present = match complete {
+        let (present, deleted, mut failed) = match complete {
             true => self.sweep(&objects, &wanted_prefixes).await,
-            false => manifests(&objects),
+            false => (manifests(&objects), 0, 0),
         };
+        let missing = wanted
+            .keys()
+            .filter(|prefix| !present.contains(*prefix))
+            .count();
         let mut sent = 0;
         for (prefix, wanted) in &wanted {
             if sent == MAX_BUILDS_PER_PASS {
@@ -100,27 +104,51 @@ impl SharedSnapshots {
             }
             sent += 1;
             if let Err(error) = send(fleet, &daemons, wanted, self.secrets.as_ref()).await {
-                tracing::warn!(error = %format!("{error:#}"), project_id = %wanted.deployment.project_id,
+                failed += 1;
+                tracing::warn!(event = "firecracker_deployment_snapshot_request_failed",
+                    error = %format!("{error:#}"), project_id = %wanted.deployment.project_id,
                     "deployment snapshot build not requested");
             }
+        }
+        if missing + deleted + failed > 0 {
+            tracing::info!(
+                event = "firecracker_deployment_snapshot_reconcile",
+                wanted = wanted.len(),
+                missing,
+                requested = sent,
+                deleted,
+                failed
+            );
         }
         Ok(())
     }
 
-    async fn sweep(&self, objects: &[String], wanted: &HashSet<String>) -> HashSet<String> {
+    /// The wanted snapshots present, then how many objects were deleted and how many deletes failed.
+    async fn sweep(
+        &self,
+        objects: &[String],
+        wanted: &HashSet<String>,
+    ) -> (HashSet<String>, usize, usize) {
+        let (mut deleted, mut failed) = (0, 0);
         for object in objects {
             let Some(prefix) = prefix_of(object) else {
                 continue;
             };
-            if !wanted.contains(prefix)
-                && let Err(error) = self.bucket.delete(object).await
-            {
-                tracing::warn!(error = %format!("{error:#}"), object, "snapshot object not deleted");
+            if wanted.contains(prefix) {
+                continue;
+            }
+            match self.bucket.delete(object).await {
+                Ok(()) => deleted += 1,
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!(event = "firecracker_snapshot_object_delete_failed",
+                        error = %format!("{error:#}"), object, "snapshot object not deleted");
+                }
             }
         }
         let mut present = manifests(objects);
         present.retain(|prefix| wanted.contains(prefix));
-        present
+        (present, deleted, failed)
     }
 }
 

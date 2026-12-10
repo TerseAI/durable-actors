@@ -159,16 +159,26 @@ async fn authorize(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
     let Some(token) = token else {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return refused("no_token");
     };
     match verifier.allows(token).await {
         Ok(true) => next.run(request).await,
-        Ok(false) => StatusCode::UNAUTHORIZED.into_response(),
+        Ok(false) => refused("not_allowed"),
         Err(error) => {
-            tracing::warn!(error = %format!("{error:#}"), "control plane token not reviewed");
+            tracing::warn!(event = "sandboxd_token_review_failed", error = %format!("{error:#}"),
+                "control plane token not reviewed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+fn refused(reason: &'static str) -> Response {
+    tracing::warn!(
+        event = "sandboxd_request_refused",
+        reason,
+        "caller not admitted"
+    );
+    StatusCode::UNAUTHORIZED.into_response()
 }
 
 async fn inventory(State(vms): State<Arc<Vms>>) -> Json<Inventory> {
