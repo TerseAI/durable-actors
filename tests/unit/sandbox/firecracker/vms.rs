@@ -67,7 +67,6 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
         parked_disk_share: 0.8,
         min_free_disk_share: 0.0,
         base_bucket: None,
-        snapshot_bucket: None,
         default_resources: Default::default(),
         images: Images {
             firecracker: "firecracker".into(),
@@ -75,6 +74,7 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
             kernel: "vmlinux".into(),
             rootfs: "rootfs.ext4".into(),
             netns_script: "netns.sh".into(),
+            bun: "bun".into(),
         },
         guest: GuestSettings {
             dns: "169.254.169.254".into(),
@@ -98,19 +98,15 @@ fn request(name: &str) -> CreateVm {
         resources: Default::default(),
         reserve_cpu: false,
         code: None,
-        secret_refs: Vec::new(),
     }
 }
 
 async fn vms(directory: &std::path::Path) -> Result<Arc<Vms>> {
     let telemetry = Telemetry::connect(None, "node-a").await?;
     let bases = ParkedBases::connect(None, directory.join("bases")).await?;
-    Ok(Vms::new(
-        Arc::new(config(directory)),
-        telemetry,
-        bases,
-        None,
-    ))
+    let config = Arc::new(config(directory));
+    let code = CodeDisks::new(&config);
+    Ok(Vms::new(config, telemetry, bases, code))
 }
 
 fn running(vms: &Arc<Vms>, name: &str) -> Result<()> {
@@ -133,7 +129,8 @@ async fn a_sandboxd_short_of_disk_reports_itself_full() -> Result<()> {
     };
     let telemetry = Telemetry::connect(None, "node-a").await?;
     let bases = ParkedBases::connect(None, directory.path().join("bases")).await?;
-    let vms = Vms::new(Arc::new(config), telemetry, bases, None);
+    let code = CodeDisks::new(&config);
+    let vms = Vms::new(Arc::new(config), telemetry, bases, code);
 
     assert_eq!(vms.inventory().free_mib(), 0);
     assert!(
@@ -167,7 +164,8 @@ async fn reserving(directory: &std::path::Path, cpu_millis: u64) -> Result<Arc<V
     };
     let telemetry = Telemetry::connect(None, "node-a").await?;
     let bases = ParkedBases::connect(None, directory.join("bases")).await?;
-    Ok(Vms::new(Arc::new(config), telemetry, bases, None))
+    let code = CodeDisks::new(&config);
+    Ok(Vms::new(Arc::new(config), telemetry, bases, code))
 }
 
 fn explicit(name: &str) -> CreateVm {
@@ -234,19 +232,6 @@ async fn a_vm_whose_host_was_asked_to_stop_is_killed_once_its_grace_is_over() ->
 
     assert!(started.elapsed() >= STOP_GRACE);
     Ok(())
-}
-
-#[tokio::test]
-async fn only_firecrackers_refusal_marks_a_deployment_snapshot_bad() {
-    let refused = reqwest::Client::new()
-        .get("http://127.0.0.1:1")
-        .send()
-        .await
-        .unwrap_err();
-    let unreachable = rejected_by_firecracker(refused.into());
-    assert!(unreachable.downcast_ref::<SnapshotRejected>().is_none());
-    let refusal = rejected_by_firecracker(anyhow::anyhow!("Firecracker PUT /snapshot/load: 400"));
-    assert!(refusal.downcast_ref::<SnapshotRejected>().is_some());
 }
 
 #[test]

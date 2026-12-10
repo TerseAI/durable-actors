@@ -10,7 +10,6 @@ type Uuid = ReturnType<Crypto["randomUUID"]>
 
 // Engines buffer random bytes in memory, which a snapshot would copy into every VM.
 class KernelRandom {
-    draws = 0
     readonly #entropy: Entropy
 
     constructor(entropy: Entropy = kernelEntropy()) {
@@ -115,7 +114,6 @@ class KernelRandom {
     }
 
     #fill<T extends ArrayBufferView>(target: T): T {
-        this.draws++
         this.#entropy(bytesOf(target))
         return target
     }

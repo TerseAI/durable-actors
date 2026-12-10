@@ -39,7 +39,6 @@ use vsock::{VMADDR_CID_ANY, VsockListener, VsockStream};
 const EXECUTOR_UID: u32 = 10001;
 const READY: &str = "/tmp/spare-ready";
 const RESUME: &str = "/tmp/spare-resume";
-const PREPARE: &str = "/tmp/spare-prepare";
 const SLOT_MOUNTED: &str = "/tmp/slot-mounted";
 const CGROUPS: &str = "/sys/fs/cgroup";
 const VM_CGROUP: &str = "/sys/fs/cgroup/vm";
@@ -180,7 +179,6 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
         ("DURABLE_ACTORS_PROCESS_ROLE", "spare"),
         ("DURABLE_ACTORS_CONTROL_PLANE_URL", control_plane.as_str()),
         ("DURABLE_ACTORS_SPARE_RESUME_FILE", RESUME),
-        ("DURABLE_ACTORS_SPARE_PREPARE_FILE", PREPARE),
         ("DURABLE_ACTORS_SPARE_READY_FILE", READY),
         ("DURABLE_ACTORS_GUEST_SLOT_MOUNTED", SLOT_MOUNTED),
         ("DURABLE_ACTORS_EXECUTOR_SOCKET", "/tmp/executor.sock"),
@@ -347,11 +345,7 @@ fn serve(mut connection: VsockStream, host: Pid) {
     let mut line = String::new();
     let reply = match BufReader::new(&connection).read_line(&mut line) {
         Err(error) => Err(error.into()),
-        Ok(_) => match op(&line) {
-            Ok(op) if op == "prepare" => prepare(line),
-            Ok(_) => handle(&line, host),
-            Err(error) => Err(error),
-        },
+        Ok(_) => handle(&line, host),
     };
     let reply = match reply {
         Ok(mut reply) => {
@@ -364,14 +358,6 @@ fn serve(mut connection: VsockStream, host: Pid) {
         bytes.push(b'\n');
         let _ = connection.write_all(&bytes);
     }
-}
-
-fn op(line: &str) -> Result<String> {
-    #[derive(serde::Deserialize)]
-    struct Op {
-        op: String,
-    }
-    Ok(serde_json::from_str::<Op>(line)?.op)
 }
 
 fn handle(line: &str, host: Pid) -> Result<Value> {
@@ -400,6 +386,9 @@ fn resume(request: &Value) -> Result<Value> {
     limit_memory(request["memory_max_bytes"].as_u64())?;
     let limited_ms = elapsed_ms(started);
     let token = request["token"].as_str().context("token missing")?;
+    if request["code"].as_bool() == Some(true) {
+        mount_code()?;
+    }
     hand_to_host(RESUME, token.as_bytes())?;
     mount_slot()?;
     mount_scratch()?;
@@ -414,30 +403,6 @@ fn resume(request: &Value) -> Result<Value> {
         "ready_ms": elapsed_ms(started) - mounted_ms,
         "realtime_ns": now_ns()?,
     }))
-}
-
-/// The request line goes before the host imports the code, the build's memory peak.
-fn prepare(line: String) -> Result<Value> {
-    #[derive(serde::Deserialize)]
-    struct Prepare<'a> {
-        #[serde(borrow)]
-        code: &'a serde_json::value::RawValue,
-        realtime_ns: u64,
-        entropy: &'a str,
-        memory_max_bytes: u64,
-        await_s: f64,
-    }
-    let request: Prepare = serde_json::from_str(&line)?;
-    set_clock_and_entropy(
-        &json!({"realtime_ns": request.realtime_ns, "entropy": request.entropy}),
-    )?;
-    limit_memory(Some(request.memory_max_bytes))?;
-    mount_code()?;
-    hand_to_host(PREPARE, request.code.get().as_bytes())?;
-    let timeout = Duration::from_secs_f64(request.await_s);
-    drop(line);
-    await_state(&["prepared"], timeout)?;
-    Ok(json!({}))
 }
 
 fn limit_memory(max_bytes: Option<u64>) -> Result<()> {
@@ -598,7 +563,7 @@ fn await_state(states: &[&str], timeout: Duration) -> Result<String> {
             return Ok(state);
         }
         if let Some(reason) = state.strip_prefix("failed: ") {
-            bail!("{}: {reason}", super::api::HOST_FAILED);
+            bail!("the host failed: {reason}");
         }
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             bail!("the host did not reach {states:?}");

@@ -80,60 +80,6 @@ async fn generic_executor_connects_before_code_and_hydrates_after_assignment() -
     Ok(())
 }
 
-#[tokio::test]
-async fn a_module_that_draws_randomness_as_it_loads_is_not_prepared() -> Result<()> {
-    let root = tempfile::tempdir_in("/tmp")?;
-    let path = root.path().join("executor.sock");
-    let listener = ActorExecutorListener::bind(&path).await?;
-    let peer = tokio::spawn(async move {
-        let mut socket = BufReader::new(UnixStream::connect(&path).await?);
-        for draws in [0, 0, 2] {
-            write_message(
-                &mut socket,
-                &json!({"type":"warm","protocol":34,"random_draws":draws}),
-            )
-            .await?;
-            let _ = read_message(&mut socket).await?;
-        }
-        anyhow::Ok(())
-    });
-    let mut executor = listener.accept_warm().await?;
-    executor
-        .prepare("/customer/plain.mjs", Default::default())
-        .await?;
-    let prepared = executor.prepare("/customer/random.mjs", Default::default());
-    let error = prepared.await.unwrap_err();
-    assert!(error.to_string().contains("drew randomness 2 times"));
-    peer.abort();
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_module_is_prepared_with_the_projects_secrets_in_the_environment() -> Result<()> {
-    let root = tempfile::tempdir_in("/tmp")?;
-    let path = root.path().join("executor.sock");
-    let listener = ActorExecutorListener::bind(&path).await?;
-    let peer = tokio::spawn(async move {
-        let mut socket = BufReader::new(UnixStream::connect(&path).await?);
-        let warm = json!({"type":"warm","protocol":34,"random_draws":0});
-        write_message(&mut socket, &warm).await?;
-        let prepare = read_message(&mut socket).await?;
-        write_message(&mut socket, &warm).await?;
-        anyhow::Ok(prepare)
-    });
-    let mut executor = listener.accept_warm().await?;
-    let secrets = serde_json::from_value(json!({"CUSTOMER_KEY": "value"}))?;
-    executor.prepare("/customer/actors.mjs", secrets).await?;
-    assert_eq!(
-        peer.await??,
-        json!({
-            "type": "prepare",
-            "entrypoint": "/customer/actors.mjs",
-            "environment": {"CUSTOMER_KEY": "value"}
-        })
-    );
-    Ok(())
-}
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::{

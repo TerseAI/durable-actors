@@ -338,30 +338,6 @@ pub(crate) struct WarmExecutor {
 }
 
 impl WarmExecutor {
-    pub(crate) async fn prepare(
-        &mut self,
-        entrypoint: &str,
-        environment: crate::sandbox::secrets::CustomerSecrets,
-    ) -> Result<()> {
-        let mut bytes = serde_json::to_vec(&serde_json::json!({
-            "type": "prepare", "entrypoint": entrypoint, "environment": environment
-        }))?;
-        bytes.push(b'\n');
-        self.writer.write_all(&bytes).await?;
-        let Some(ActorExecutorClientMessage::Warm {
-            protocol: ACTOR_EXECUTOR_PROTOCOL_VERSION,
-            random_draws,
-        }) = read_client_message(&mut self.reader).await?
-        else {
-            anyhow::bail!("generic executor did not import the customer's module");
-        };
-        ensure!(
-            random_draws == 0,
-            "the customer's module drew randomness {random_draws} times as it loaded"
-        );
-        Ok(())
-    }
-
     /// Takes the secrets by value: the host's copy ends once the executor has them.
     pub(crate) async fn load(
         mut self,
@@ -1277,8 +1253,6 @@ enum ActorExecutorClientMessage {
     },
     Warm {
         protocol: u32,
-        #[serde(default)]
-        random_draws: u64,
     },
     Residency {
         resident: bool,

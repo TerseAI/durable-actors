@@ -125,9 +125,10 @@ RUN rm -f /rootfs/etc/resolv.conf && ln -s /tmp/resolv.conf /rootfs/etc/resolv.c
 
 FROM debian:bookworm-slim AS sandboxd
 RUN apt-get update -qq \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates conntrack e2fsprogs iproute2 iptables procps squashfs-tools zstd \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates conntrack e2fsprogs iproute2 iptables procps squashfs-tools \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=firecracker-images /firecracker /jailer /vmlinux /rootfs.ext4 /work/
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=builder /out/durable-actors /usr/local/bin/durable-actors
 COPY --chmod=755 firecracker/netns.sh /work/netns.sh
 ENV DURABLE_ACTORS_PROCESS_ROLE=sandboxd RUST_LOG=warn,durable_actors=info

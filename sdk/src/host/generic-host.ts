@@ -16,7 +16,7 @@ async function runGenericHost(): Promise<never> {
     await prepareForAssignment()
     if (warmupArtifact) await warmUp(warmupArtifact)
     socket.write(warmLine())
-    const { entrypoint, environment } = await importUntilAssigned(socket, random)
+    const { entrypoint, environment } = assignmentSchema.parse(JSON.parse(await readLine(socket)))
     random?.drawAhead()
     Object.assign(process.env, environment)
     const session = new ActorSession({ ...settings, actorEntrypoint: entrypoint }, undefined, socket)
@@ -31,17 +31,6 @@ async function reportLoadFailure(socket: Socket, error: unknown): Promise<never>
     const line = `${JSON.stringify({ type: "load_failed", message: message.slice(0, 4096) })}\n`
     if (!socket.destroyed) await new Promise<void>(resolve => socket.write(line, () => resolve()))
     throw error
-}
-
-async function importUntilAssigned(socket: Socket, random?: KernelRandom): Promise<z.infer<typeof assignmentSchema>> {
-    for (;;) {
-        const message = messageSchema.parse(JSON.parse(await readLine(socket)))
-        if (message.type === "load") return message
-        const drawn = random?.draws ?? 0
-        Object.assign(process.env, message.environment)
-        await import(message.entrypoint)
-        socket.write(warmLine((random?.draws ?? 0) - drawn))
-    }
 }
 
 function readLine(socket: Socket): Promise<string> {
@@ -75,8 +64,8 @@ async function prepareForAssignment(): Promise<void> {
     await import("durable-actors")
 }
 
-function warmLine(randomDraws = 0): string {
-    return `${JSON.stringify({ type: "warm", protocol: 34, random_draws: randomDraws })}\n`
+function warmLine(): string {
+    return `${JSON.stringify({ type: "warm", protocol: 34 })}\n`
 }
 
 const assignmentSchema = z.object({
@@ -84,10 +73,5 @@ const assignmentSchema = z.object({
     entrypoint: z.string().refine(isAbsolute, "entrypoint must be absolute"),
     environment: z.record(z.string(), z.string())
 })
-
-const messageSchema = z.discriminatedUnion("type", [
-    assignmentSchema,
-    assignmentSchema.extend({ type: z.literal("prepare") })
-])
 
 export { runGenericHost }
