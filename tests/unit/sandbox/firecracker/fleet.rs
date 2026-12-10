@@ -91,3 +91,11 @@ fn only_a_vm_missing_from_its_daemons_inventory_stopped() -> Result<()> {
     assert_eq!(stopped(&spares, &running)?, ["a:7200/do-actor-dead"]);
     Ok(())
 }
+
+#[test]
+fn a_spare_whose_sandboxd_no_longer_runs_is_retired() {
+    let listed = HashSet::from(["10.0.0.1:7200".to_owned()]);
+    let failed = || anyhow::anyhow!("connection timed out");
+    assert!(node_gone(failed(), "10.0.0.2:7200", &listed).is_ok());
+    assert!(node_gone(failed(), "10.0.0.1:7200", &listed).is_err());
+}

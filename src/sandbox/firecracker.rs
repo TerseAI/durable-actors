@@ -447,8 +447,19 @@ impl SandboxCluster for Arc<Fleet> {
             }
             return Ok(());
         }
-        self.delete_vm(sandboxd_of(&spare.resource_id)?, &spare.name)
-            .await
+        let sandboxd = sandboxd_of(&spare.resource_id)?;
+        let Err(error) = self.delete_vm(sandboxd, &spare.name).await else {
+            return Ok(());
+        };
+        let gone = node_gone(error, sandboxd, &self.daemons().await?)?;
+        tracing::info!(
+            event = "firecracker_spare_node_gone",
+            sandboxd,
+            vm = %spare.name,
+            error = %format!("{gone:#}"),
+            "retired a spare whose sandboxd is gone"
+        );
+        Ok(())
     }
 
     async fn stopped_spares(&self, spares: &[SpareHandle]) -> Result<Vec<String>> {
@@ -493,6 +504,19 @@ fn vm_for(request: &CreateSpareRequest) -> Result<CreateVm> {
 
 fn vm_node(request: &CreateSpareRequest) -> Option<&str> {
     request.placement.as_ref()?.node.as_deref()
+}
+
+/// A sandboxd that no longer runs went with its node, and its VMs with it; returns why the delete
+/// failed when that is so.
+fn node_gone(
+    error: anyhow::Error,
+    sandboxd: &str,
+    listed: &HashSet<String>,
+) -> Result<anyhow::Error> {
+    if listed.contains(sandboxd) {
+        return Err(error);
+    }
+    Ok(error)
 }
 
 /// VMs outlive a sandboxd that is gone or doesn't answer, so only its own inventory says a VM
