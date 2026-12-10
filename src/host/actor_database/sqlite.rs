@@ -48,6 +48,8 @@ pub(crate) struct Executed {
     pub result: Result<DatabaseResult>,
     pub committed: bool,
     pub rows_written: u64,
+    /// The call changed the actor's data, as opposed to storing defaults for its fields.
+    pub wrote: bool,
 }
 
 impl SqliteDatabase {
@@ -95,6 +97,7 @@ struct Engine {
     committed: Arc<AtomicBool>,
     indexes: Indexes,
     index_rows: Cell<u64>,
+    wrote: Cell<bool>,
 }
 
 impl Engine {
@@ -125,6 +128,7 @@ impl Engine {
             committed,
             indexes: Indexes::default(),
             index_rows: Cell::new(0),
+            wrote: Cell::new(false),
         })
     }
 
@@ -149,6 +153,7 @@ impl Engine {
             result,
             committed,
             rows_written,
+            wrote: self.wrote.take(),
         })
     }
 
@@ -169,8 +174,14 @@ impl Engine {
         match call {
             DatabaseCall::Exec { sql, bindings, .. } => return self.exec(&sql, &bindings, rows),
             DatabaseCall::InitializeFields { fields } => self.initialize(&fields)?,
-            DatabaseCall::PersistField { name, value, .. } => self.persist(&name, &value)?,
-            DatabaseCall::DeleteField { name, .. } => self.delete(&name)?,
+            DatabaseCall::PersistField { name, value, .. } => {
+                self.wrote.set(true);
+                self.persist(&name, &value)?
+            }
+            DatabaseCall::DeleteField { name, .. } => {
+                self.wrote.set(true);
+                self.delete(&name)?
+            }
             DatabaseCall::Fields { .. }
             | DatabaseCall::Alarm
             | DatabaseCall::SetAlarm { .. }
@@ -194,6 +205,7 @@ impl Engine {
         // as a commit outside a transaction. The rollback hook clears it if the statement fails.
         if !statement.readonly() {
             self.committed.store(true, Ordering::Relaxed);
+            self.wrote.set(true);
         }
         let result = send_rows(statement, rusqlite::params_from_iter(bindings), rows);
         // Usage reporting never fails the actor's statement.

@@ -198,6 +198,107 @@ async fn commits_fields_and_sql_and_recovers_them_at_one_version() -> Result<()>
     Ok(())
 }
 
+/// Stores a new actor's defaults as its hydration does, then reads its fields, and increments
+/// `count` when asked to write. A restored actor's fields are read as stored.
+struct DefaultsExecutor;
+
+#[async_trait]
+impl ActorExecutor for DefaultsExecutor {
+    fn supports(&self, _: &str) -> bool {
+        true
+    }
+    async fn invoke(
+        &self,
+        invocation: ActorMethodInvocation,
+        database: Arc<dyn ActorDatabase>,
+    ) -> Result<ActorMethodOutcome> {
+        if invocation.request_id != "restored" {
+            let defaults = [("count", "0"), ("label", "\"new\"")]
+                .into_iter()
+                .map(|(name, value)| Ok((name.to_owned(), serde_json::value::RawValue::from_string(value.into())?)))
+                .collect::<Result<_>>()?;
+            database
+                .call(DatabaseCall::InitializeFields { fields: defaults }, rows::ignored())
+                .await?;
+        }
+        let mut values = fields(&*database).await?;
+        if invocation.request_id.starts_with("write") {
+            values["count"] = json!(values["count"].as_u64().unwrap_or(0) + 1);
+            persist_fields(&*database, json!({"count": values["count"]}), false).await?;
+        }
+        database.call(DatabaseCall::Commit, rows::ignored()).await?;
+        Ok(ActorMethodOutcome::Completed {
+            result: values.into(),
+            effects: vec![],
+        })
+    }
+}
+
+async fn defaults_host(storage: FakeAuthority, writes: Arc<FakeStateTransport>) -> ActorHost {
+    create_host(
+        HostEndpoint {
+            id: super::super::HostId::new("host-1"),
+            route: "http://host.invalid/".into(),
+        },
+        Arc::new(DefaultsExecutor),
+        Arc::new(storage),
+        writes,
+        Arc::new(EmptySocketPublisher),
+        replication().await,
+    )
+}
+
+fn returned(value: Value) -> ActorExecutionResult {
+    ActorExecutionResult::Completed {
+        result: value.into(),
+        effects: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn reads_on_a_new_actor_persist_nothing() -> Result<()> {
+    let writes = Arc::new(FakeStateTransport::default());
+    let host = defaults_host(FakeAuthority::default(), writes.clone()).await;
+    for request in ["read-1", "read-2"] {
+        assert_eq!(
+            invoke(&host, request).await?,
+            returned(json!({"count": 0, "label": "new"}))
+        );
+    }
+    host.drain(Duration::from_secs(1)).await?;
+    assert!(writes.writes.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_actors_first_write_saves_its_defaults_with_it() -> Result<()> {
+    let writes = Arc::new(FakeStateTransport::default());
+    let host = defaults_host(FakeAuthority::default(), writes.clone()).await;
+    invoke(&host, "read").await?;
+    assert_eq!(
+        invoke(&host, "write").await?,
+        returned(json!({"count": 1, "label": "new"}))
+    );
+    host.drain(Duration::from_secs(1)).await?;
+    let snapshots = writes.writes.lock().unwrap().clone();
+    assert_eq!(snapshots.len(), 1, "the first write is the first publication");
+
+    let restored = defaults_host(
+        FakeAuthority {
+            initial_state: Some((1, snapshots[0].clone())),
+            ..Default::default()
+        },
+        writes.clone(),
+    )
+    .await;
+    assert_eq!(
+        invoke(&restored, "restored").await?,
+        returned(json!({"count": 1, "label": "new"}))
+    );
+    restored.drain(Duration::from_secs(1)).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn ordinary_methods_execute_and_commit_without_a_socket_gateway() -> Result<()> {
     let executor = Arc::new(IncrementingExecutor {
