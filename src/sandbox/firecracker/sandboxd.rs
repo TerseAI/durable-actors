@@ -41,8 +41,7 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
     let telemetry = telemetry::Telemetry::connect(config.telemetry.as_ref(), &config.node).await?;
     let bases =
         bases::ParkedBases::connect(config.base_bucket.as_deref(), config.base_staging()).await?;
-    let code = code_disk::CodeDisks::new(&config);
-    let vms = Vms::new(config.clone(), telemetry, bases, code);
+    let vms = Vms::new(config.clone(), telemetry, bases);
     vms.prepare().await?;
     tokio::spawn(vms.clone().maintain());
     tokio::spawn(vms.clone().keep_vmms_warm());
