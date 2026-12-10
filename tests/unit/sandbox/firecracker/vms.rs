@@ -235,3 +235,24 @@ async fn a_vm_whose_host_was_asked_to_stop_is_killed_once_its_grace_is_over() ->
     assert!(started.elapsed() >= STOP_GRACE);
     Ok(())
 }
+
+#[tokio::test]
+async fn only_firecrackers_refusal_marks_a_deployment_snapshot_bad() {
+    let refused = reqwest::Client::new()
+        .get("http://127.0.0.1:1")
+        .send()
+        .await
+        .unwrap_err();
+    let unreachable = rejected_by_firecracker(refused.into());
+    assert!(unreachable.downcast_ref::<SnapshotRejected>().is_none());
+    let refusal = rejected_by_firecracker(anyhow::anyhow!("Firecracker PUT /snapshot/load: 400"));
+    assert!(refusal.downcast_ref::<SnapshotRejected>().is_some());
+}
+
+#[test]
+fn standby_vmms_follow_the_node_within_its_cells() {
+    use super::super::config::standby_vmms_for;
+    assert_eq!(standby_vmms_for(2, 256), 16);
+    assert_eq!(standby_vmms_for(8, 256), 32);
+    assert_eq!(standby_vmms_for(288, 256), 256);
+}

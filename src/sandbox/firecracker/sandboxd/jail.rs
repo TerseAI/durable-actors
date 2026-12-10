@@ -29,6 +29,7 @@ const INIT_PORT: u32 = 9000;
 /// Bounds a whole exchange with the guest's init, so a guest that stops answering can be abandoned.
 const GUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_API_ERROR: usize = 8 << 10;
+const API_WAIT: Duration = Duration::from_secs(10);
 /// Guests are untrusted, so their replies stay small.
 const MAX_GUEST_REPLY: u64 = 64 << 10;
 pub(super) const LOG_PORT: u32 = 9001;
@@ -159,18 +160,7 @@ impl Jail {
             .kill_on_drop(true)
             .spawn()
             .context("start the jailer")?;
-        let socket = self.path("run/firecracker.socket");
-        let started = Instant::now();
-        while !tokio::fs::try_exists(&socket).await? {
-            if let Some(status) = child.try_wait()? {
-                bail!("Firecracker exited with {status} before its API was up");
-            }
-            ensure!(
-                started.elapsed() < Duration::from_secs(10),
-                "Firecracker API socket missing"
-            );
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        until_accepting(&self.path("run/firecracker.socket"), &mut child).await?;
         Ok(child)
     }
 
@@ -352,3 +342,25 @@ pub(super) async fn create_cell_cgroups(cells: Vec<u32>) {
         })
         .await;
 }
+
+/// The socket file appears before Firecracker listens on it, and an early request is refused.
+pub(super) async fn until_accepting(socket: &Path, child: &mut Child) -> Result<()> {
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(1);
+    while UnixStream::connect(socket).await.is_err() {
+        if let Some(status) = child.try_wait()? {
+            bail!("Firecracker exited with {status} before its API was up");
+        }
+        ensure!(
+            started.elapsed() < API_WAIT,
+            "Firecracker API did not accept connections"
+        );
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/jail.rs"]
+mod tests;
