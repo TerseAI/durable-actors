@@ -46,7 +46,7 @@ const EXIT_NOTE_GRACE: Duration = Duration::from_millis(250);
 /// A guest too busy to answer in time misses one usage sample.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
 /// A cell that used less CPU than this since its last sample keeps its memory figure, without
-/// waking its guest.
+/// waking its guest; asking costs the cell some CPU itself.
 const IDLE_CELL_USEC: u64 = 2_000;
 /// 28 s for the host to seal its actor and release its lease, then 10 s to park its database.
 const STOP_GRACE: Duration = Duration::from_secs(45);
@@ -99,8 +99,7 @@ struct Vm {
     exit: ExitNote,
     tasks: Vec<AbortOnDropHandle<()>>,
     retiring: bool,
-    cpu_usec: Option<(u64, Instant)>,
-    cell_usec: Option<u64>,
+    cell_usec: Option<(u64, Instant)>,
     memory: Option<(u64, Option<u64>)>,
     oom_kills: u64,
     furnished: bool,
@@ -411,7 +410,6 @@ impl Vms {
                 exit: ExitNote::default(),
                 tasks: Vec::new(),
                 retiring: false,
-                cpu_usec: None,
                 cell_usec: None,
                 memory: None,
                 oom_kills: 0,
@@ -758,64 +756,60 @@ impl Vms {
     }
 
     async fn report_usage(&self) {
-        let (polled, idle) = self.poll_list();
-        let measured = join_all(polled.into_iter().map(|(name, jail)| async move {
+        let (asked, quiet) = self.usage_reads();
+        let measured = join_all(asked.into_iter().map(|((name, cores), jail)| async move {
             let usage = tokio::time::timeout(USAGE_TIMEOUT, jail.guest(json!({"op": "usage"})));
-            Some((name, usage.await.ok()?.ok()?))
+            Some((name, cores, usage.await.ok()?.ok()?))
         }))
         .await;
-        let samples = self.samples(measured.into_iter().flatten().collect(), idle);
+        let samples = self.samples(measured.into_iter().flatten().collect(), quiet);
         if let Err(error) = self.telemetry.usage(samples).await {
             tracing::warn!(error = %format!("{error:#}"), "VM usage not reported");
         }
     }
 
-    fn poll_list(&self) -> (Vec<(String, Jail)>, Vec<String>) {
-        let (mut polled, mut idle) = (Vec::new(), Vec::new());
+    /// Every VM's CPU comes from its cell; only a guest that ran is asked for its memory.
+    fn usage_reads(&self) -> (Vec<(CellCores, Jail)>, Vec<CellCores>) {
+        let now = Instant::now();
+        let (mut asked, mut quiet) = (Vec::new(), Vec::new());
         let mut state = self.state.lock().unwrap();
         for (name, vm) in state.vms.iter_mut().filter(|(_, vm)| vm.vmm.is_some()) {
-            let cell_usec = telemetry::cpu_usec(&vm.jail.cgroup());
-            let quiet = matches!((vm.cell_usec, cell_usec, vm.memory),
-                (Some(before), Some(now), Some(_)) if now.saturating_sub(before) < IDLE_CELL_USEC);
-            vm.cell_usec = cell_usec;
-            match quiet {
-                true => idle.push(name.clone()),
-                false => polled.push((name.clone(), vm.jail.clone())),
+            let used = telemetry::cpu_usec(&vm.jail.cgroup());
+            let ran = vm
+                .cell_usec
+                .zip(used)
+                .map(|((before, at), used)| (used.saturating_sub(before), at));
+            vm.cell_usec = used.map(|used| (used, now));
+            let cores = ran
+                .map(|(usec, at)| usec as f64 / now.duration_since(at).as_micros().max(1) as f64);
+            match ran.is_some_and(|(usec, _)| usec < IDLE_CELL_USEC) && vm.memory.is_some() {
+                true => quiet.push((name.clone(), cores)),
+                false => asked.push(((name.clone(), cores), vm.jail.clone())),
             }
         }
-        (polled, idle)
+        (asked, quiet)
     }
 
     fn samples(
         &self,
-        measured: Vec<(String, serde_json::Value)>,
-        idle: Vec<String>,
+        measured: Vec<(String, Option<f64>, serde_json::Value)>,
+        quiet: Vec<CellCores>,
     ) -> Vec<Sample> {
-        let now = Instant::now();
         let mut state = self.state.lock().unwrap();
-        let idle = idle.into_iter().filter_map(|sandbox| {
-            let (memory_bytes, memory_peak_bytes) = state.vms.get(&sandbox)?.memory?;
-            Some(Sample {
-                sandbox,
-                memory_bytes,
-                memory_peak_bytes,
-                cores: Some(0.0),
-            })
-        });
-        let idle: Vec<Sample> = idle.collect();
-        let mut samples: Vec<Sample> = measured
+        for (sandbox, _, usage) in &measured {
+            let (Some(vm), Some(memory_bytes)) =
+                (state.vms.get_mut(sandbox), usage["memory_bytes"].as_u64())
+            else {
+                continue;
+            };
+            vm.memory = Some((memory_bytes, usage["memory_peak_bytes"].as_u64()));
+        }
+        let read = measured
             .into_iter()
-            .filter_map(|(sandbox, usage)| {
-                let vm = state.vms.get_mut(&sandbox)?;
-                let used = usage["cpu_usec"].as_u64()?;
-                let memory_bytes = usage["memory_bytes"].as_u64()?;
-                let memory_peak_bytes = usage["memory_peak_bytes"].as_u64();
-                let cores = vm.cpu_usec.map(|(before, at)| {
-                    used.saturating_sub(before) as f64
-                        / now.duration_since(at).as_micros().max(1) as f64
-                });
-                vm.cpu_usec = Some((used, now));
-                vm.memory = Some((memory_bytes, memory_peak_bytes));
+            .map(|(sandbox, cores, _)| (sandbox, cores));
+        read.chain(quiet)
+            .filter_map(|(sandbox, cores)| {
+                let (memory_bytes, memory_peak_bytes) = state.vms.get(&sandbox)?.memory?;
                 Some(Sample {
                     sandbox,
                     memory_bytes,
@@ -823,9 +817,7 @@ impl Vms {
                     cores,
                 })
             })
-            .collect();
-        samples.extend(idle);
-        samples
+            .collect()
     }
 
     fn handle(&self, name: &str, cell: u32, token: String) -> SpareHandle {
@@ -846,6 +838,9 @@ impl Vms {
         }
     }
 }
+
+/// A VM's sandbox name and the cores its cell used since the last sample.
+type CellCores = (String, Option<f64>);
 
 struct Reserved {
     id: u64,

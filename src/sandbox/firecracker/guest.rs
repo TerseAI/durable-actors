@@ -551,7 +551,6 @@ fn usage() -> Result<Value> {
     Ok(json!({
         "memory_bytes": working_set(current.trim().parse()?, &read("memory.stat")?),
         "memory_peak_bytes": read("memory.peak")?.trim().parse::<u64>()?,
-        "cpu_usec": cpu_usec(&fs::read_to_string("/proc/stat")?),
     }))
 }
 
@@ -563,21 +562,6 @@ pub(crate) fn working_set(current: u64, stat: &str) -> u64 {
         .and_then(|bytes| bytes.trim().parse().ok())
         .unwrap_or(0);
     current.saturating_sub(inactive_file)
-}
-
-pub(crate) fn cpu_usec(stat: &str) -> u64 {
-    const BUSY: [usize; 5] = [0, 1, 2, 5, 6];
-    let ticks: Vec<u64> = stat
-        .lines()
-        .find_map(|line| line.strip_prefix("cpu "))
-        .unwrap_or_default()
-        .split_whitespace()
-        .filter_map(|ticks| ticks.parse().ok())
-        .collect();
-    BUSY.iter()
-        .filter_map(|field| ticks.get(*field))
-        .sum::<u64>()
-        * 10_000
 }
 
 /// A restored guest's clock stopped at its snapshot, and its random pool is the snapshot's.
