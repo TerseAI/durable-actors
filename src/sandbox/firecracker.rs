@@ -445,22 +445,29 @@ impl SandboxCluster for Arc<Fleet> {
             for sandboxd in self.daemons().await? {
                 self.delete_vm(&sandboxd, &spare.name).await?;
             }
-            return Err(super::StopUnconfirmed.into());
+            return Ok(());
         }
         let sandboxd = sandboxd_of(&spare.resource_id)?;
         let Err(error) = self.delete_vm(sandboxd, &spare.name).await else {
             return Ok(());
         };
-        let gone = node_gone(error, sandboxd, &self.daemons().await?)?;
+        if spare.node.is_empty()
+            || !vms_stopped(
+                sandboxd,
+                self.config.sandboxd_port,
+                &self.pods.on_node(&spare.node).await?,
+            )
+        {
+            return Err(error.context("the VM may still run on an unreachable sandboxd"));
+        }
         tracing::info!(
             event = "firecracker_spare_node_gone",
             sandboxd,
             vm = %spare.name,
-            error = %format!("{gone:#}"),
+            error = %format!("{error:#}"),
             "retired a spare whose sandboxd is gone"
         );
-        // An unlisted sandboxd may be partitioned with its VMs still running.
-        Err(gone.context(super::StopUnconfirmed))
+        Ok(())
     }
 
     async fn stopped_spares(&self, spares: &[SpareHandle]) -> Result<Vec<String>> {
@@ -507,17 +514,14 @@ fn vm_node(request: &CreateSpareRequest) -> Option<&str> {
     request.placement.as_ref()?.node.as_deref()
 }
 
-/// A sandboxd that no longer runs went with its node, and its VMs with it; returns why the delete
-/// failed when that is so.
-fn node_gone(
-    error: anyhow::Error,
-    sandboxd: &str,
-    listed: &HashSet<String>,
-) -> Result<anyhow::Error> {
-    if listed.contains(sandboxd) {
-        return Err(error);
-    }
-    Ok(error)
+/// A VM is gone once its node has no sandboxd left, or once a newer sandboxd runs there: each
+/// sandboxd kills the VMs of the one before it when it starts.
+fn vms_stopped(sandboxd: &str, port: u16, on_node: &[Option<String>]) -> bool {
+    on_node.is_empty()
+        || on_node
+            .iter()
+            .flatten()
+            .any(|address| format!("{address}:{port}") != sandboxd)
 }
 
 /// VMs outlive a sandboxd that is gone or doesn't answer, so only its own inventory says a VM

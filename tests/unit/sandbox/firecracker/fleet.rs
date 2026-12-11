@@ -93,9 +93,10 @@ fn only_a_vm_missing_from_its_daemons_inventory_stopped() -> Result<()> {
 }
 
 #[test]
-fn a_spare_whose_sandboxd_no_longer_runs_is_retired() {
-    let listed = HashSet::from(["10.0.0.1:7200".to_owned()]);
-    let failed = || anyhow::anyhow!("connection timed out");
-    assert!(node_gone(failed(), "10.0.0.2:7200", &listed).is_ok());
-    assert!(node_gone(failed(), "10.0.0.1:7200", &listed).is_err());
+fn an_unanswered_vm_stopped_only_with_its_node_or_a_newer_sandboxd() {
+    let sandboxd = "10.0.0.1:7200";
+    assert!(vms_stopped(sandboxd, 7200, &[]));
+    assert!(vms_stopped(sandboxd, 7200, &[Some("10.0.0.9".into())]));
+    assert!(!vms_stopped(sandboxd, 7200, &[Some("10.0.0.1".into())]));
+    assert!(!vms_stopped(sandboxd, 7200, &[None]));
 }

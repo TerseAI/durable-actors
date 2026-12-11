@@ -24,6 +24,20 @@ impl SandboxdPods {
             .context("list sandboxd daemons")?;
         Ok(pods.items.iter().filter_map(address).collect())
     }
+
+    /// Every sandboxd pod on `node` in any phase, with the address of those running.
+    pub async fn on_node(&self, node: &str) -> Result<Vec<Option<String>>> {
+        let pods = self
+            .pods
+            .list(
+                &ListParams::default()
+                    .labels(&self.selector)
+                    .fields(&format!("spec.nodeName={node}")),
+            )
+            .await
+            .context("list a node's sandboxd daemons")?;
+        Ok(pods.items.iter().map(address).collect())
+    }
 }
 
 pub(super) fn address(pod: &Pod) -> Option<String> {
