@@ -43,6 +43,11 @@ test("calls over 32 MiB fail as payload_too_large without closing the socket", a
     await assert.rejects(sent, invocationError("payload_too_large"))
 })
 
+test("arguments that cannot be serialized reject the call", async () => {
+    const connection = fixture().connect()
+    await assert.rejects(connection.invoke("Room", "one", "addStroke", [1n]), TypeError)
+})
+
 test("the session is renewed on the open socket before it expires", async () => {
     const f = fixture()
     f.connect()

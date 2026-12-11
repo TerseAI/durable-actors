@@ -127,7 +127,12 @@ export class SessionConnection implements ActorConnection {
             throw new Error(`This connection is for ${this.options.actorName}/${this.options.actorId}`)
         if (this.stopped) return Promise.reject(new Error("Actor connection is closed"))
         const call = ++this.nextCall
-        const frame = JSON.stringify({ $call: call, method, args })
+        let frame: string
+        try {
+            frame = JSON.stringify({ $call: call, method, args })
+        } catch (error) {
+            return Promise.reject(error)
+        }
         if (tooLarge(frame))
             return Promise.reject(
                 new ActorInvocationError("payload_too_large", String(call), "the call exceeds 32 MiB")
