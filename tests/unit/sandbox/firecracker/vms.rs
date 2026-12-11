@@ -236,3 +236,22 @@ fn standby_vmms_follow_the_node_within_its_cells() {
     assert_eq!(standby_vmms_for(8, 256), 32);
     assert_eq!(standby_vmms_for(288, 256), 256);
 }
+
+#[tokio::test]
+async fn a_budget_is_emptied_when_its_last_lease_drops() {
+    let budget = Budget::new(1024);
+    let lease = budget.take(512).unwrap();
+    assert!(budget.take(768).is_none());
+    let emptied = tokio::spawn({
+        let budget = budget.clone();
+        async move { budget.emptied().await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!emptied.is_finished());
+    drop(lease);
+    tokio::time::timeout(Duration::from_secs(1), emptied)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(budget.used(), 0);
+}

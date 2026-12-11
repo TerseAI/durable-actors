@@ -51,7 +51,6 @@ const IDLE_CELL_USEC: u64 = 2_000;
 /// 28 s for the host to seal its actor and release its lease, then 10 s to park its database.
 const STOP_GRACE: Duration = Duration::from_secs(45);
 const KILL_WAIT: Duration = Duration::from_secs(5);
-const DRAIN_POLL: Duration = Duration::from_millis(250);
 
 pub(super) struct Vms {
     config: Arc<SandboxdConfig>,
@@ -337,12 +336,9 @@ impl Vms {
     }
 
     async fn emptied(&self, wait: Duration) -> bool {
-        let emptied = tokio::time::timeout(wait, async {
-            while self.memory.used() > 0 {
-                tokio::time::sleep(DRAIN_POLL).await;
-            }
-        });
-        let emptied = emptied.await.is_ok();
+        let emptied = tokio::time::timeout(wait, self.memory.emptied())
+            .await
+            .is_ok();
         if emptied {
             tracing::info!(event = "sandboxd_drained");
         }
@@ -870,7 +866,7 @@ impl State {
 
 pub(super) struct Budget {
     limit: u64,
-    used: Mutex<u64>,
+    used: tokio::sync::watch::Sender<u64>,
 }
 
 pub(super) struct Lease {
@@ -882,30 +878,37 @@ impl Budget {
     pub fn new(limit: u64) -> Arc<Self> {
         Arc::new(Self {
             limit,
-            used: Mutex::new(0),
+            used: tokio::sync::watch::Sender::new(0),
         })
     }
 
     pub fn take(self: &Arc<Self>, amount: u64) -> Option<Lease> {
-        let mut used = self.used.lock().unwrap();
-        if *used + amount > self.limit {
-            return None;
-        }
-        *used += amount;
-        Some(Lease {
+        let mut taken = false;
+        self.used.send_if_modified(|used| {
+            taken = *used + amount <= self.limit;
+            if taken {
+                *used += amount;
+            }
+            taken
+        });
+        taken.then(|| Lease {
             budget: self.clone(),
             amount,
         })
     }
 
     pub fn used(&self) -> u64 {
-        *self.used.lock().unwrap()
+        *self.used.borrow()
+    }
+
+    async fn emptied(&self) {
+        let _ = self.used.subscribe().wait_for(|used| *used == 0).await;
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        *self.budget.used.lock().unwrap() -= self.amount;
+        self.budget.used.send_modify(|used| *used -= self.amount);
     }
 }
 
