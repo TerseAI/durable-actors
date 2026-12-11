@@ -232,6 +232,32 @@ test("connectActor returns the SDK's ActorConnection", () => {
     assert.equal(connection.readyState, 3)
 })
 
+test("explicit close leaves the outcome of a sent call unknown", async () => {
+    const f = fixture()
+    const connection = f.connect()
+    const socket = await f.opened()
+    const call = connection.invoke("Room", "one", "addStroke", [])
+    assert.deepEqual(
+        socket.sent.map(frame => JSON.parse(frame)),
+        [{ $call: 1, method: "addStroke", args: [] }]
+    )
+
+    connection.close()
+
+    await assert.rejects(call, invocationError("outcome_unknown"))
+})
+
+test("explicit close reports an unsent call as unavailable", async () => {
+    const f = fixture()
+    const connection = f.connect()
+    const call = connection.invoke("Room", "one", "addStroke", [])
+
+    connection.close()
+
+    await assert.rejects(call, invocationError("unavailable"))
+    assert.equal(f.sockets.length, 0)
+})
+
 function invocationError(code: string) {
     return (error: unknown) => error instanceof ActorInvocationError && error.code === code
 }
