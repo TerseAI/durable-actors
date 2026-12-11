@@ -31,13 +31,18 @@ fn a_sandboxd_without_cpu_for_a_vms_request_gets_no_vm() {
 }
 
 #[test]
-fn a_draining_sandboxd_gets_no_vm() {
+fn a_draining_or_disk_short_sandboxd_gets_no_vm() {
     let draining = Inventory {
         draining: true,
         ..sandboxd("node-a", 1000, 0)
     };
+    let disk_short = Inventory {
+        disk_short: true,
+        ..sandboxd("node-b", 1000, 0)
+    };
     let daemons = HashMap::from([
         ("a:7200".to_owned(), draining),
+        ("b:7200".to_owned(), disk_short),
         ("c:7200".to_owned(), sandboxd("node-c", 1000, 900)),
     ]);
     assert_eq!(order(&daemons, Some("node-a"), size(100, 0)), ["c:7200"]);

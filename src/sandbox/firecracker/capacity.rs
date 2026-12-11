@@ -160,8 +160,10 @@ impl Measure {
         }
     }
 
+    /// A node short of disk takes no VMs, so all its memory counts as taken.
     fn taken(self, sandboxd: &Inventory) -> u64 {
         match self {
+            Self::Memory if sandboxd.disk_short => sandboxd.memory_mib,
             Self::Memory => sandboxd.used_mib,
             Self::Cpu => sandboxd.reserved_cpu_millis,
         }
@@ -240,7 +242,9 @@ impl Observed {
 
     fn emptiest(&self) -> Option<String> {
         self.serving()
-            .min_by_key(|(sandboxd, inventory)| (inventory.used_mib, (*sandboxd).clone()))
+            .min_by_key(|(sandboxd, inventory)| {
+                (Measure::Memory.taken(inventory), (*sandboxd).clone())
+            })
             .map(|(sandboxd, _)| sandboxd.clone())
     }
 

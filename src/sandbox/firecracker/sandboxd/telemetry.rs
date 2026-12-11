@@ -126,7 +126,7 @@ pub(super) fn cpu_usec(cgroup: &Path) -> Option<u64> {
         .ok()
 }
 
-pub(super) fn node_capacity(inventory: &Inventory, cells: u32, disk: &DiskUse, disk_short: bool) {
+pub(super) fn node_capacity(inventory: &Inventory, cells: u32, disk: &DiskUse) {
     tracing::info!(
         event = "firecracker_node_capacity",
         node = %inventory.node,
@@ -143,7 +143,7 @@ pub(super) fn node_capacity(inventory: &Inventory, cells: u32, disk: &DiskUse, d
         parked_bytes = disk.parked_bytes,
         draining = inventory.draining,
         stopping = inventory.stopping,
-        disk_short,
+        disk_short = inventory.disk_short,
     );
 }
 

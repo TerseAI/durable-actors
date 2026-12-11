@@ -156,3 +156,19 @@ fn reserved_cpu_grows_and_keeps_nodes_like_memory() {
     ];
     assert!(!observed(quiet, 3).low(LIMITS));
 }
+
+#[test]
+fn nodes_short_of_disk_count_as_full() {
+    let short = |node| {
+        let (sandboxd, inventory) = sandboxd(node, 0, 0);
+        let inventory = Inventory {
+            disk_short: true,
+            ..inventory
+        };
+        (sandboxd, inventory)
+    };
+    assert_eq!(
+        observed([short("a"), short("b")], 2).step(LIMITS, Duration::ZERO),
+        Step::Grow(4)
+    );
+}

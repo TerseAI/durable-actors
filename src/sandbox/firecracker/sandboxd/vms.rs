@@ -190,15 +190,13 @@ impl Vms {
         Inventory {
             node: self.config.node.clone(),
             memory_mib: self.config.memory_mib,
-            used_mib: match self.disk_short() {
-                true => self.config.memory_mib,
-                false => self.memory.used(),
-            },
+            used_mib: self.memory.used(),
             cpu_millis: self.config.cpu_millis,
             reserved_cpu_millis: self.cpu.used(),
             vms: state.vms.keys().cloned().collect(),
             draining: state.draining,
             stopping: state.stopping,
+            disk_short: self.disk_short(),
         }
     }
 
@@ -315,12 +313,7 @@ impl Vms {
             collect.tick().await;
             self.code.collect().await;
             match self.parked.collect().await {
-                Ok(disk) => telemetry::node_capacity(
-                    &self.inventory(),
-                    self.config.cells,
-                    &disk,
-                    self.disk_short(),
-                ),
+                Ok(disk) => telemetry::node_capacity(&self.inventory(), self.config.cells, &disk),
                 Err(error) => {
                     tracing::warn!(error = %format!("{error:#}"), "parked actors not collected");
                 }
