@@ -4,7 +4,7 @@ Two small projects: [pi-durable](pi-durable/README.md) runs the actor, and [pi-c
 
 ## Start the actor
 
-Requires Bun 1.4.2+ and an OpenAI API key. From the repository root:
+Requires Bun 1.4.4+ and an OpenAI API key. From the repository root:
 
 ```sh
 bun install

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BUN_VERSION=1.4.2
+BUN_VERSION=1.4.4
 RUST_VERSION=1.91.0
 LIT_VERSION=0.1.2
 LITESTREAM_VERSION=0.5.17
