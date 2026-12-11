@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 use tokio_util::task::AbortOnDropHandle;
@@ -108,9 +108,20 @@ impl SizeSnapshots {
     fn build_memory(&self, size: VmSize) -> Result<Lease> {
         self.memory
             .take(u64::from(size.memory_mib))
-            .context("the node's VM memory is full")
+            .ok_or_else(|| MemoryFull.into())
     }
 }
+
+#[derive(Debug)]
+pub(super) struct MemoryFull;
+
+impl std::fmt::Display for MemoryFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the node's VM memory is full")
+    }
+}
+
+impl std::error::Error for MemoryFull {}
 
 async fn build(config: &SandboxdConfig, size: VmSize, ahead: bool) -> Result<PathBuf> {
     let started = Instant::now();

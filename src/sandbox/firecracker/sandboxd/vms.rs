@@ -25,7 +25,7 @@ use super::{
     jail::{Jail, Limits},
     logs::{ExitNote, LogSource, relay_console, relay_host_logs},
     parked::ParkedDatabases,
-    size_snapshots::SizeSnapshots,
+    size_snapshots::{self, SizeSnapshots},
     telemetry::{self, Sample, Telemetry},
 };
 use crate::{
@@ -221,7 +221,10 @@ impl Vms {
         self.size_snapshots
             .get(&self.config, size)
             .await
-            .map_err(CreateError::Failed)?;
+            .map_err(|error| match error.is::<size_snapshots::MemoryFull>() {
+                true => CreateError::Unavailable("the node's VM memory is full"),
+                false => CreateError::Failed(error),
+            })?;
         let reserved = self.reserve(&request, size)?;
         let (id, started) = (reserved.id, Instant::now());
         match self.start(&request, size, reserved).await {
