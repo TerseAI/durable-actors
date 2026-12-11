@@ -597,10 +597,21 @@ impl SparePool {
     }
 
     async fn retire(&self, handle: SpareHandle) -> Result<()> {
-        tokio::time::timeout(RETIRE_TIMEOUT, self.provider.retire_spare(&handle))
-            .await
-            .context("spare retirement timed out")??;
-        let retired = match self.provider.retirement_proves_stop() {
+        let proves_stop = match tokio::time::timeout(
+            RETIRE_TIMEOUT,
+            self.provider.retire_spare(&handle),
+        )
+        .await
+        .context("spare retirement timed out")?
+        {
+            Ok(()) => self.provider.retirement_proves_stop(),
+            Err(error) if error.is::<super::StopUnconfirmed>() => {
+                warn!(spare = %handle.name, error = %format!("{error:#}"), "spare stop unconfirmed; leases left to expire");
+                false
+            }
+            Err(error) => return Err(error),
+        };
+        let retired = match proves_stop {
             true => {
                 let stopped = self
                     .store

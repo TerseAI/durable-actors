@@ -30,7 +30,8 @@ impl SandboxProvider for Provider {
             .map(|spare| spare.resource_id.clone())
             .collect())
     }
-    async fn retire_spare(&self, _: &SpareHandle) -> Result<()> {
+    async fn retire_spare(&self, spare: &SpareHandle) -> Result<()> {
+        anyhow::ensure!(spare.name != "do-actor-partitioned", StopUnconfirmed);
         Ok(())
     }
     fn retirement_proves_stop(&self) -> bool {
@@ -356,6 +357,24 @@ async fn a_retired_host_whose_lease_was_not_released_is_retired_again() -> Resul
         pool.retire_config("revision", "project").await?;
         pool.cleanup().await?;
         assert_eq!(spares(&pool).await?, 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_unconfirmed_stop_leaves_the_lease_to_expire() -> Result<()> {
+    with_postgres(async |fixture| {
+        let leases = Arc::new(ReleasedLeases::default());
+        let pool = leased_pool(&fixture.url, leases.clone()).await?;
+        pool.reserve_host("partitioned", "host", "revision", Some(&counter()))
+            .await?;
+        pool.remember("host", "revision", &sandbox("do-actor-partitioned"))
+            .await?;
+        pool.retire_config("revision", "project").await?;
+        pool.cleanup().await?;
+        assert!(leases.0.lock().unwrap().is_empty());
+        assert_eq!(spares(&pool).await?, 0);
         Ok(())
     })
     .await

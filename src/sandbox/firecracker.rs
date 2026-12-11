@@ -441,11 +441,11 @@ impl SandboxCluster for Arc<Fleet> {
 
     async fn retire_spare(&self, spare: &SpareHandle) -> Result<()> {
         if spare.resource_id.is_empty() {
-            // Its creation never answered, so the VM may be on any sandboxd.
+            // Its creation never answered, so the VM may be on any sandboxd, listed or not.
             for sandboxd in self.daemons().await? {
                 self.delete_vm(&sandboxd, &spare.name).await?;
             }
-            return Ok(());
+            return Err(super::StopUnconfirmed.into());
         }
         let sandboxd = sandboxd_of(&spare.resource_id)?;
         let Err(error) = self.delete_vm(sandboxd, &spare.name).await else {
@@ -459,7 +459,8 @@ impl SandboxCluster for Arc<Fleet> {
             error = %format!("{gone:#}"),
             "retired a spare whose sandboxd is gone"
         );
-        Ok(())
+        // An unlisted sandboxd may be partitioned with its VMs still running.
+        Err(gone.context(super::StopUnconfirmed))
     }
 
     async fn stopped_spares(&self, spares: &[SpareHandle]) -> Result<Vec<String>> {

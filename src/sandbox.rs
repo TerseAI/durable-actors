@@ -285,6 +285,19 @@ impl std::fmt::Display for NoCapacity {
 
 impl std::error::Error for NoCapacity {}
 
+/// A retirement that couldn't confirm the sandbox stopped, so its actors' leases must expire
+/// before they start elsewhere.
+#[derive(Debug)]
+pub(crate) struct StopUnconfirmed;
+
+impl std::fmt::Display for StopUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the sandbox may still be running")
+    }
+}
+
+impl std::error::Error for StopUnconfirmed {}
+
 #[async_trait]
 pub trait SandboxProvider: Send + Sync {
     async fn prewarm_spares(&self, _spares: &[SpareHandle]) {}
