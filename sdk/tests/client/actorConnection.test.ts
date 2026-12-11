@@ -51,6 +51,29 @@ test("an expired session reconnects at once and fails calls whose outcome is unk
     assert.deepEqual(reconnected.protocols, ["durable-actors", "token-2"])
 })
 
+for (const code of [1006, 4101]) {
+    test(`closing from a ${code} close listener stops reconnecting`, async () => {
+        const f = fixture()
+        const connection = f.connect()
+        const socket = await f.opened()
+        const timerCount = f.timers.length
+        const states: number[] = []
+        connection.addEventListener("close", event => {
+            if (event.code !== code) return
+            states.push(connection.readyState)
+            connection.close()
+        })
+
+        socket.close(code)
+        await new Promise(resolve => setImmediate(resolve))
+
+        assert.deepEqual(
+            { states, readyState: connection.readyState, timers: f.timers.length, sockets: f.sockets.length },
+            { states: [0], readyState: 3, timers: timerCount, sockets: 1 }
+        )
+    })
+}
+
 test("rejected sessions and 4000-range closes stop reconnecting", async () => {
     const f = fixture()
     const connection = f.connect()
