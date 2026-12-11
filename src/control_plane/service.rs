@@ -777,6 +777,7 @@ impl ControlPlaneService {
     ) -> Result<RoutedActor> {
         let deadline = tokio::time::Instant::now() + super::CONTROL_PLANE_REQUEST_TIMEOUT;
         let mut failed = FailedHosts::default();
+        let mut capacity_waits = capacity_waits();
         loop {
             match self
                 .route_actor(
@@ -803,11 +804,12 @@ impl ControlPlaneService {
                     tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
                 }
                 Err(error) if error.is::<HostFailed>() => failed.add(actor, error, deadline)?,
-                Err(error)
-                    if error.is::<NoCapacity>()
-                        && tokio::time::Instant::now() + CAPACITY_RETRY_INTERVAL < deadline =>
-                {
-                    tokio::time::sleep(CAPACITY_RETRY_INTERVAL).await;
+                Err(error) if error.is::<NoCapacity>() => {
+                    let wait = capacity_waits.next().unwrap_or(CAPACITY_WAIT_MAX);
+                    if tokio::time::Instant::now() + wait >= deadline {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(wait).await;
                 }
                 result => return result,
             }
@@ -1285,7 +1287,19 @@ impl std::fmt::Display for ActorStartFailed {
 
 impl std::error::Error for ActorStartFailed {}
 
-const CAPACITY_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+const CAPACITY_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(250);
+const CAPACITY_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Jittered, so requests that found the platform full do not all retry together.
+fn capacity_waits() -> impl Iterator<Item = std::time::Duration> {
+    use backon::BackoffBuilder;
+    backon::ExponentialBuilder::new()
+        .with_jitter()
+        .with_min_delay(CAPACITY_WAIT_MIN)
+        .with_max_delay(CAPACITY_WAIT_MAX)
+        .without_max_times()
+        .build()
+}
 
 /// Provisioning failed before any host received the claim, so the claim can be given back.
 #[derive(Debug)]

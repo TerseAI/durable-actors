@@ -954,7 +954,7 @@ async fn a_request_waits_for_room_until_its_deadline() -> Result<()> {
     for failures in [2, usize::MAX] {
         let full = || anyhow::Error::new(NoCapacity).context(Unassigned);
         let provisioner = FailingProvisioner::new(full, failures);
-        let service = routing_service(provisioner, vec![]).await?;
+        let service = routing_service(provisioner.clone(), vec![]).await?;
 
         let started = tokio::time::Instant::now();
         let routed = service
@@ -962,9 +962,12 @@ async fn a_request_waits_for_room_until_its_deadline() -> Result<()> {
             .await;
         if failures == 2 {
             routed?;
-            assert_eq!(started.elapsed(), CAPACITY_RETRY_INTERVAL * 2);
+            let waited = started.elapsed();
+            assert!(waited >= CAPACITY_WAIT_MIN * 3 && waited < CAPACITY_WAIT_MIN * 6);
             continue;
         }
+        let attempts = provisioner.hosts.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(attempts < 12, "{attempts} attempts in one request");
         let failed = routed.err().context("a full platform must not route")?;
         let reply = crate::control_plane::public_api::ApiError::routing(failed).into_outcome();
         assert_eq!(reply["code"], "unavailable");
