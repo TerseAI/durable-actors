@@ -25,6 +25,20 @@ test("compute overrides survive compilation and public contract transport", asyn
     assert.equal(transported.actors.find(actor => actor.actorName === "Plain")?.sandbox, undefined)
 })
 
+test("deployment schemas list only public RPC methods", async t => {
+    const project = await createProject(t)
+    await project.write(`export class Room extends Actor {
+            async read() { return this.label() }
+            private label() { return "room" }
+            private async secret() { return 1 }
+            protected async guarded() { return 2 }
+            async #hidden() { return 3 }
+            async onAlarm() {}
+        }`)
+    const deployment = new ActorCompiler().compileDeployment(project.entrypoint)
+    assert.deepEqual(deployment.schemas.find(schema => schema.actorName === "Room")?.methods, ["read"])
+})
+
 test("public contracts survive JSON transport without actor source and with explicit dependency imports", async t => {
     const project = await createProject(t)
     await mkdir(path.join(project.root, "node_modules/@example/private-data"), { recursive: true })
