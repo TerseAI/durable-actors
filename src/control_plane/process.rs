@@ -1232,8 +1232,13 @@ fn sandbox_provider_config(
     )?;
     let default_resources = host_resources(get)?;
     let fleet_maximum = pool_number(get, "DURABLE_ACTORS_SPARE_FLEET_MAX", 256, 0, u32::MAX)?;
-    let tiers = pool_tiers(get, &default_resources, fleet_maximum)?;
     let (backend, regions) = sandbox_backend(get, &control_plane_url)?;
+    // Firecracker VMs start for one actor, so they keep no idle spares.
+    let default_idle = match backend {
+        SandboxBackend::Firecracker(_) => 0,
+        _ => 64,
+    };
+    let tiers = pool_tiers(get, &default_resources, fleet_maximum, default_idle)?;
     let otlp_endpoint = get("DURABLE_ACTORS_OTLP_ENDPOINT")
         .filter(|endpoint| !endpoint.is_empty())
         .map(|endpoint| validated_http_url(&endpoint, "DURABLE_ACTORS_OTLP_ENDPOINT"))
@@ -1527,6 +1532,7 @@ fn pool_tiers(
     get: &mut impl FnMut(&str) -> Option<String>,
     default_resources: &crate::sandbox::ResourceLimits,
     fleet_maximum: u32,
+    default_idle: u32,
 ) -> Result<Vec<crate::sandbox::pool::PoolTier>> {
     let tiers = match get("DURABLE_ACTORS_SPARE_TIERS") {
         Some(tiers) => {
@@ -1538,7 +1544,7 @@ fn pool_tiers(
         }
         None => vec![crate::sandbox::pool::PoolTier {
             resources: default_resources.clone(),
-            idle: pool_number(get, "DURABLE_ACTORS_SPARE_IDLE", 64, 0, u32::MAX)?,
+            idle: pool_number(get, "DURABLE_ACTORS_SPARE_IDLE", default_idle, 0, u32::MAX)?,
         }],
     };
     let idle = tiers
