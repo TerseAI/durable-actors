@@ -11,12 +11,14 @@ use kube::{
         watcher,
     },
 };
+use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
 const FIRST_LISTING: Duration = Duration::from_secs(10);
 
 pub(crate) struct SandboxdPods {
     observed: Store<Pod>,
+    changes: watch::Receiver<()>,
     _watch: AbortOnDropHandle<()>,
 }
 
@@ -24,15 +26,18 @@ impl SandboxdPods {
     pub async fn connect(namespace: &str, selector: String) -> Result<Self> {
         let client = kube::Client::try_default().await?;
         let (observed, writer) = reflector::store();
-        let watch = tokio::spawn(observe(
-            Api::namespaced(client, namespace),
-            selector,
-            writer,
-        ));
+        let (changed, changes) = watch::channel(());
+        let pods = Api::namespaced(client, namespace);
+        let watch = tokio::spawn(observe(pods, selector, writer, changed));
         Ok(Self {
             observed,
+            changes,
             _watch: AbortOnDropHandle::new(watch),
         })
+    }
+
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changes.clone()
     }
 
     pub async fn addresses(&self) -> Result<Vec<String>> {
@@ -63,14 +68,22 @@ impl SandboxdPods {
     }
 }
 
-async fn observe(pods: Api<Pod>, selector: String, writer: Writer<Pod>) {
+async fn observe(
+    pods: Api<Pod>,
+    selector: String,
+    writer: Writer<Pod>,
+    changed: watch::Sender<()>,
+) {
     watcher(pods, watcher::Config::default().labels(&selector))
         .default_backoff()
         .modify(|pod| pod.managed_fields_mut().clear())
         .reflect(writer)
         .for_each(|event| {
-            if let Err(error) = event {
-                tracing::warn!(%error, "sandboxd pod watch failed");
+            match event {
+                Ok(_) => {
+                    changed.send_replace(());
+                }
+                Err(error) => tracing::warn!(%error, "sandboxd pod watch failed"),
             }
             std::future::ready(())
         })

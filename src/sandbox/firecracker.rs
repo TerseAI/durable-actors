@@ -45,14 +45,29 @@ pub(crate) async fn provider(
     credentials: Arc<dyn Credentials>,
     secrets: Arc<dyn SecretResolver>,
     connections: super::connections::HostConnections,
-    autoscale: Option<tokio_util::sync::CancellationToken>,
+    manager: Option<FleetManager>,
 ) -> Result<RemoteSandboxProvider> {
     let capacity = config.capacity.clone();
     let fleet = Arc::new(Fleet::new(config, credentials).await?);
-    if let (Some(capacity), Some(stop)) = (capacity, autoscale) {
-        tokio::spawn(capacity::run(fleet.clone(), capacity, stop));
+    if let Some(manager) = manager {
+        if let Some(capacity) = capacity {
+            tokio::spawn(capacity::run(fleet.clone(), capacity, manager.stop.clone()));
+        }
+        tokio::spawn(sizes::prepare_joining(
+            fleet.clone(),
+            manager.registry,
+            manager.defaults,
+            manager.stop,
+        ));
     }
     RemoteSandboxProvider::new("firecracker", Arc::new(fleet), secrets, connections)
+}
+
+/// What only the pool manager runs: sizing the fleet and preparing the nodes that join it.
+pub(crate) struct FleetManager {
+    pub stop: tokio_util::sync::CancellationToken,
+    pub registry: Arc<dyn crate::control_plane::admin::AdminRegistry>,
+    pub defaults: super::ResourceLimits,
 }
 
 pub(crate) struct Fleet {
