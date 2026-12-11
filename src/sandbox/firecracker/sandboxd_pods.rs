@@ -1,43 +1,84 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
-use kube::{Api, api::ListParams};
+use kube::{
+    Api, ResourceExt,
+    runtime::{
+        WatchStreamExt,
+        reflector::{self, Store, store::Writer},
+        watcher,
+    },
+};
+use tokio_util::task::AbortOnDropHandle;
+
+const FIRST_LISTING: Duration = Duration::from_secs(10);
 
 pub(crate) struct SandboxdPods {
-    pods: Api<Pod>,
-    selector: String,
+    observed: Store<Pod>,
+    _watch: AbortOnDropHandle<()>,
 }
 
 impl SandboxdPods {
     pub async fn connect(namespace: &str, selector: String) -> Result<Self> {
         let client = kube::Client::try_default().await?;
-        Ok(Self {
-            pods: Api::namespaced(client, namespace),
+        let (observed, writer) = reflector::store();
+        let watch = tokio::spawn(observe(
+            Api::namespaced(client, namespace),
             selector,
+            writer,
+        ));
+        Ok(Self {
+            observed,
+            _watch: AbortOnDropHandle::new(watch),
         })
     }
 
     pub async fn addresses(&self) -> Result<Vec<String>> {
-        let pods = self
-            .pods
-            .list(&ListParams::default().labels(&self.selector))
-            .await
-            .context("list sandboxd daemons")?;
-        Ok(pods.items.iter().filter_map(address).collect())
+        Ok(self
+            .pods()
+            .await?
+            .iter()
+            .filter_map(|pod| address(pod))
+            .collect())
     }
 
     /// Every sandboxd pod on `node` in any phase, with the address of those running.
     pub async fn on_node(&self, node: &str) -> Result<Vec<Option<String>>> {
-        let pods = self
-            .pods
-            .list(
-                &ListParams::default()
-                    .labels(&self.selector)
-                    .fields(&format!("spec.nodeName={node}")),
-            )
-            .await
-            .context("list a node's sandboxd daemons")?;
-        Ok(pods.items.iter().map(address).collect())
+        Ok(self
+            .pods()
+            .await?
+            .iter()
+            .filter(|pod| node_of(pod) == Some(node))
+            .map(|pod| address(pod))
+            .collect())
     }
+
+    async fn pods(&self) -> Result<Vec<std::sync::Arc<Pod>>> {
+        tokio::time::timeout(FIRST_LISTING, self.observed.wait_until_ready())
+            .await
+            .context("sandboxd daemons not listed yet")??;
+        Ok(self.observed.state())
+    }
+}
+
+async fn observe(pods: Api<Pod>, selector: String, writer: Writer<Pod>) {
+    watcher(pods, watcher::Config::default().labels(&selector))
+        .default_backoff()
+        .modify(|pod| pod.managed_fields_mut().clear())
+        .reflect(writer)
+        .for_each(|event| {
+            if let Err(error) = event {
+                tracing::warn!(%error, "sandboxd pod watch failed");
+            }
+            std::future::ready(())
+        })
+        .await;
+}
+
+fn node_of(pod: &Pod) -> Option<&str> {
+    pod.spec.as_ref()?.node_name.as_deref()
 }
 
 pub(super) fn address(pod: &Pod) -> Option<String> {

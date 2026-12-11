@@ -60,7 +60,6 @@ pub(crate) struct Fleet {
     config: FirecrackerConfig,
     view: Mutex<FleetView>,
     surveying: tokio::sync::Mutex<()>,
-    hosts: tokio::sync::Mutex<Option<(Instant, HashSet<String>)>>,
 }
 
 #[derive(Default)]
@@ -70,7 +69,6 @@ struct FleetView {
 }
 
 const SURVEY_INTERVAL: Duration = Duration::from_secs(1);
-const HOST_LISTING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The assignment a create carries, once the control plane has it; `None` if it never will.
 type PendingAssignment = futures_util::future::Shared<BoxFuture<'static, Option<Bytes>>>;
@@ -99,7 +97,6 @@ impl Fleet {
             config,
             view: Mutex::default(),
             surveying: tokio::sync::Mutex::new(()),
-            hosts: tokio::sync::Mutex::default(),
         })
     }
 
@@ -174,21 +171,13 @@ impl Fleet {
     }
 
     async fn daemons(&self) -> Result<HashSet<String>> {
-        let mut hosts = self.hosts.lock().await;
-        if let Some((listed, daemons)) = hosts.as_ref()
-            && listed.elapsed() < HOST_LISTING_INTERVAL
-        {
-            return Ok(daemons.clone());
-        }
-        let daemons: HashSet<String> = self
+        Ok(self
             .pods
             .addresses()
             .await?
             .into_iter()
             .map(|address| format!("{address}:{}", self.config.sandboxd_port))
-            .collect();
-        *hosts = Some((Instant::now(), daemons.clone()));
-        Ok(daemons)
+            .collect())
     }
 
     async fn inventory(&self, sandboxd: &str) -> Result<Inventory> {
