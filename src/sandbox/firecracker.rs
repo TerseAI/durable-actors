@@ -25,7 +25,7 @@ mod placeholders;
 pub mod sandboxd;
 mod sandboxd_pods;
 mod size;
-pub(crate) mod sizes;
+mod sizes;
 
 use api::{CreateVm, Inventory};
 use caller_identity::Credentials;
@@ -362,6 +362,11 @@ enum Placement {
 
 #[async_trait]
 impl SandboxCluster for Arc<Fleet> {
+    fn prepare_sizes(&self, resources: Vec<super::ResourceLimits>) {
+        let fleet = self.clone();
+        tokio::spawn(async move { fleet.prepare_sizes_everywhere(resources).await });
+    }
+
     async fn create_spare(&self, request: &CreateSpareRequest) -> Result<SpareHandle> {
         let vm = vm_for(request)?;
         let size = Size::of(&vm);

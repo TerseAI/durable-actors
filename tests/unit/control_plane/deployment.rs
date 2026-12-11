@@ -187,6 +187,10 @@ async fn bundle_registration_preserves_code_and_contract_during_secret_rotation(
     assert_eq!(active.actor_entrypoint.as_deref(), Some("actors.mjs"));
     assert_eq!(active.code_snapshot, Some(bundle.encode()?));
     assert!(active.sandboxes.contains_key("ChatRoom"));
+    assert_eq!(
+        provider.prepared.lock().unwrap().as_slice(),
+        [active.actor_resources(&Default::default())]
+    );
     let mut current: serde_json::Value = client
         .get(&url)
         .bearer_auth("api-key")
@@ -486,6 +490,7 @@ fn contract() -> serde_json::Value {
 #[derive(Default)]
 struct Provider {
     retired: Mutex<Vec<String>>,
+    prepared: Mutex<Vec<Vec<crate::sandbox::ResourceLimits>>>,
     fail_termination: std::sync::atomic::AtomicBool,
 }
 
@@ -496,6 +501,9 @@ impl SandboxProvider for Provider {
     }
     async fn ensure_host(&self, _: &EnsureHostRequest) -> Result<ActorHostHandle> {
         anyhow::bail!("no actor invocation in deployment test")
+    }
+    fn prepare_sizes(&self, resources: Vec<crate::sandbox::ResourceLimits>) {
+        self.prepared.lock().unwrap().push(resources);
     }
     async fn terminate_hosts(&self, request: &TerminateHostsRequest) -> Result<HostTermination> {
         self.retired

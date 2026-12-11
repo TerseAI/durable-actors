@@ -299,6 +299,10 @@ impl SandboxProvider for RemoteSandboxProvider {
         self.prestarts.lock().unwrap().remove(name);
     }
 
+    fn prepare_sizes(&self, resources: Vec<super::ResourceLimits>) {
+        self.cluster.prepare_sizes(resources);
+    }
+
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle> {
         if request.spare.is_none() && self.cluster.starts_for_actors() {
             return self.start_assigned(request).await;
@@ -497,6 +501,7 @@ pub(super) trait SandboxCluster: Send + Sync {
     }
     /// Runs as `spare` is handed to an actor, without delaying the assignment.
     fn claimed(&self, _spare: &SpareHandle) {}
+    fn prepare_sizes(&self, _resources: Vec<super::ResourceLimits>) {}
     fn starts_for_actors(&self) -> bool {
         false
     }

@@ -310,6 +310,8 @@ pub trait SandboxProvider: Send + Sync {
 
     fn prestart(&self, _request: CreateSpareRequest, _secret_refs: &[String]) {}
     fn abandon_prestart(&self, _name: &str) {}
+    /// Readies sandboxes of these sizes ahead of their first use, in the background.
+    fn prepare_sizes(&self, _resources: Vec<ResourceLimits>) {}
 
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle>;
     async fn terminate_hosts(&self, request: &TerminateHostsRequest) -> Result<HostTermination>;
