@@ -101,7 +101,7 @@ ENV DURABLE_ACTORS_PROCESS_ROLE=control_plane
 FROM typescript AS firecracker-guest
 USER root
 RUN apt-get update -qq \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl git procps \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bubblewrap curl git procps \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir /slot /scratch \
     && useradd --uid 10001 --no-create-home --home-dir /tmp/home executor
@@ -126,13 +126,11 @@ RUN rm -f /rootfs/etc/resolv.conf && ln -s /tmp/resolv.conf /rootfs/etc/resolv.c
     && mke2fs -q -t ext4 -L rootfs -d /rootfs /rootfs.ext4 "$(( $(du -sm /rootfs | cut -f1) * 3 / 2 + 64 ))M"
 
 FROM debian:bookworm-slim AS sandboxd
-ARG BUN_VERSION
 RUN apt-get update -qq \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bubblewrap ca-certificates conntrack e2fsprogs iproute2 iptables procps squashfs-tools \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates conntrack e2fsprogs iproute2 iptables procps \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=firecracker-images /firecracker /jailer /vmlinux /rootfs.ext4 /work/
-COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=builder /out/durable-actors /usr/local/bin/durable-actors
 COPY --chmod=755 firecracker/netns.sh /work/netns.sh
-ENV DURABLE_ACTORS_PROCESS_ROLE=sandboxd RUST_LOG=warn,durable_actors=info SANDBOXD_BUN_VERSION=${BUN_VERSION}
+ENV DURABLE_ACTORS_PROCESS_ROLE=sandboxd RUST_LOG=warn,durable_actors=info
 ENTRYPOINT ["/usr/local/bin/durable-actors"]

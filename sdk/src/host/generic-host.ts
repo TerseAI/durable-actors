@@ -4,6 +4,7 @@ import { z } from "zod"
 
 import { ActorSession, connectSocket, parseHostSettings } from "./actor-host.js"
 import { KernelRandom } from "./kernel-random.js"
+import { ProjectEnvironment } from "./project-environment.js"
 import { warmUp } from "./warmup.js"
 
 /** Starts before it is known whose code it will run, so that the runtime is already loaded when it is told. */
@@ -18,6 +19,7 @@ async function runGenericHost(): Promise<never> {
     socket.write(warmLine())
     const { entrypoint, environment } = assignmentSchema.parse(JSON.parse(await readLine(socket)))
     random?.drawAhead()
+    ProjectEnvironment.found()?.install()
     Object.assign(process.env, environment)
     const session = new ActorSession({ ...settings, actorEntrypoint: entrypoint }, undefined, socket)
     await session.start().catch((error: unknown) => reportLoadFailure(socket, error))

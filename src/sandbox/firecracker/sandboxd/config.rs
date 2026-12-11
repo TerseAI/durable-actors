@@ -38,9 +38,6 @@ pub(super) struct Images {
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
     pub netns_script: PathBuf,
-    /// The guest's own Bun: bytecode only loads in the Bun version that compiled it.
-    pub bun: PathBuf,
-    pub bun_version: Option<String>,
 }
 
 pub(super) struct GuestSettings {
@@ -104,8 +101,6 @@ impl SandboxdConfig {
                 kernel: work("SANDBOXD_KERNEL", "vmlinux"),
                 rootfs: work("SANDBOXD_ROOTFS", "rootfs.ext4"),
                 netns_script: work("SANDBOXD_NETNS_SCRIPT", "netns.sh"),
-                bun: or("SANDBOXD_BUN", "/usr/local/bin/bun").into(),
-                bun_version: std::env::var("SANDBOXD_BUN_VERSION").ok(),
             },
             guest: GuestSettings {
                 dns: or("SANDBOXD_GUEST_DNS", "169.254.169.254"),

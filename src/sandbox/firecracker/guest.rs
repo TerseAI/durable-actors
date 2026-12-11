@@ -50,6 +50,10 @@ const SQLITE_HEAP_LIMIT_MIB: &str = "64";
 const SLOT_DISK: &str = "/dev/vdb";
 const CODE_DISK: &str = "/dev/vdc";
 const SCRATCH_DISK: &str = "/dev/vdd";
+/// Where the code disk holds the project's image, in which the SDK runs the processes an actor
+/// starts.
+const IMAGE: &str = "/customer/.environment";
+const ENVIRONMENT: &str = "/run/environment";
 const HOST_CID: u32 = 2;
 const INIT_PORT: u32 = 9000;
 const LOG_PORT: u32 = 9001;
@@ -65,6 +69,7 @@ const OPEN_FILES: u64 = 65_536;
 
 pub fn run() -> Result<()> {
     mount_filesystems()?;
+    share_scratch()?;
     open_missing_stdio();
     nix::sys::resource::setrlimit(
         nix::sys::resource::Resource::RLIMIT_NOFILE,
@@ -407,6 +412,9 @@ fn resume(request: &Value, host: Pid) -> Result<Value> {
     let token = request["token"].as_str().context("token missing")?;
     if request["code"].as_bool() == Some(true) {
         mount_code()?;
+        if Path::new(IMAGE).is_dir() {
+            mount_environment()?;
+        }
     }
     hand_to_host(RESUME, token.as_bytes())?;
     let handed_ms = elapsed_ms(started);
@@ -444,6 +452,93 @@ fn mount_code() -> Result<()> {
         None::<&str>,
     )
     .context("mount /customer")
+}
+
+/// The scratch disk mounts after the environment may have bound its mount point, so that mount
+/// point propagates later mounts to the environment's copy.
+fn share_scratch() -> Result<()> {
+    mount(
+        Some("/scratch"),
+        "/scratch",
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .context("bind /scratch")?;
+    mount(
+        None::<&str>,
+        "/scratch",
+        None::<&str>,
+        MsFlags::MS_SHARED,
+        None::<&str>,
+    )
+    .context("share /scratch")
+}
+
+/// The image is read-only below an overlay in memory, where init writes the files the VM needs.
+/// Image files belong to root, so the executor writes only where the VM's own filesystems are.
+fn mount_environment() -> Result<()> {
+    let [upper, work, root] = ["upper", "work", "root"].map(|name| format!("{ENVIRONMENT}/{name}"));
+    for directory in [&upper, &work, &root] {
+        fs::create_dir_all(directory)?;
+    }
+    let layers = format!("lowerdir={IMAGE},upperdir={upper},workdir={work}");
+    mount(
+        Some("overlay"),
+        root.as_str(),
+        Some("overlay"),
+        MsFlags::MS_NOSUID,
+        Some(layers.as_str()),
+    )
+    .context("mount the environment")?;
+    write_environment_files(&root)?;
+    bind_into_environment(&root)
+}
+
+fn write_environment_files(root: &str) -> Result<()> {
+    let replace = |path: &str, contents: &[u8]| {
+        let path = format!("{root}{path}");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, contents).with_context(|| format!("write {path}"))
+    };
+    fs::create_dir_all(format!("{root}/etc"))?;
+    replace("/etc/resolv.conf", &fs::read("/tmp/resolv.conf")?)?;
+    replace(
+        "/etc/hosts",
+        b"127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n",
+    )?;
+    let passwd = fs::read_to_string(format!("{root}/etc/passwd")).unwrap_or_default();
+    replace("/etc/passwd", passwd_with_executor(&passwd).as_bytes())
+}
+
+pub(crate) fn passwd_with_executor(passwd: &str) -> String {
+    let entry = format!("executor:x:{EXECUTOR_UID}:{EXECUTOR_UID}::/tmp/home:/bin/sh\n");
+    let uid = EXECUTOR_UID.to_string();
+    let listed = passwd
+        .lines()
+        .any(|line| line.split(':').nth(2) == Some(uid.as_str()));
+    match (listed, passwd.is_empty() || passwd.ends_with('\n')) {
+        (true, _) => passwd.to_owned(),
+        (false, true) => format!("{passwd}{entry}"),
+        (false, false) => format!("{passwd}\n{entry}"),
+    }
+}
+
+fn bind_into_environment(root: &str) -> Result<()> {
+    for source in ["/dev", "/proc", "/sys", "/tmp", "/scratch", "/customer"] {
+        let target = format!("{root}{source}");
+        fs::create_dir_all(&target)?;
+        let bind = MsFlags::MS_BIND | MsFlags::MS_REC;
+        mount(
+            Some(source),
+            target.as_str(),
+            None::<&str>,
+            bind,
+            None::<&str>,
+        )
+        .with_context(|| format!("bind {source} into the environment"))?;
+    }
+    Ok(())
 }
 
 fn usage() -> Result<Value> {

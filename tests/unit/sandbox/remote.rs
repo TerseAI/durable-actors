@@ -116,6 +116,7 @@ fn request() -> Result<EnsureHostRequest> {
             generation: 1,
             sha256: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
         }],
+        disk: None,
     };
     Ok(EnsureHostRequest {
         initial_operation: None,

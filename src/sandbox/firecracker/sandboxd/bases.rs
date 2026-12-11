@@ -41,10 +41,6 @@ impl ParkedBases {
         })
     }
 
-    pub fn bucket(&self) -> Option<Arc<dyn Bucket>> {
-        self.bucket.clone()
-    }
-
     pub fn upload(
         &self,
         tasks: &TaskTracker,

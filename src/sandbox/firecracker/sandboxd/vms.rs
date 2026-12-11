@@ -138,7 +138,7 @@ impl Vms {
         let memory = Budget::new(config.memory_mib);
         Arc::new(Self {
             size_snapshots: Arc::new(SizeSnapshots::new(memory.clone())),
-            code: CodeDisks::new(&config, memory.clone(), bases.bucket()),
+            code: CodeDisks::new(&config),
             memory,
             cpu: Budget::new(config.cpu_millis),
             parked: ParkedDatabases::new(
@@ -436,10 +436,20 @@ impl Vms {
         Reserved { id, cell, standby }: Reserved,
     ) -> Result<SpareHandle> {
         let marks = Marks::start();
+        let bundle = request
+            .code
+            .as_deref()
+            .map(ActorBundle::decode)
+            .transpose()?;
+        if let Some(disk) = bundle.as_ref().and_then(|bundle| bundle.disk.as_ref()) {
+            self.code.obtain(disk).await?;
+        }
         let _permit = self.restores.acquire().await?;
         let queued = marks.lap();
         let (jail, standby_vmm) = self.jail(cell, standby).await?;
-        let furnished = self.furnish_for(request, id, &jail, size).await?;
+        let furnished = self
+            .furnish_for(request, bundle.as_ref(), id, &jail, size)
+            .await?;
         let token = token();
         let prepared = marks.lap();
         let vmm = self.launch(request, &jail, standby_vmm, cell, size).await?;
@@ -488,18 +498,14 @@ impl Vms {
     async fn furnish_for(
         &self,
         request: &CreateVm,
+        bundle: Option<&ActorBundle>,
         id: u64,
         jail: &Jail,
         size: VmSize,
     ) -> Result<Furnished> {
-        let bundle = request
-            .code
-            .as_deref()
-            .map(ActorBundle::decode)
-            .transpose()?;
         self.exclusively(&request.actor, async {
             let parked = self.parked.take(&request.actor);
-            let furnished = self.furnish(jail, size, parked, bundle.as_ref()).await;
+            let furnished = self.furnish(jail, size, parked, bundle).await;
             self.parked.discard(&request.actor).await;
             if let Some(vm) = self.state.lock().unwrap().vm_mut(id) {
                 vm.furnished = true;
@@ -582,7 +588,11 @@ impl Vms {
         parked: Option<PathBuf>,
         bundle: Option<&ActorBundle>,
     ) -> Result<Furnished> {
-        let code = self.code.link_into(&self.config, jail, bundle).await?;
+        let code = self.code.link_into(
+            &self.config,
+            jail,
+            bundle.and_then(|bundle| bundle.disk.as_ref()),
+        )?;
         let snapshot = self
             .size_snapshots
             .get(&self.config, size)
