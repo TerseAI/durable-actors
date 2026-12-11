@@ -26,6 +26,7 @@ mod logs;
 mod page_faults;
 mod parked;
 mod size_snapshots;
+mod snapshot_store;
 mod telemetry;
 mod vms;
 
@@ -43,7 +44,9 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
     let telemetry = telemetry::Telemetry::connect(config.telemetry.as_ref(), &config.node).await?;
     let bases =
         bases::ParkedBases::connect(config.base_bucket.as_deref(), config.base_staging()).await?;
-    let vms = Vms::new(config.clone(), telemetry, bases);
+    let boot_args = size_snapshots::boot_args(&config).await?;
+    let snapshots = snapshot_store::SnapshotStore::connect(&config, &boot_args).await?;
+    let vms = Vms::new(config.clone(), telemetry, bases, snapshots);
     vms.prepare().await?;
     tokio::spawn(vms.clone().maintain());
     tokio::spawn(vms.clone().keep_vmms_warm());

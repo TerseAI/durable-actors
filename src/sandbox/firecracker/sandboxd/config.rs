@@ -26,6 +26,7 @@ pub(super) struct SandboxdConfig {
     /// Sparse VM disks grow as guests write.
     pub min_free_disk_share: f64,
     pub base_bucket: Option<String>,
+    pub snapshot_bucket: Option<String>,
     pub default_resources: ResourceLimits,
     pub images: Images,
     pub guest: GuestSettings,
@@ -90,6 +91,7 @@ impl SandboxdConfig {
             parked_disk_share: or("SANDBOXD_PARKED_DISK_SHARE", "0.8").parse()?,
             min_free_disk_share: or("SANDBOXD_MIN_FREE_DISK_SHARE", "0.1").parse()?,
             base_bucket: std::env::var("SANDBOXD_BASE_BUCKET").ok(),
+            snapshot_bucket: std::env::var("SANDBOXD_SNAPSHOT_BUCKET").ok(),
             default_resources: match std::env::var("SANDBOXD_DEFAULT_RESOURCES") {
                 Ok(json) => serde_json::from_str(&json)
                     .context("SANDBOXD_DEFAULT_RESOURCES must be resource limits JSON")?,

@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 use tokio_util::task::AbortOnDropHandle;
@@ -18,6 +18,7 @@ use super::{
     config::SandboxdConfig,
     disks::{SCRATCH, SCRATCH_IMAGE, SLOT_IMAGE},
     jail::{Jail, Limits, publish},
+    snapshot_store::SnapshotStore,
     vms::{Budget, Lease},
 };
 use crate::sandbox::firecracker::size::VmSize;
@@ -26,12 +27,14 @@ use crate::sandbox::firecracker::size::VmSize;
 const SNAPSHOT_CELL: u32 = 0;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 const MIB: u64 = 1 << 20;
+const GUEST_GATEWAY: &str = "172.16.0.1";
 
 pub(super) struct SizeSnapshots {
     built: Mutex<HashMap<VmSize, Arc<OnceCell<PathBuf>>>>,
     /// Builds share network namespace 0, so they run one at a time.
     building: tokio::sync::Mutex<()>,
     memory: Arc<Budget>,
+    store: Option<SnapshotStore>,
 }
 
 pub(super) struct SizeSnapshot {
@@ -72,11 +75,12 @@ impl SizeSnapshot {
 }
 
 impl SizeSnapshots {
-    pub fn new(memory: Arc<Budget>) -> Self {
+    pub fn new(memory: Arc<Budget>, store: Option<SnapshotStore>) -> Self {
         Self {
             built: Mutex::default(),
             building: tokio::sync::Mutex::new(()),
             memory,
+            store,
         }
     }
 
@@ -96,13 +100,27 @@ impl SizeSnapshots {
     ) -> Result<SizeSnapshot> {
         let cell = self.built.lock().unwrap().entry(size).or_default().clone();
         let directory = cell
-            .get_or_try_init(|| async {
-                let _building = self.building.lock().await;
-                let _memory = self.build_memory(size)?;
-                build(config, size, ahead).await
-            })
+            .get_or_try_init(|| self.obtain(config, size, ahead))
             .await?;
         Ok(SizeSnapshot::at(directory))
+    }
+
+    async fn obtain(&self, config: &SandboxdConfig, size: VmSize, ahead: bool) -> Result<PathBuf> {
+        let directory = config.size_snapshots().join(size.key());
+        if let Some(store) = &self.store
+            && download(store, config, size, &directory).await
+        {
+            return Ok(directory);
+        }
+        let directory = {
+            let _building = self.building.lock().await;
+            let _memory = self.build_memory(size)?;
+            build(config, size, ahead).await?
+        };
+        if let Some(store) = self.store.clone() {
+            tokio::spawn(upload(store, size, directory.clone()));
+        }
+        Ok(directory)
     }
 
     fn build_memory(&self, size: VmSize) -> Result<Lease> {
@@ -122,6 +140,39 @@ impl std::fmt::Display for MemoryFull {
 }
 
 impl std::error::Error for MemoryFull {}
+
+async fn download(
+    store: &SnapshotStore,
+    config: &SandboxdConfig,
+    size: VmSize,
+    directory: &Path,
+) -> bool {
+    let started = Instant::now();
+    match store.fetch(size, directory, memory_mode(config)).await {
+        Ok(found) => {
+            if found {
+                tracing::info!(event = "firecracker_size_snapshot_downloaded", size = %size.key(),
+                    duration_ms = started.elapsed().as_secs_f64() * 1000.0);
+            }
+            found
+        }
+        Err(error) => {
+            tracing::warn!(event = "firecracker_size_snapshot_download_failed", size = %size.key(),
+                error = %format!("{error:#}"), "building the size snapshot instead");
+            false
+        }
+    }
+}
+
+async fn upload(store: SnapshotStore, size: VmSize, directory: PathBuf) {
+    let started = Instant::now();
+    match store.publish(size, directory).await {
+        Ok(()) => tracing::info!(event = "firecracker_size_snapshot_uploaded", size = %size.key(),
+            duration_ms = started.elapsed().as_secs_f64() * 1000.0),
+        Err(error) => tracing::warn!(event = "firecracker_size_snapshot_upload_failed",
+            size = %size.key(), error = %format!("{error:#}"), "size snapshot not shared"),
+    }
+}
 
 async fn build(config: &SandboxdConfig, size: VmSize, ahead: bool) -> Result<PathBuf> {
     let started = Instant::now();
@@ -185,11 +236,14 @@ async fn boot_and_snapshot(
 }
 
 async fn publish_snapshot(config: &SandboxdConfig, jail: &Jail, directory: &Path) -> Result<()> {
-    let memory_mode = if config.huge_pages { 0o400 } else { 0o444 };
-    for (file, mode) in [("vmstate", 0o444), ("memory", memory_mode)] {
+    for (file, mode) in [("vmstate", 0o444), ("memory", memory_mode(config))] {
         publish(jail.path(file), directory.join(file), mode).await?;
     }
     Ok(())
+}
+
+fn memory_mode(config: &SandboxdConfig) -> u32 {
+    if config.huge_pages { 0o400 } else { 0o444 }
 }
 
 /// Every path is relative to the jail, so VMs restored in their own jails open their own copies.
@@ -272,7 +326,7 @@ fn disk_drive(id: &str, path: &str) -> Value {
         },
     })
 }
-async fn boot_args(config: &SandboxdConfig) -> Result<String> {
+pub(super) async fn boot_args(config: &SandboxdConfig) -> Result<String> {
     let mut args = format!(
         "console=ttyS0 reboot=k panic=1 ro quiet init=/usr/local/bin/durable-actors \
          DURABLE_ACTORS_PROCESS_ROLE=firecracker_init ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off \
@@ -284,10 +338,18 @@ async fn boot_args(config: &SandboxdConfig) -> Result<String> {
         args.push_str(&format!(" fc_otlp={endpoint}"));
     }
     if let Some(cache) = &config.guest.code_cache_url {
-        args.push_str(&format!(" fc_code_cache={cache}"));
+        args.push_str(&format!(" fc_code_cache={}", guest_code_cache(cache)?));
     }
     if let Some(extra) = &config.guest.boot_args_extra {
         args.push_str(&format!(" {extra}"));
     }
     Ok(args)
+}
+
+/// netns.sh forwards the guest's gateway to the node's code cache, so a snapshot names no node.
+fn guest_code_cache(url: &str) -> Result<String> {
+    let mut url = reqwest::Url::parse(url).context("SANDBOXD_CODE_CACHE_URL is invalid")?;
+    ensure!(url.port().is_some(), "SANDBOXD_CODE_CACHE_URL needs a port");
+    url.set_host(Some(GUEST_GATEWAY))?;
+    Ok(url.to_string())
 }

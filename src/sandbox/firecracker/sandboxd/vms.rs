@@ -26,6 +26,7 @@ use super::{
     logs::{ExitNote, LogSource, relay_console, relay_host_logs},
     parked::ParkedDatabases,
     size_snapshots::{self, SizeSnapshots},
+    snapshot_store::SnapshotStore,
     telemetry::{self, Sample, Telemetry},
 };
 use crate::{
@@ -127,7 +128,12 @@ pub(super) enum Exit {
 }
 
 impl Vms {
-    pub fn new(config: Arc<SandboxdConfig>, telemetry: Telemetry, bases: ParkedBases) -> Arc<Self> {
+    pub fn new(
+        config: Arc<SandboxdConfig>,
+        telemetry: Telemetry,
+        bases: ParkedBases,
+        snapshots: Option<SnapshotStore>,
+    ) -> Arc<Self> {
         let blank = |image: &str| {
             let image = config.local_images().join(image);
             BlankDisks::new(image, config.blank_disks(), config.standby_vmms)
@@ -135,7 +141,7 @@ impl Vms {
         let (disks, scratch) = (blank(SLOT_IMAGE), blank(SCRATCH_IMAGE));
         let memory = Budget::new(config.memory_mib);
         Arc::new(Self {
-            size_snapshots: Arc::new(SizeSnapshots::new(memory.clone())),
+            size_snapshots: Arc::new(SizeSnapshots::new(memory.clone(), snapshots)),
             code: CodeDisks::new(&config),
             memory,
             cpu: Budget::new(config.cpu_millis),

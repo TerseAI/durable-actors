@@ -29,6 +29,13 @@ addr add 172.16.0.1/30 dev tap0
 link set tap0 up
 BATCH
     ip netns exec "$ns" sysctl -qw net.ipv4.ip_forward=1
+    cache_dnat=
+    if [ -n "${SANDBOXD_CODE_CACHE_URL:-}" ]; then
+        # Guests reach the node's code cache at their gateway, so snapshots name no node.
+        cache=${SANDBOXD_CODE_CACHE_URL#*://}
+        cache=${cache%%/*}
+        cache_dnat="-A PREROUTING -i tap0 -d 172.16.0.1 -p tcp --dport ${cache##*:} -j DNAT --to-destination $cache"
+    fi
     ip netns exec "$ns" iptables-restore <<RULES
 *nat
 :PREROUTING ACCEPT [0:0]
@@ -36,6 +43,7 @@ BATCH
 :OUTPUT ACCEPT [0:0]
 :POSTROUTING ACCEPT [0:0]
 -A PREROUTING -i veth0 -p tcp -m multiport --dports 7101,7102 -j DNAT --to-destination 172.16.0.2
+$cache_dnat
 -A POSTROUTING -o veth0 -j MASQUERADE
 COMMIT
 RULES

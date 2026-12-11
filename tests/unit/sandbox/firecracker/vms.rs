@@ -67,6 +67,7 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
         parked_disk_share: 0.8,
         min_free_disk_share: 0.0,
         base_bucket: None,
+        snapshot_bucket: None,
         default_resources: Default::default(),
         images: Images {
             firecracker: "firecracker".into(),
@@ -103,7 +104,12 @@ fn request(name: &str) -> CreateVm {
 async fn vms(directory: &std::path::Path) -> Result<Arc<Vms>> {
     let telemetry = Telemetry::connect(None, "node-a").await?;
     let bases = ParkedBases::connect(None, directory.join("bases")).await?;
-    Ok(Vms::new(Arc::new(config(directory)), telemetry, bases))
+    Ok(Vms::new(
+        Arc::new(config(directory)),
+        telemetry,
+        bases,
+        None,
+    ))
 }
 
 fn running(vms: &Arc<Vms>, name: &str) -> Result<()> {
@@ -126,7 +132,7 @@ async fn a_sandboxd_short_of_disk_reports_itself_full() -> Result<()> {
     };
     let telemetry = Telemetry::connect(None, "node-a").await?;
     let bases = ParkedBases::connect(None, directory.path().join("bases")).await?;
-    let vms = Vms::new(Arc::new(config), telemetry, bases);
+    let vms = Vms::new(Arc::new(config), telemetry, bases, None);
 
     assert_eq!(vms.inventory().free_mib(), 0);
     assert!(
@@ -160,7 +166,7 @@ async fn reserving(directory: &std::path::Path, cpu_millis: u64) -> Result<Arc<V
     };
     let telemetry = Telemetry::connect(None, "node-a").await?;
     let bases = ParkedBases::connect(None, directory.join("bases")).await?;
-    Ok(Vms::new(Arc::new(config), telemetry, bases))
+    Ok(Vms::new(Arc::new(config), telemetry, bases, None))
 }
 
 fn explicit(name: &str) -> CreateVm {
