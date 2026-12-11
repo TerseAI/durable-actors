@@ -38,6 +38,8 @@ pub(super) struct Images {
     pub jailer: PathBuf,
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
+    /// A digest of the three images above, written when the sandboxd image is built.
+    pub digest: PathBuf,
     pub netns_script: PathBuf,
 }
 
@@ -102,6 +104,7 @@ impl SandboxdConfig {
                 jailer: work("SANDBOXD_JAILER", "jailer"),
                 kernel: work("SANDBOXD_KERNEL", "vmlinux"),
                 rootfs: work("SANDBOXD_ROOTFS", "rootfs.ext4"),
+                digest: work("SANDBOXD_IMAGES_DIGEST", "images.sha256"),
                 netns_script: work("SANDBOXD_NETNS_SCRIPT", "netns.sh"),
             },
             guest: GuestSettings {

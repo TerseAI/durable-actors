@@ -72,6 +72,25 @@ impl SnapshotStore {
         Ok(true)
     }
 
+    /// Returns whether another node had recorded the size's hot pages, now at `hot`.
+    pub async fn fetch_hot(&self, size: VmSize, hot: &Path) -> Result<bool> {
+        let Some(object) = self.bucket.get(&self.hot_key(size, hot)).await? else {
+            return Ok(false);
+        };
+        let pending = hot.with_extension("download");
+        tokio::fs::write(&pending, object.bytes.to_bytes()?).await?;
+        tokio::fs::rename(&pending, hot).await?;
+        Ok(true)
+    }
+
+    pub async fn publish_hot(&self, size: VmSize, hot: &Path) -> Result<()> {
+        let recorded = tokio::fs::read(hot).await?;
+        self.bucket
+            .compare_and_swap(&self.hot_key(size, hot), None, recorded.into())
+            .await?;
+        Ok(())
+    }
+
     /// The first node to publish a size wins; the others keep their own equivalent build.
     pub async fn publish(&self, size: VmSize, directory: PathBuf) -> Result<()> {
         let packed = tokio::task::spawn_blocking(move || pack(&directory)).await??;
@@ -84,40 +103,32 @@ impl SnapshotStore {
     fn key(&self, size: VmSize) -> String {
         format!("{}{}.zst", self.prefix, size.key())
     }
-}
 
-/// What a restored snapshot depends on: the VMM, the guest's kernel and root, how the guest
-/// boots, and the host's CPU and kernel.
-async fn release_key(config: &SandboxdConfig, boot_args: &str) -> Result<String> {
-    let files = [
-        config.images.firecracker.clone(),
-        config.images.kernel.clone(),
-        config.images.rootfs.clone(),
-    ];
-    let settings = format!("{boot_args}\n{}", config.huge_pages);
-    tokio::task::spawn_blocking(move || {
-        let mut hash = Hash::new(&SHA256);
-        for file in files {
-            hash_file(&mut hash, &file)?;
-        }
-        hash.update(settings.as_bytes());
-        hash.update(cpu_model()?.as_bytes());
-        hash.update(std::fs::read_to_string("/proc/sys/kernel/osrelease")?.as_bytes());
-        Ok(URL_SAFE_NO_PAD.encode(&hash.finish().as_ref()[..16]))
-    })
-    .await?
-}
-
-fn hash_file(hash: &mut Hash, path: &Path) -> Result<()> {
-    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut buffer = vec![0; 1 << 20];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(());
-        }
-        hash.update(&buffer[..read]);
+    /// Named by the local file, whose name changes when what a restore records changes.
+    fn hot_key(&self, size: VmSize, hot: &Path) -> String {
+        let name = hot.file_name().unwrap_or_default().to_string_lossy();
+        format!("{}{}.{name}", self.prefix, size.key())
     }
+}
+
+/// What a restored snapshot depends on: the VMM, guest kernel and root (digested when the image
+/// is built), how the guest boots, and the host's CPU and kernel.
+async fn release_key(config: &SandboxdConfig, boot_args: &str) -> Result<String> {
+    let images = tokio::fs::read_to_string(&config.images.digest)
+        .await
+        .with_context(|| format!("read {}", config.images.digest.display()))?;
+    let mut hash = Hash::new(&SHA256);
+    for part in [
+        images.trim(),
+        boot_args,
+        &config.huge_pages.to_string(),
+        &cpu_model()?,
+        std::fs::read_to_string("/proc/sys/kernel/osrelease")?.trim(),
+    ] {
+        hash.update(part.as_bytes());
+        hash.update(b"\n");
+    }
+    Ok(URL_SAFE_NO_PAD.encode(&hash.finish().as_ref()[..16]))
 }
 
 fn cpu_model() -> Result<String> {

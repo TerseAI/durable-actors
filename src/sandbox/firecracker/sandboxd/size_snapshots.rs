@@ -105,11 +105,37 @@ impl SizeSnapshots {
         Ok(SizeSnapshot::at(directory))
     }
 
+    /// Shares the hot pages a restore of `size` recorded, so other nodes skip recording them.
+    pub async fn share_hot(
+        self: Arc<Self>,
+        size: VmSize,
+        hot: PathBuf,
+        recorded: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        if recorded.await.is_err() {
+            return;
+        }
+        if let Err(error) = store.publish_hot(size, &hot).await {
+            tracing::warn!(event = "firecracker_hot_pages_upload_failed", size = %size.key(),
+                error = %format!("{error:#}"), "hot pages not shared");
+        }
+    }
+
     async fn obtain(&self, config: &SandboxdConfig, size: VmSize, ahead: bool) -> Result<PathBuf> {
         let directory = config.size_snapshots().join(size.key());
         if let Some(store) = &self.store
             && download(store, config, size, &directory).await
         {
+            if let Err(error) = store
+                .fetch_hot(size, &SizeSnapshot::at(&directory).hot)
+                .await
+            {
+                tracing::warn!(event = "firecracker_hot_pages_download_failed",
+                    size = %size.key(), error = %format!("{error:#}"), "recording hot pages here");
+            }
             return Ok(directory);
         }
         let directory = {

@@ -74,6 +74,7 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
             jailer: "jailer".into(),
             kernel: "vmlinux".into(),
             rootfs: "rootfs.ext4".into(),
+            digest: "images.sha256".into(),
             netns_script: "netns.sh".into(),
         },
         guest: GuestSettings {

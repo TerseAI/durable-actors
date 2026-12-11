@@ -62,3 +62,24 @@ async fn a_published_size_is_fetched_by_another_node() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn hot_pages_recorded_on_one_node_reach_another() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let bucket: Arc<dyn Bucket> = Arc::new(FileBucket::new(root.path().join("bucket"))?);
+    let store = SnapshotStore::new(bucket, "release");
+    let size = VmSize {
+        vcpus: 1,
+        memory_mib: 256,
+    };
+    std::fs::create_dir_all(root.path().join("a"))?;
+    std::fs::create_dir_all(root.path().join("b"))?;
+    let (recorded, fetched) = (root.path().join("a/hot.v2"), root.path().join("b/hot.v2"));
+    assert!(!store.fetch_hot(size, &fetched).await?);
+
+    std::fs::write(&recorded, b"[0,2097152]")?;
+    store.publish_hot(size, &recorded).await?;
+    assert!(store.fetch_hot(size, &fetched).await?);
+    assert_eq!(std::fs::read(fetched)?, b"[0,2097152]");
+    Ok(())
+}

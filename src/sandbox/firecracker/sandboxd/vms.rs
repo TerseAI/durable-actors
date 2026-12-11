@@ -460,12 +460,16 @@ impl Vms {
         };
         let recording = !furnished.hot.exists();
         let (actor_started, starts) = std::sync::mpsc::channel();
-        load_snapshot(&jail, furnished.memory, Some(furnished.hot), starts).await?;
+        let hot = furnished.hot.clone();
+        let recorded = load_snapshot(&jail, furnished.memory, Some(furnished.hot), starts).await?;
         let loaded = marks.lap();
         let steps = resume(&jail, start, &request.name).await?;
         let guest = marks.lap();
         if recording {
             tokio::spawn(stop_recording_once_started(jail.clone(), actor_started));
+            if let Some(recorded) = recorded {
+                tokio::spawn(self.size_snapshots.clone().share_hot(size, hot, recorded));
+            }
         }
         tracing::info!(event = "firecracker_vm_marks", vm = %request.name,
             queued_ms = queued, prepared_ms = prepared, spawned_ms = spawned, wired_ms = wired,
@@ -937,13 +941,13 @@ pub(super) async fn load_snapshot(
     memory: Option<File>,
     hot: Option<PathBuf>,
     actor_started: std::sync::mpsc::Receiver<()>,
-) -> Result<()> {
-    let (memory, starts) = match memory {
+) -> Result<Option<tokio::sync::oneshot::Receiver<()>>> {
+    let (memory, served) = match memory {
         Some(memory) => {
-            let starts = super::page_faults::serve(jail, memory, hot, actor_started)?;
+            let served = super::page_faults::serve(jail, memory, hot, actor_started)?;
             (
                 json!({"backend_type": "Uffd", "backend_path": super::page_faults::SOCKET}),
-                Some(starts),
+                Some(served),
             )
         }
         None => (
@@ -952,10 +956,11 @@ pub(super) async fn load_snapshot(
         ),
     };
     load(jail, memory).await?;
-    if let Some(starts) = starts {
-        starts.await.context("VM memory not served")?;
-    }
-    Ok(())
+    let Some(served) = served else {
+        return Ok(None);
+    };
+    served.started.await.context("VM memory not served")?;
+    Ok(Some(served.recorded))
 }
 
 async fn load(jail: &Jail, memory: serde_json::Value) -> Result<()> {

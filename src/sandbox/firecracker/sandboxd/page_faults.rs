@@ -15,6 +15,12 @@ const MAX_HOT_BYTES: u64 = 256 << 20;
 /// Caps recording when the VM's actor never reports started.
 pub(super) const RECORDING: std::time::Duration = std::time::Duration::from_millis(1500);
 
+pub(super) struct Served {
+    pub started: oneshot::Receiver<()>,
+    /// Fires once this restore has recorded its hot pages.
+    pub recorded: oneshot::Receiver<()>,
+}
+
 /// Records the pages a restore touches until `started` fires, so later restores load what starting
 /// an actor needs and not what its first calls do.
 pub(super) fn serve(
@@ -22,7 +28,7 @@ pub(super) fn serve(
     memory: File,
     hot: Option<PathBuf>,
     started: mpsc::Receiver<()>,
-) -> Result<oneshot::Receiver<()>> {
+) -> Result<Served> {
     #[cfg(target_os = "linux")]
     return linux::serve(jail, memory, hot, started);
     #[cfg(not(target_os = "linux"))]
@@ -94,7 +100,7 @@ mod linux {
 
     use tokio::sync::oneshot;
 
-    use super::{HotPages, Jail, RECORDING, SOCKET, await_started};
+    use super::{HotPages, Jail, RECORDING, SOCKET, Served, await_started};
 
     const CONNECT_TIMEOUT_MS: u16 = 30_000;
     const UFFDIO_COPY: libc::c_ulong = 0xC028_AA03;
@@ -109,19 +115,34 @@ mod linux {
         memory: File,
         hot: Option<PathBuf>,
         actor_started: mpsc::Receiver<()>,
-    ) -> Result<oneshot::Receiver<()>> {
+    ) -> Result<Served> {
         let path = jail.path(SOCKET);
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
         jail.give(SOCKET)?;
         let vm = jail.id.clone();
         let (started, starts) = oneshot::channel();
+        let (recorded, records) = oneshot::channel();
+        let signals = Signals {
+            started,
+            recorded,
+            actor_started,
+        };
         std::thread::spawn(move || {
-            if let Err(error) = load(&vm, listener, memory, hot, started, actor_started) {
+            if let Err(error) = load(&vm, listener, memory, hot, signals) {
                 tracing::warn!(vm, error = %format!("{error:#}"), "VM memory not served");
             }
         });
-        Ok(starts)
+        Ok(Served {
+            started: starts,
+            recorded: records,
+        })
+    }
+
+    struct Signals {
+        started: oneshot::Sender<()>,
+        recorded: oneshot::Sender<()>,
+        actor_started: mpsc::Receiver<()>,
     }
 
     fn load(
@@ -129,11 +150,10 @@ mod linux {
         listener: UnixListener,
         memory: File,
         hot_file: Option<PathBuf>,
-        started: oneshot::Sender<()>,
-        actor_started: mpsc::Receiver<()>,
+        signals: Signals,
     ) -> Result<()> {
         let stream = accept(&listener)?;
-        let served = serve_faults(vm, &stream, memory, hot_file, started, actor_started);
+        let served = serve_faults(vm, &stream, memory, hot_file, signals);
         if served.is_err() {
             kill_firecracker(&stream);
         }
@@ -152,9 +172,13 @@ mod linux {
         stream: &UnixStream,
         memory: File,
         hot_file: Option<PathBuf>,
-        started: oneshot::Sender<()>,
-        actor_started: mpsc::Receiver<()>,
+        signals: Signals,
     ) -> Result<()> {
+        let Signals {
+            started,
+            recorded,
+            actor_started,
+        } = signals;
         let (uffd, regions) = receive(stream)?;
         let hot = hot_file.as_deref().and_then(read_hot);
         let recording = hot_file.is_some() && hot.is_none();
@@ -167,7 +191,7 @@ mod linux {
             }
             let _ = started.send(());
             if let (true, Some(path)) = (recording, hot_file) {
-                background.record(&path, &loading, &actor_started);
+                background.record(&path, &loading, &actor_started, recorded);
             }
         });
         guest.answer_faults(stream)
@@ -287,7 +311,13 @@ mod linux {
         }
 
         /// First restores of one snapshot can record at once; the last rename wins.
-        fn record(&self, path: &Path, vm: &str, actor_started: &mpsc::Receiver<()>) {
+        fn record(
+            &self,
+            path: &Path,
+            vm: &str,
+            actor_started: &mpsc::Receiver<()>,
+            recorded: oneshot::Sender<()>,
+        ) {
             await_started(actor_started, RECORDING);
             let Some(waited_on) = self.waited_on.lock().unwrap().take() else {
                 return;
@@ -297,8 +327,13 @@ mod linux {
                 .map_err(anyhow::Error::from)
                 .and_then(|list| Ok(std::fs::write(&pending, list)?))
                 .and_then(|()| Ok(std::fs::rename(&pending, path)?));
-            if let Err(error) = written {
-                tracing::warn!(error = %format!("{error:#}"), "hot pages not recorded");
+            match written {
+                Ok(()) => {
+                    let _ = recorded.send(());
+                }
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "hot pages not recorded")
+                }
             }
         }
 
