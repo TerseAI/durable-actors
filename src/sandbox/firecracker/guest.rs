@@ -37,9 +37,11 @@ use serde_json::{Value, json};
 use vsock::{VMADDR_CID_ANY, VsockListener, VsockStream};
 
 const EXECUTOR_UID: u32 = 10001;
-const READY: &str = "/tmp/spare-ready";
-const RESUME: &str = "/tmp/spare-resume";
-const SLOT_MOUNTED: &str = "/tmp/slot-mounted";
+/// Where init and the host signal each other, out of the executor's reach.
+const SIGNALS: &str = "/run/spare";
+const READY: &str = "/run/spare/ready";
+const RESUME: &str = "/run/spare/resume";
+const SLOT_MOUNTED: &str = "/run/spare/slot-mounted";
 const CGROUPS: &str = "/sys/fs/cgroup";
 const VM_CGROUP: &str = "/sys/fs/cgroup/vm";
 const HOST_CGROUP: &str = "/sys/fs/cgroup/vm/host";
@@ -88,6 +90,8 @@ pub fn run() -> Result<()> {
     )?;
     fs::create_dir_all("/tmp/home")?;
     give("/tmp/home", EXECUTOR_UID)?;
+    fs::create_dir_all(SIGNALS)?;
+    fs::set_permissions(SIGNALS, fs::Permissions::from_mode(0o700))?;
     set_mtu("eth0", MTU)?;
     let (output, host) = start_host(&options)?;
     thread::spawn(move || reap(host));
@@ -335,7 +339,7 @@ fn ready_file_changes() -> Result<&'static Inotify> {
     }
     let changes = Inotify::init(InitFlags::IN_CLOEXEC)?;
     changes.add_watch(
-        "/tmp",
+        SIGNALS,
         AddWatchFlags::IN_MOVED_TO | AddWatchFlags::IN_CLOSE_WRITE,
     )?;
     Ok(CHANGES.get_or_init(|| changes))
@@ -715,7 +719,7 @@ fn read_state() -> Option<String> {
         .map(|state| state.trim().to_owned())
 }
 
-/// Only the host may read what goes to it, and the executor writes `/tmp` too.
+/// Only the host may read what goes to it.
 fn hand_to_host(path: &str, contents: &[u8]) -> Result<()> {
     let pending = format!("{path}.pending");
     File::options()
