@@ -83,7 +83,6 @@ jobs:
                   shared-key: rust-tests-ubuntu-24.04
                   save-if: ${{ github.ref == 'refs/heads/main' }}
             - uses: ./.github/actions/setup-test-litestream
-            - run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
             - name: Check formatting
               run: cargo fmt --all -- --check
             - name: Run tests

@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use nix::{
     errno::Errno,
     libc,
-    mount::{MsFlags, mount, umount},
+    mount::{MntFlags, MsFlags, mount, umount, umount2},
     sys::{
         inotify::{AddWatchFlags, InitFlags, Inotify},
         reboot::{RebootMode, reboot},
@@ -52,10 +52,24 @@ const SQLITE_HEAP_LIMIT_MIB: &str = "64";
 const SLOT_DISK: &str = "/dev/vdb";
 const CODE_DISK: &str = "/dev/vdc";
 const SCRATCH_DISK: &str = "/dev/vdd";
-/// Where the code disk holds the project's image, in which the SDK runs the processes an actor
-/// starts.
+/// Where the code disk holds the project's image.
 const IMAGE: &str = "/customer/.environment";
 const ENVIRONMENT: &str = "/run/environment";
+/// The executor's root: the VM's top-level directories until an assignment brings an image, whose
+/// own then replace them.
+const ACTOR_ROOT: &str = "/run/actor";
+/// Bound from the VM into the actor's root and never replaced; the SDK lives in /node_modules.
+const VM_FILESYSTEMS: [&str; 7] = [
+    "/dev",
+    "/proc",
+    "/sys",
+    "/tmp",
+    "/customer",
+    "/scratch",
+    "/node_modules",
+];
+/// Left out of the actor's root.
+const VM_ONLY: [&str; 2] = ["/run", "/slot"];
 const HOST_CID: u32 = 2;
 const INIT_PORT: u32 = 9000;
 const LOG_PORT: u32 = 9001;
@@ -72,6 +86,7 @@ const OPEN_FILES: u64 = 65_536;
 pub fn run() -> Result<()> {
     mount_filesystems()?;
     share_scratch()?;
+    share("/customer")?;
     open_missing_stdio();
     nix::sys::resource::setrlimit(
         nix::sys::resource::Resource::RLIMIT_NOFILE,
@@ -92,6 +107,7 @@ pub fn run() -> Result<()> {
     give("/tmp/home", EXECUTOR_UID)?;
     fs::create_dir_all(SIGNALS)?;
     fs::set_permissions(SIGNALS, fs::Permissions::from_mode(0o700))?;
+    furnish_actor_root()?;
     set_mtu("eth0", MTU)?;
     let (output, host) = start_host(&options)?;
     thread::spawn(move || reap(host));
@@ -199,6 +215,7 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
             SQLITE_HEAP_LIMIT_MIB,
         ),
         ("DURABLE_ACTORS_EXECUTOR_UID", executor_uid.as_str()),
+        ("DURABLE_ACTORS_EXECUTOR_ROOT", ACTOR_ROOT),
         ("DURABLE_ACTORS_EXECUTOR_RUNTIME", "typescript"),
         ("DURABLE_ACTORS_BUN", "/usr/local/bin/bun"),
         (
@@ -458,8 +475,8 @@ fn mount_code() -> Result<()> {
     .context("mount /customer")
 }
 
-/// The scratch disk mounts after the environment may have bound its mount point, so that mount
-/// point propagates later mounts to the environment's copy.
+/// The scratch and code disks mount after the actor's root has bound their mount points, so
+/// those propagate later mounts to its copies.
 fn share_scratch() -> Result<()> {
     mount(
         Some("/scratch"),
@@ -469,14 +486,98 @@ fn share_scratch() -> Result<()> {
         None::<&str>,
     )
     .context("bind /scratch")?;
+    share("/scratch")
+}
+
+fn share(mount_point: &str) -> Result<()> {
     mount(
         None::<&str>,
-        "/scratch",
+        mount_point,
         None::<&str>,
         MsFlags::MS_SHARED,
         None::<&str>,
     )
-    .context("share /scratch")
+    .with_context(|| format!("share {mount_point}"))
+}
+
+/// Built before the executor starts, so the snapshot holds it chrooted here; customer code runs as
+/// a user that cannot leave a chroot.
+fn furnish_actor_root() -> Result<()> {
+    fs::create_dir_all(ACTOR_ROOT)?;
+    for entry in fs::read_dir("/")? {
+        let source = entry?.path();
+        let path = source.to_string_lossy();
+        if !VM_FILESYSTEMS.contains(&path.as_ref()) && !VM_ONLY.contains(&path.as_ref()) {
+            place(&source, &actor_path(&source))?;
+        }
+    }
+    for source in VM_FILESYSTEMS {
+        let source = Path::new(source);
+        let target = actor_path(source);
+        fs::create_dir_all(&target)?;
+        bind(source, &target)?;
+    }
+    Ok(())
+}
+
+/// Already-open files keep the VM's directories they came from, so the executor's loaded runtime
+/// is unaffected.
+fn replace_with_image(image: &Path) -> Result<()> {
+    for entry in fs::read_dir(image)? {
+        let entry = entry?;
+        let path = Path::new("/").join(entry.file_name());
+        if !VM_FILESYSTEMS.contains(&path.to_string_lossy().as_ref()) {
+            let target = actor_path(&path);
+            clear(&target)?;
+            place(&entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn actor_path(path: &Path) -> std::path::PathBuf {
+    Path::new(ACTOR_ROOT).join(path.strip_prefix("/").unwrap_or(path))
+}
+
+/// Directories are bound and symbolic links copied; a link resolves inside the actor's root.
+fn place(source: &Path, target: &Path) -> Result<()> {
+    let kind = fs::symlink_metadata(source)?.file_type();
+    if kind.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(source)?, target)
+            .with_context(|| format!("link {}", target.display()))?;
+    } else if kind.is_dir() {
+        fs::create_dir(target)?;
+        bind(source, target)?;
+    }
+    Ok(())
+}
+
+fn clear(target: &Path) -> Result<()> {
+    match fs::symlink_metadata(target) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(found) if found.is_dir() => {
+            match umount2(target, MntFlags::MNT_DETACH) {
+                Ok(()) | Err(Errno::EINVAL) => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("unmount {}", target.display()));
+                }
+            }
+            Ok(fs::remove_dir(target)?)
+        }
+        Ok(_) => Ok(fs::remove_file(target)?),
+    }
+}
+
+fn bind(source: &Path, target: &Path) -> Result<()> {
+    mount(
+        Some(source),
+        target,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )
+    .with_context(|| format!("bind {} into the actor's root", source.display()))
 }
 
 /// The image is read-only below an overlay in memory, where init writes the files the VM needs.
@@ -496,7 +597,7 @@ fn mount_environment() -> Result<()> {
     )
     .context("mount the environment")?;
     write_environment_files(&root)?;
-    bind_into_environment(&root)
+    replace_with_image(Path::new(&root))
 }
 
 fn write_environment_files(root: &str) -> Result<()> {
@@ -526,23 +627,6 @@ pub(crate) fn passwd_with_executor(passwd: &str) -> String {
         (false, true) => format!("{passwd}{entry}"),
         (false, false) => format!("{passwd}\n{entry}"),
     }
-}
-
-fn bind_into_environment(root: &str) -> Result<()> {
-    for source in ["/dev", "/proc", "/sys", "/tmp", "/scratch", "/customer"] {
-        let target = format!("{root}{source}");
-        fs::create_dir_all(&target)?;
-        let bind = MsFlags::MS_BIND | MsFlags::MS_REC;
-        mount(
-            Some(source),
-            target.as_str(),
-            None::<&str>,
-            bind,
-            None::<&str>,
-        )
-        .with_context(|| format!("bind {source} into the environment"))?;
-    }
-    Ok(())
 }
 
 fn usage() -> Result<Value> {

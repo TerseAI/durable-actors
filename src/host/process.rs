@@ -688,10 +688,33 @@ fn run_as_executor_user(command: &mut Command, socket: &std::path::Path) -> Resu
     let uid: u32 = uid.parse().context("DURABLE_ACTORS_EXECUTOR_UID")?;
     anyhow::ensure!(uid != 0, "the executor cannot run as root");
     std::fs::set_permissions(socket, std::os::unix::fs::PermissionsExt::from_mode(0o666))?;
+    #[cfg(target_os = "linux")]
+    if let Some(root) = std::env::var_os("DURABLE_ACTORS_EXECUTOR_ROOT") {
+        return enter_root(command, root.into(), uid);
+    }
     command.uid(uid).gid(uid);
     #[cfg(target_os = "linux")]
     unsafe {
         command.pre_exec(|| Ok(nix::sys::prctl::set_no_new_privs()?));
+    }
+    Ok(())
+}
+
+/// The child leaves root itself: `chroot` needs the capabilities that leaving root drops, and
+/// `Command` leaves root before its own `pre_exec` runs.
+#[cfg(target_os = "linux")]
+fn enter_root(command: &mut Command, root: std::path::PathBuf, uid: u32) -> Result<()> {
+    use nix::unistd::{Gid, Uid, chdir, chroot, setgid, setgroups, setuid};
+    let directory = std::env::current_dir()?;
+    unsafe {
+        command.pre_exec(move || {
+            chroot(&root)?;
+            chdir(&directory)?;
+            setgroups(&[])?;
+            setgid(Gid::from_raw(uid))?;
+            setuid(Uid::from_raw(uid))?;
+            Ok(nix::sys::prctl::set_no_new_privs()?)
+        });
     }
     Ok(())
 }

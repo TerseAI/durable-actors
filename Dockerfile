@@ -101,7 +101,7 @@ ENV DURABLE_ACTORS_PROCESS_ROLE=control_plane
 FROM typescript AS firecracker-guest
 USER root
 RUN apt-get update -qq \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bubblewrap curl git procps \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl git procps \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir /slot /scratch \
     && useradd --uid 10001 --no-create-home --home-dir /tmp/home executor
