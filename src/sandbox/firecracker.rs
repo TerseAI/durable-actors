@@ -47,7 +47,6 @@ pub(crate) async fn provider(
     connections: super::connections::HostConnections,
 ) -> Result<RemoteSandboxProvider> {
     let fleet = Arc::new(Fleet::new(config, credentials).await?);
-    tokio::spawn(fleet.clone().keep_surveyed());
     RemoteSandboxProvider::new("firecracker", Arc::new(fleet), secrets, connections)
 }
 
@@ -72,9 +71,6 @@ struct FleetView {
 
 const SURVEY_INTERVAL: Duration = Duration::from_secs(1);
 const HOST_LISTING_INTERVAL: Duration = Duration::from_secs(30);
-/// Under sandboxd's 60 s verdict cache, so a create after a quiet spell is not held up by a
-/// TokenReview or a new connection.
-const KEEP_SURVEYED_EVERY: Duration = Duration::from_secs(25);
 
 /// The assignment a create carries, once the control plane has it; `None` if it never will.
 type PendingAssignment = futures_util::future::Shared<BoxFuture<'static, Option<Bytes>>>;
@@ -125,17 +121,6 @@ impl Fleet {
             }
         });
         Ok(fits)
-    }
-
-    async fn keep_surveyed(self: Arc<Self>) {
-        let mut every = tokio::time::interval(KEEP_SURVEYED_EVERY);
-        loop {
-            every.tick().await;
-            let surveyed = self.view.lock().unwrap().surveyed;
-            if let Err(error) = self.refresh(surveyed).await {
-                tracing::warn!(error = %format!("{error:#}"), "Firecracker fleet not surveyed");
-            }
-        }
     }
 
     fn fits(&self, node: Option<&str>, size: Size) -> Vec<String> {
