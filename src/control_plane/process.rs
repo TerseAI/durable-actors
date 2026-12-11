@@ -365,7 +365,8 @@ async fn control_plane_routes(
     )
     .await?;
     // Every replica watches the same pods, so only the pool manager reports their kills.
-    let provider = sandbox_provider(&config.sandbox_provider, connections, None, secrets).await?;
+    let provider =
+        sandbox_provider(&config.sandbox_provider, connections, None, secrets, None).await?;
     let mut provisioner = sandbox_provisioner(
         config.sandbox_provider,
         provider,
@@ -547,6 +548,7 @@ async fn sandbox_provider(
     connections: crate::sandbox::connections::HostConnections,
     kills: Option<KillReporting>,
     secrets: Arc<dyn SecretResolver>,
+    autoscale: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<Arc<dyn crate::sandbox::SandboxProvider>> {
     Ok(Arc::new(match &config.backend {
         SandboxBackend::Gke(gke) => {
@@ -558,6 +560,7 @@ async fn sandbox_provider(
                 sandboxd_credentials(firecracker),
                 secrets,
                 connections,
+                autoscale,
             )
             .await?
         }
@@ -703,15 +706,16 @@ pub async fn serve_pool_manager(
         database.clone(),
     ));
     let kills = kill_reporting(&config, &database).await?;
+    let stop = tokio_util::sync::CancellationToken::new();
     // Only serving replicas assign hosts, so the pool manager resolves no secrets.
     let provider = sandbox_provider(
         &config.sandbox_provider,
         crate::sandbox::connections::HostConnections::new()?,
         kills,
         Arc::new(NoSecrets),
+        Some(stop.clone()),
     )
     .await?;
-    let stop = tokio_util::sync::CancellationToken::new();
     let abandoned_leases = abandoned_leases(&config, &database, &stop).await?;
     // Serving replicas claim sandboxes; the pool manager only fills and trims the pool.
     let pool = crate::sandbox::pool::SparePool::with_runtime_images(
@@ -741,13 +745,6 @@ pub async fn serve_pool_manager(
         .await
         .context("bind durable-actors pool manager")?;
     let housekeeping = tokio::spawn(pool.run(registry, stop.clone()));
-    if let SandboxBackend::Firecracker(firecracker) = &config.sandbox_provider.backend {
-        tokio::spawn(crate::sandbox::firecracker::capacity::run(
-            firecracker.clone(),
-            sandboxd_credentials(firecracker),
-            stop.clone(),
-        ));
-    }
     let sweep = history_sweep(&config.storage, &database, stop.clone())?;
     info!(bind = %config.bind, "durable-actors pool manager is ready");
     axum::serve(listener, routes)

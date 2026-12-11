@@ -45,8 +45,13 @@ pub(crate) async fn provider(
     credentials: Arc<dyn Credentials>,
     secrets: Arc<dyn SecretResolver>,
     connections: super::connections::HostConnections,
+    autoscale: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<RemoteSandboxProvider> {
+    let capacity = config.capacity.clone();
     let fleet = Arc::new(Fleet::new(config, credentials).await?);
+    if let (Some(capacity), Some(stop)) = (capacity, autoscale) {
+        tokio::spawn(capacity::run(fleet.clone(), capacity, stop));
+    }
     RemoteSandboxProvider::new("firecracker", Arc::new(fleet), secrets, connections)
 }
 
