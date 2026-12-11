@@ -54,6 +54,7 @@ async fn a_published_size_is_fetched_by_another_node() -> Result<()> {
     snapshot(&root.path().join("node-a"))?;
     store.publish(size, root.path().join("node-a")).await?;
     assert!(store.fetch(size, &fetched, 0o400).await?);
+    assert_eq!(store.sizes().await?, vec![size]);
     assert_eq!(std::fs::read(fetched.join("vmstate"))?, b"vmstate");
     assert!(
         !SnapshotStore::new(bucket, "next")

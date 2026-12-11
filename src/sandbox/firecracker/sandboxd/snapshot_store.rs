@@ -47,6 +47,18 @@ impl SnapshotStore {
         }
     }
 
+    /// The sizes some node of this release already published.
+    pub async fn sizes(&self) -> Result<Vec<VmSize>> {
+        Ok(self
+            .bucket
+            .list(&self.prefix)
+            .await?
+            .iter()
+            .filter_map(|key| key.strip_prefix(&self.prefix)?.strip_suffix(".zst"))
+            .filter_map(VmSize::from_key)
+            .collect())
+    }
+
     /// Returns whether the bucket had the size, now unpacked into `directory`.
     pub async fn fetch(&self, size: VmSize, directory: &Path, memory_mode: u32) -> Result<bool> {
         let packed = directory.with_extension("zst");

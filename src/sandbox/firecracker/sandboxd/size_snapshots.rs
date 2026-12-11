@@ -105,6 +105,18 @@ impl SizeSnapshots {
         Ok(SizeSnapshot::at(directory))
     }
 
+    /// The sizes other nodes of this release built, so this node fetches them before it is ready.
+    pub async fn shared(&self) -> Vec<VmSize> {
+        let Some(store) = &self.store else {
+            return Vec::new();
+        };
+        store.sizes().await.unwrap_or_else(|error| {
+            tracing::warn!(event = "firecracker_size_snapshots_not_listed",
+                error = %format!("{error:#}"), "sizes left to their first VMs");
+            Vec::new()
+        })
+    }
+
     /// Shares the hot pages a restore of `size` recorded, so other nodes skip recording them.
     pub async fn share_hot(
         self: Arc<Self>,

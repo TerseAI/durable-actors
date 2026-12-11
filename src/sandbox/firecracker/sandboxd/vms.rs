@@ -174,9 +174,18 @@ impl Vms {
         ));
         tokio::spawn(self.disks.clone().refill());
         tokio::spawn(self.scratch.clone().refill());
-        self.size_snapshots
-            .get(&self.config, self.size(&self.config.default_resources))
-            .await?;
+        let default = self.size(&self.config.default_resources);
+        let shared = self.size_snapshots.shared().await;
+        let (default, _) = tokio::join!(
+            self.size_snapshots.get(&self.config, default),
+            futures_util::future::join_all(
+                shared
+                    .into_iter()
+                    .filter(|size| *size != default)
+                    .map(|size| self.prepare_size(size))
+            ),
+        );
+        default?;
         Ok(())
     }
 
