@@ -133,7 +133,7 @@ function registerActorClass<Instance extends AnyActor>(
         return existing
     }
 
-    const definition = { ...describeActorClass(actorClass), state }
+    const definition = { ...describeActorClass(actorClass, state.methods), state }
     actorDefinitions.set(actorName, definition)
     return definition
 }
@@ -152,7 +152,8 @@ function getActorReference<TActorClass extends ActorClass>(
 
 function referenceClass(actorClass: ActorClass): ActorReferenceClass {
     if (Object.hasOwn(actorClass, referenceClassKey)) return Reflect.get(actorClass, referenceClassKey)
-    const definition = describeActorClass(actorClass)
+    const registered = actorDefinitions.get(actorClass.name)
+    const definition = registered?.actorClass === actorClass ? registered : describeActorClass(actorClass)
 
     class ActorReference extends Actor {
         constructor(actorId: string) {
@@ -206,23 +207,24 @@ function actorIdOf(instance: object): string {
     return context.actorId
 }
 
-function describeActorClass(actorClass: ActorClass): ActorClassDescription {
+function describeActorClass(actorClass: ActorClass, rpcMethods?: readonly string[]): ActorClassDescription {
     const actorName = actorClassName(actorClass)
     validateActorClass(actorClass, actorName)
     return {
         actorName: validateActorComponent("actor name", actorName),
         actorClass,
         schemas: actorClass.schemas ?? {},
-        methods: new Set(discoverMethods(actorClass, actorName))
+        methods: new Set(discoverMethods(actorClass, actorName, rpcMethods))
     }
 }
 
-function discoverMethods(actorClass: ActorClass, actorName: string): string[] {
+function discoverMethods(actorClass: ActorClass, actorName: string, rpcMethods?: readonly string[]): string[] {
     if (Object.getOwnPropertySymbols(actorClass.prototype).length > 0)
         throw new ActorDefinitionError(`actor class ${actorName} cannot define symbol methods`)
 
     return Object.entries(Object.getOwnPropertyDescriptors(actorClass.prototype)).flatMap(([name, descriptor]) => {
         if (name === "constructor") return []
+        if (rpcMethods !== undefined && !rpcMethods.includes(name) && !lifecycleMethods.has(name)) return []
         if (descriptor.get !== undefined || descriptor.set !== undefined)
             throw new ActorDefinitionError(`actor class ${actorName} cannot define accessor ${name}`)
         if (typeof descriptor.value !== "function") return []
