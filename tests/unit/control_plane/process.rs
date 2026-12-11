@@ -793,6 +793,27 @@ fn compiled_artifacts_select_their_language_image() -> Result<()> {
 }
 
 #[test]
+fn firecracker_rejects_python_artifacts() -> Result<()> {
+    let mut values = process_environment();
+    values.insert("DURABLE_ACTORS_SANDBOX_PROVIDER", "firecracker");
+    values.insert("DURABLE_ACTORS_FIRECRACKER_NAMESPACE", "terse-firecracker");
+    values.insert(
+        "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_SELECTOR",
+        "app=sandboxd",
+    );
+    values.insert("DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN_FILE", "/token");
+    values.remove("DURABLE_ACTORS_PYTHON_IMAGE");
+    let config = ControlPlaneProcessConfig::from_lookup(|name| {
+        values.get(name).map(|value| (*value).into())
+    })?;
+    let images = &config.sandbox_provider.runtime_images;
+    assert!(images.for_entrypoint("actors.mjs").is_ok());
+    let error = images.for_entrypoint("actors.pyz").unwrap_err();
+    assert!(format!("{error:#}").contains("Python actors are not supported"));
+    Ok(())
+}
+
+#[test]
 fn replicas_share_caches_through_redis_when_configured() -> Result<()> {
     let mut values = process_environment();
     let parse = |values: &HashMap<&str, &str>| {

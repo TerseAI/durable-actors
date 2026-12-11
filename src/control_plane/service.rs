@@ -1529,13 +1529,15 @@ impl HostProvisioner for SandboxHostProvisioner {
             .as_ref()
             .context("hosted deployments require artifact storage access")?
             .validate_code(&manifest)?;
+        let platform_image = self
+            .runtime_images
+            .as_ref()
+            .map(|images| images.for_entrypoint(manifest.entrypoint()?))
+            .transpose()?;
         let mut prepared = source.clone();
         if source.image_policy == super::admin::ImagePolicy::Platform {
-            prepared.image_ref = self
-                .runtime_images
-                .as_ref()
+            prepared.image_ref = platform_image
                 .context("hosted deployments require runtime images")?
-                .for_entrypoint(manifest.entrypoint()?)?
                 .into();
         } else {
             crate::sandbox::gke::validate_image(&source.image_ref)?;

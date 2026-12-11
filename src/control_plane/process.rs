@@ -120,7 +120,8 @@ pub enum AnalyticsBackend {
 #[derive(Clone)]
 pub struct RuntimeImages {
     pub typescript: String,
-    pub python: String,
+    /// `None` on Firecracker, which runs TypeScript actors only.
+    pub python: Option<String>,
 }
 
 impl RuntimeImages {
@@ -143,7 +144,10 @@ impl RuntimeImages {
         Ok(
             match crate::bundle::ActorRuntime::from_entrypoint(entrypoint)? {
                 crate::bundle::ActorRuntime::Typescript => &self.typescript,
-                crate::bundle::ActorRuntime::Python => &self.python,
+                crate::bundle::ActorRuntime::Python => self
+                    .python
+                    .as_deref()
+                    .context("Python actors are not supported on Firecracker")?,
             },
         )
     }
@@ -562,7 +566,11 @@ async fn sandbox_provider(
                 modal.clone(),
                 &[
                     &config.runtime_images.typescript,
-                    &config.runtime_images.python,
+                    config
+                        .runtime_images
+                        .python
+                        .as_deref()
+                        .context("Modal requires DURABLE_ACTORS_PYTHON_IMAGE")?,
                 ],
                 secrets,
                 connections,
@@ -1240,7 +1248,9 @@ fn sandbox_provider_config(
     Ok(SandboxProviderConfig {
         runtime_images: RuntimeImages {
             typescript: runtime_image(get, "DURABLE_ACTORS_TYPESCRIPT_IMAGE")?,
-            python: runtime_image(get, "DURABLE_ACTORS_PYTHON_IMAGE")?,
+            python: (!matches!(backend, SandboxBackend::Firecracker(_)))
+                .then(|| runtime_image(get, "DURABLE_ACTORS_PYTHON_IMAGE"))
+                .transpose()?,
         },
         pool: crate::sandbox::pool::PoolConfig {
             control_plane_url: Some(control_plane_url.clone()),

@@ -45,7 +45,7 @@ async fn platform_spares_follow_current_images_while_custom_spares_remain_pinned
             config(1),
             Some(RuntimeImages {
                 typescript: "im-b".into(),
-                python: "im-python".into(),
+                python: Some("im-python".into()),
             }),
             Arc::new(crate::platform_events::NoPlatformEvents),
             None,

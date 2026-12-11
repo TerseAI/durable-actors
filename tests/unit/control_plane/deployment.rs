@@ -43,7 +43,7 @@ async fn persisted_deployments_cold_start_on_the_current_runtime_without_redeplo
             super::tests::test_issuer()?,
             Some(super::super::process::RuntimeImages {
                 typescript: current.clone(),
-                python: "unused".into(),
+                python: Some("unused".into()),
             }),
         );
         let actor = ActorKey {
@@ -443,7 +443,7 @@ fn fixture_with_idle_timeout(
             issuer.clone(),
             Some(super::super::process::RuntimeImages {
                 typescript: "im-runtime".into(),
-                python: "im-python".into(),
+                python: Some("im-python".into()),
             }),
         )
         .with_runtime_access(Arc::new(crate::bucket::access::RuntimeAccess::new(
