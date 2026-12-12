@@ -11,6 +11,10 @@ const MIN_LOG_BYTES: u64 = 1024 * 1024;
 const MIN_LOG_VERSIONS: u64 = 256;
 const MAX_LOG_VERSIONS: u64 = 4096;
 const BASE_BYTES_PER_LOG_VERSION: u64 = 512 * 1024;
+// A session that never sleeps writes no base at sleep, and a restore's memory grows with every
+// version it replays, so past these a base is due while the session runs.
+const SESSION_LOG_BYTES: u64 = 256 * 1024 * 1024;
+const SESSION_LOG_VERSIONS: u64 = 16_384;
 
 /// Versions logged after a base before the next is due: 256 up to 128 MiB, 4096 from 2 GiB.
 pub(super) fn max_log_versions(base_bytes: u64) -> u64 {
@@ -453,6 +457,32 @@ impl Progress {
 
     pub fn logged(&mut self, bytes: u64) {
         self.log_bytes += bytes;
+    }
+
+    pub fn logged_bytes(&self) -> u64 {
+        self.log_bytes
+    }
+
+    /// Whether the history since the newest base has outgrown what a restore should replay, so a
+    /// base is due before the session ends.
+    pub fn session_base_due(&self, version: u64) -> bool {
+        let log_bytes = self.previous_bytes.saturating_add(self.log_bytes);
+        version > self.completed
+            && (log_bytes >= self.base_bytes.max(SESSION_LOG_BYTES)
+                || version - self.completed >= SESSION_LOG_VERSIONS)
+    }
+
+    /// Counts the history from `base`, taken of this session's database once `logged` bytes had
+    /// been logged.
+    pub fn based_in_session(&mut self, base: BaseName, logged: u64) {
+        if base.version <= self.completed {
+            return;
+        }
+        self.based = true;
+        self.completed = base.version;
+        self.base_bytes = base.bytes;
+        self.previous_bytes = 0;
+        self.log_bytes = self.log_bytes.saturating_sub(logged);
     }
 
     /// The progress to seal at `version`, and whether a base of it is due: when none exists yet,

@@ -38,6 +38,14 @@ pub(super) struct DatabaseSession {
     cached_state: Option<ResidentDatabase>,
     prepared_activation: Option<ActorActivation>,
     activation: Option<ActorActivation>,
+    session_base: Option<SessionBase>,
+}
+
+/// A base taken while the session runs. Its copy reads the database file, so parking waits for
+/// `copied`.
+struct SessionBase {
+    copied: tokio::sync::watch::Receiver<bool>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl DatabaseSession {
@@ -58,6 +66,7 @@ impl DatabaseSession {
             cached_state: None,
             prepared_activation: None,
             activation: None,
+            session_base: None,
         }
     }
     pub(super) fn state_version(&self) -> Option<u64> {
@@ -333,6 +342,8 @@ impl DatabaseSession {
         let version = cached.state_version;
         if publication.is_err() {
             self.activation = None;
+        } else {
+            self.start_session_base(&cached).await;
         }
         self.cached_state = if publication.is_err() && cached.pending.is_none() {
             None
@@ -374,10 +385,94 @@ impl DatabaseSession {
             position == synced,
             "database has changes its history lacks; leaving it to kubelet"
         );
+        if let Some(base) = &mut self.session_base {
+            let _ = base.copied.wait_for(|copied| *copied).await;
+        }
         sqlite.close().await?;
         slot.park_slot(&snapshot, synced, self.storage.base_due())
             .await
             .map(Some)
+    }
+
+    /// Takes a base of the database at its published head once the history since the newest base
+    /// has grown too long, so a session that never sleeps leaves little for a restore to replay.
+    async fn start_session_base(&mut self, cached: &ResidentDatabase) {
+        if self
+            .session_base
+            .as_ref()
+            .is_some_and(|base| !base.task.is_finished())
+            || !cached.sqlite.in_slot()
+        {
+            return;
+        }
+        let Some(snapshot) = cached.published_snapshot().cloned() else {
+            return;
+        };
+        let Some(mark) = self.storage.session_base_due().await else {
+            return;
+        };
+        if mark.version != snapshot.state_version {
+            return;
+        }
+        let path = cached.sqlite.path();
+        let Some(directory) = path.parent().and_then(Path::parent).map(Path::to_owned) else {
+            return;
+        };
+        let reader = async {
+            // Like parking: a write the commit hook missed would put the base off its history.
+            let position = self.replication.sync(&path).await?;
+            ensure!(
+                position == cached.synced,
+                "database has changes its history lacks"
+            );
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || crate::litestream::storage::read_at_head(&path))
+                .await?
+        };
+        let reader = match reader.await {
+            Ok(reader) => reader,
+            Err(error) => {
+                warn!(event = "sqlite_session_base_failed", error = %format!("{error:#}"));
+                return;
+            }
+        };
+        let (copied, copying) = tokio::sync::watch::channel(false);
+        let storage = self.storage.clone();
+        let txid = cached.synced;
+        let task = tokio::spawn(async move {
+            let started = Instant::now();
+            let copy = tokio::task::spawn_blocking(move || {
+                crate::litestream::storage::copy_database(reader, &directory)
+            })
+            .await;
+            copied.send_replace(true);
+            let copy_ms = elapsed_ms(started);
+            let uploaded = match copy {
+                Ok(Ok(copy)) => {
+                    storage
+                        .upload_session_base(mark, &snapshot, txid, &copy)
+                        .await
+                }
+                Ok(Err(error)) => Err(error),
+                Err(error) => Err(error.into()),
+            };
+            match uploaded {
+                Ok(bytes) => info!(
+                    event = "sqlite_session_base_uploaded",
+                    state_version = mark.version,
+                    txid,
+                    bytes,
+                    copy_ms,
+                    duration_ms = elapsed_ms(started)
+                ),
+                Err(error) => warn!(event = "sqlite_session_base_failed",
+                    state_version = mark.version, error = %format!("{error:#}")),
+            }
+        });
+        self.session_base = Some(SessionBase {
+            copied: copying,
+            task,
+        });
     }
 
     pub(super) fn reset(&mut self) {

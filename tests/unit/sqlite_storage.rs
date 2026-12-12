@@ -223,3 +223,50 @@ async fn a_reopened_file_gets_no_checkpoint_until_its_copy_is_done() -> Result<(
     assert_ne!(std::fs::read(&path)?, parked);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_copy_held_at_one_commit_takes_the_later_history_by_page() -> Result<()> {
+    let replication = Arc::new(Litestream::default());
+    let mut capture =
+        SqliteCapture::new(CaptureDirectory::temporary()?, replication.clone(), None).await?;
+    let db = rusqlite::Connection::open(capture.path())?;
+    db.execute_batch(
+        "CREATE TABLE entries(id INTEGER PRIMARY KEY, body BLOB);
+        INSERT INTO entries(body) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT randomblob(3000) FROM n;
+        DELETE FROM entries WHERE id % 5 = 0;",
+    )?;
+    let held_at = replication.sync(&capture.path()).await?;
+    capture.capture(held_at).await?;
+    let reader = read_at_head(&capture.path())?;
+    db.execute_batch(
+        "UPDATE entries SET body = randomblob(3000) WHERE id % 3 = 0;
+        INSERT INTO entries(body) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) SELECT randomblob(5000) FROM n;
+        DELETE FROM entries WHERE id % 7 = 0;",
+    )?;
+    let head = replication.sync(&capture.path()).await?;
+    let directory = tempfile::tempdir()?;
+    let copy = copy_database(reader, directory.path())?;
+    let at_hold = rusqlite::Connection::open(&copy)?;
+    assert_eq!(
+        at_hold.query_row("SELECT count(*) FROM entries", [], |r| r.get::<_, i64>(0))?,
+        160
+    );
+    drop(at_hold);
+
+    let later = capture.capture(head).await?;
+    super::super::apply::apply(&copy, Some(held_at), later, head)?;
+    let restored = rusqlite::Connection::open(&copy)?;
+    let digest = |db: &rusqlite::Connection| {
+        db.query_row(
+            "SELECT count(*), sum(length(body)), group_concat(hex(substr(body, 1, 8))) FROM entries",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+        )
+    };
+    assert_eq!(digest(&restored)?, digest(&db)?);
+    assert_eq!(
+        restored.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?,
+        "ok"
+    );
+    Ok(())
+}

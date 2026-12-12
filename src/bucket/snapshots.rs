@@ -180,6 +180,22 @@ pub(crate) trait SnapshotStore: Send + Sync {
     ) -> Result<()> {
         Ok(())
     }
+    /// Where this session's history stands, once it has grown past what a restore should replay
+    /// since the newest base.
+    async fn session_base_due(&self) -> Option<recovery::BaseMark> {
+        None
+    }
+    /// Uploads `file`, the database at `snapshot` and `txid`, as a base, and counts this session's
+    /// history from it.
+    async fn upload_session_base(
+        &self,
+        _mark: recovery::BaseMark,
+        _snapshot: &crate::storage::SnapshotRef,
+        _txid: u64,
+        _file: &std::path::Path,
+    ) -> Result<u64> {
+        anyhow::bail!("this store keeps no bases")
+    }
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
     async fn latest(&self, prefix: &str) -> Result<Option<(String, Payload)>>;
     async fn put(&self, object: &str, bytes: Payload) -> Result<()>;

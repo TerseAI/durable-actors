@@ -214,6 +214,34 @@ impl SnapshotStore for RapidSnapshots {
         }
         Ok(())
     }
+    async fn session_base_due(&self) -> Option<super::recovery::BaseMark> {
+        self.session.lock().await.as_ref()?.session_base_due()
+    }
+    async fn upload_session_base(
+        &self,
+        mark: super::recovery::BaseMark,
+        snapshot: &SnapshotRef,
+        txid: u64,
+        file: &std::path::Path,
+    ) -> Result<u64> {
+        let (owner_epoch, version) =
+            crate::storage::snapshot_position(&snapshot.object).context("invalid snapshot name")?;
+        ensure!(
+            version == mark.version,
+            "base snapshot differs from its mark"
+        );
+        let bytes = base::upload_file(self.storage.archive.as_ref(), snapshot, txid, file).await?;
+        let name = base::BaseName {
+            owner_epoch,
+            version,
+            txid,
+            bytes,
+        };
+        if let Some(session) = self.session.lock().await.as_mut() {
+            session.based_in_session(mark, name);
+        }
+        Ok(bytes)
+    }
     async fn put(&self, object: &str, bytes: Payload) -> Result<()> {
         let mut session = self.session.lock().await;
         session

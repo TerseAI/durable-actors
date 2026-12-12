@@ -58,6 +58,20 @@ pub(crate) trait ActorStorage: Send + Sync {
     fn base_due(&self) -> bool {
         false
     }
+    /// Where the session's history stands, once a base of its database is due before it ends.
+    async fn session_base_due(&self) -> Option<crate::bucket::BaseMark> {
+        None
+    }
+    /// Uploads `file`, the database at `snapshot` and `txid`, as a base; returns its size.
+    async fn upload_session_base(
+        &self,
+        _mark: crate::bucket::BaseMark,
+        _snapshot: &crate::storage::SnapshotRef,
+        _txid: u64,
+        _file: &std::path::Path,
+    ) -> Result<u64> {
+        anyhow::bail!("this storage keeps no bases")
+    }
     /// What the node file service needs to restore this actor's database, for a store whose
     /// databases the node restores.
     fn slot_storage(&self) -> Option<crate::node_cache::SlotStorage> {

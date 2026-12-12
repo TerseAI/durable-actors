@@ -960,3 +960,64 @@ fn a_base_is_due_when_none_exists_or_the_changes_outgrow_the_newest() {
     );
     assert!(!newer.base_due);
 }
+
+#[test]
+fn a_session_that_never_sleeps_needs_a_base_once_its_history_is_long() {
+    use super::super::{base::BaseName, checkpoint::Progress};
+    let mut progress = Progress::resume(CheckpointProgress::default(), 0);
+    progress.logged(255 << 20);
+    assert!(!progress.session_base_due(16_383));
+    assert!(progress.session_base_due(16_384));
+    progress.logged(1 << 20);
+    assert!(progress.session_base_due(10));
+
+    progress.based_in_session(
+        BaseName {
+            owner_epoch: 1,
+            version: 10,
+            txid: 10,
+            bytes: 4 << 20,
+        },
+        200 << 20,
+    );
+    assert_eq!(progress.logged_bytes(), 56 << 20);
+    assert!(!progress.session_base_due(10 + 16_383));
+    assert!(progress.session_base_due(10 + 16_384));
+}
+
+#[tokio::test]
+async fn a_base_uploaded_mid_session_is_where_restores_and_the_seal_start() -> Result<()> {
+    use crate::litestream::DatabaseRestore;
+    let f = Fixture::new()?;
+    let writer = f.store()?;
+    let (replication, history) = write_history(&f, &writer, 12, None).await?;
+    let restored = restore_version(&writer, &f, &history, 12).await?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("copy.sqlite");
+    replication
+        .restore(restored.sqlite.files.clone(), &path, restored.sqlite.txid)
+        .await?;
+
+    let head = f.stream.snapshot(&history[11])?;
+    let mark = crate::bucket::BaseMark {
+        version: 12,
+        logged: 0,
+    };
+    let bytes = writer
+        .upload_session_base(mark, &head, restored.sqlite.txid, &path)
+        .await?;
+    assert_eq!(bytes, std::fs::metadata(&path)?.len());
+
+    let (reader, _) = controlled(&f, 16 * 1024 * 1024, 10_000)?;
+    let from_base = restore_version(&reader, &f, &history, 12).await?;
+    assert_eq!(
+        from_base.base.as_ref().map(|base| base.name.version),
+        Some(12)
+    );
+    assert!(from_base.sqlite.files.is_empty());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let sealed = writer.finish(&f.stream, deadline).await?.unwrap();
+    assert_eq!(sealed.version, 12);
+    assert!(!sealed.base_due);
+    Ok(())
+}

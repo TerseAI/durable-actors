@@ -16,7 +16,7 @@ pub(crate) use rapid::base::{
 };
 pub use rapid::sweep::SweepConfig;
 pub(crate) use rapid::sweep::serve as serve_history_sweeper;
-pub(crate) use recovery::RestoredSqlite;
+pub(crate) use recovery::{BaseMark, RestoredSqlite};
 pub use snapshots::{ArchiveBatchConfig, RapidBucket, RapidPlacement, SnapshotStoreConfig};
 pub(crate) use snapshots::{Bases, BucketSnapshots, SnapshotStore};
 mod runtime;
