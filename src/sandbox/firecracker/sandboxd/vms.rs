@@ -166,7 +166,7 @@ impl Vms {
         })
     }
 
-    pub async fn prepare(&self) -> Result<()> {
+    pub async fn prepare(self: &Arc<Self>) -> Result<()> {
         tokio::fs::create_dir_all(self.config.parked()).await?;
         self.code.prepare(&self.config).await?;
         tokio::spawn(super::jail::create_cell_cgroups(
@@ -174,19 +174,18 @@ impl Vms {
         ));
         tokio::spawn(self.disks.clone().refill());
         tokio::spawn(self.scratch.clone().refill());
-        let default = self.size(&self.config.default_resources);
-        let shared = self.size_snapshots.shared().await;
-        let (default, _) = tokio::join!(
-            self.size_snapshots.get(&self.config, default),
-            futures_util::future::join_all(
-                shared
-                    .into_iter()
-                    .filter(|size| *size != default)
-                    .map(|size| self.prepare_size(size))
-            ),
-        );
-        default?;
+        tokio::spawn(self.clone().pull_sizes());
         Ok(())
+    }
+
+    /// Pulls the default size and every size other nodes of this release shared.
+    async fn pull_sizes(self: Arc<Self>) {
+        let mut sizes = self.size_snapshots.shared().await;
+        let default = self.size(&self.config.default_resources);
+        if !sizes.contains(&default) {
+            sizes.push(default);
+        }
+        futures_util::future::join_all(sizes.into_iter().map(|size| self.prepare_size(size))).await;
     }
 
     pub fn prepare_sizes(self: &Arc<Self>, resources: Vec<ResourceLimits>) {

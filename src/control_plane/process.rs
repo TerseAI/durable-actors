@@ -548,7 +548,7 @@ async fn sandbox_provider(
     connections: crate::sandbox::connections::HostConnections,
     kills: Option<KillReporting>,
     secrets: Arc<dyn SecretResolver>,
-    manager: Option<crate::sandbox::firecracker::FleetManager>,
+    autoscale: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<Arc<dyn crate::sandbox::SandboxProvider>> {
     Ok(Arc::new(match &config.backend {
         SandboxBackend::Gke(gke) => {
@@ -560,7 +560,7 @@ async fn sandbox_provider(
                 sandboxd_credentials(firecracker),
                 secrets,
                 connections,
-                manager,
+                autoscale,
             )
             .await?
         }
@@ -713,11 +713,7 @@ pub async fn serve_pool_manager(
         crate::sandbox::connections::HostConnections::new()?,
         kills,
         Arc::new(NoSecrets),
-        Some(crate::sandbox::firecracker::FleetManager {
-            stop: stop.clone(),
-            registry: registry.clone(),
-            defaults: config.sandbox_provider.default_resources.clone(),
-        }),
+        Some(stop.clone()),
     )
     .await?;
     let abandoned_leases = abandoned_leases(&config, &database, &stop).await?;

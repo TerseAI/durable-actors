@@ -105,7 +105,7 @@ impl SizeSnapshots {
         Ok(SizeSnapshot::at(directory))
     }
 
-    /// The sizes other nodes of this release built, so this node fetches them before it is ready.
+    /// The sizes other nodes of this release built.
     pub async fn shared(&self) -> Vec<VmSize> {
         let Some(store) = &self.store else {
             return Vec::new();
