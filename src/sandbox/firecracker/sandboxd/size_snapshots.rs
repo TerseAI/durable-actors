@@ -397,7 +397,7 @@ async fn configure(jail: &Jail, size: VmSize, huge_pages: bool, boot_args: &str)
                 "host_dev_name": "tap0",
                 "guest_mac": "06:00:ac:10:00:02",
                 "rx_rate_limiter": {
-                    "bandwidth": {"size": 128 * MIB, "one_time_burst": 4096 * MIB, "refill_time": 1000},
+                    "bandwidth": {"size": 512 * MIB, "one_time_burst": 4096 * MIB, "refill_time": 1000},
                 },
                 "tx_rate_limiter": {
                     "bandwidth": {"size": 64 * MIB, "one_time_burst": 256 * MIB, "refill_time": 1000},
@@ -424,7 +424,7 @@ fn disk_drive(id: &str, path: &str) -> Value {
         "is_root_device": false,
         "is_read_only": false,
         "rate_limiter": {
-            "bandwidth": {"size": 128 * MIB, "one_time_burst": 4096 * MIB, "refill_time": 1000},
+            "bandwidth": {"size": 256 * MIB, "one_time_burst": 4096 * MIB, "refill_time": 1000},
             "ops": {"size": 32_000, "one_time_burst": 1_000_000, "refill_time": 1000},
         },
     })
