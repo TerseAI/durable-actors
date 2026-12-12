@@ -14,6 +14,7 @@ fn snapshot(directory: &Path) -> Result<()> {
     memory.set_len(MEMORY)?;
     memory.write_all_at(b"kernel", 0)?;
     memory.write_all_at(b"heap", 40 << 20)?;
+    memory.write_all_at(&[7; 3 << 20], 50 << 20)?;
     Ok(())
 }
 
@@ -30,10 +31,12 @@ fn unpacked_memory_matches_and_stays_sparse() -> Result<()> {
     assert_eq!(memory, std::fs::read(root.path().join("built/memory"))?);
     let metadata = std::fs::metadata(unpacked.join("memory"))?;
     assert_eq!(metadata.len(), MEMORY);
+    let built = std::fs::metadata(root.path().join("built/memory"))?;
     assert!(
-        metadata.blocks() * 512 < 1 << 20,
-        "{} blocks",
-        metadata.blocks()
+        metadata.blocks() <= built.blocks() && metadata.blocks() * 512 < MEMORY / 2,
+        "{} blocks, built {}",
+        metadata.blocks(),
+        built.blocks()
     );
     assert_eq!(metadata.mode() & 0o777, 0o444);
     Ok(())

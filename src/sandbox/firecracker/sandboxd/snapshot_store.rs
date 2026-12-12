@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::digest::{Context as Hash, SHA256};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
@@ -21,6 +21,7 @@ use crate::{
 
 const BLOCK: usize = 4096;
 const MAX_VMSTATE: u64 = 64 << 20;
+const MAX_EXTENT: usize = 1 << 20;
 
 #[derive(Clone)]
 pub(super) struct SnapshotStore {
@@ -101,7 +102,7 @@ impl SnapshotStore {
     }
 
     fn key(&self, size: VmSize) -> String {
-        format!("{}{}.zst", self.prefix, size.key())
+        format!("{}{}.v2.zst", self.prefix, size.key())
     }
 
     /// Named by the local file, whose name changes when what a restore records changes.
@@ -139,15 +140,52 @@ fn cpu_model() -> Result<String> {
         .context("no CPU model in /proc/cpuinfo")
 }
 
-/// The vmstate's length, the vmstate, then the memory, in one zstd stream: one object, so
-/// concurrent builders never publish halves of different snapshots.
+/// The vmstate's length, the vmstate, the memory's length, then each run of non-zero memory as
+/// offset, length and bytes, in one zstd stream: one object, so concurrent builders never publish
+/// halves of different snapshots, and unpacking touches only the memory the guest wrote.
 pub(super) fn pack(directory: &Path) -> Result<Vec<u8>> {
     let vmstate = std::fs::read(directory.join("vmstate"))?;
+    let mut memory = File::open(directory.join("memory"))?;
     let mut encoder = zstd::Encoder::new(Vec::new(), 3)?;
     encoder.write_all(&(vmstate.len() as u64).to_le_bytes())?;
     encoder.write_all(&vmstate)?;
-    std::io::copy(&mut File::open(directory.join("memory"))?, &mut encoder)?;
+    encoder.write_all(&memory.metadata()?.len().to_le_bytes())?;
+    write_extents(&mut memory, &mut encoder)?;
     Ok(encoder.finish()?)
+}
+
+fn write_extents(memory: &mut File, packed: &mut impl Write) -> Result<()> {
+    let mut buffer = vec![0; MAX_EXTENT];
+    let (mut extent, mut start, mut offset) = (Vec::with_capacity(MAX_EXTENT), 0, 0);
+    loop {
+        let filled = fill(memory, &mut buffer)?;
+        if filled == 0 {
+            return write_extent(packed, start, &extent);
+        }
+        for block in buffer[..filled].chunks(BLOCK) {
+            let written = block.iter().any(|byte| *byte != 0);
+            if !written || extent.len() == MAX_EXTENT {
+                write_extent(packed, start, &extent)?;
+                extent.clear();
+            }
+            if written {
+                if extent.is_empty() {
+                    start = offset;
+                }
+                extent.extend_from_slice(block);
+            }
+            offset += block.len() as u64;
+        }
+    }
+}
+
+fn write_extent(packed: &mut impl Write, offset: u64, extent: &[u8]) -> Result<()> {
+    if !extent.is_empty() {
+        packed.write_all(&offset.to_le_bytes())?;
+        packed.write_all(&(extent.len() as u64).to_le_bytes())?;
+        packed.write_all(extent)?;
+    }
+    Ok(())
 }
 
 /// Guest memory is mostly zeros, which stay holes instead of gigabytes of writes.
@@ -157,9 +195,7 @@ pub(super) fn unpack(packed: impl Read, directory: &Path, memory_mode: u32) -> R
     }
     std::fs::create_dir_all(directory)?;
     let mut decoder = zstd::Decoder::new(packed)?;
-    let mut length = [0; 8];
-    decoder.read_exact(&mut length)?;
-    let length = u64::from_le_bytes(length);
+    let length = read_u64(&mut decoder)?;
     ensure!(
         length <= MAX_VMSTATE,
         "size snapshot vmstate is {length} bytes"
@@ -171,29 +207,38 @@ pub(super) fn unpack(packed: impl Read, directory: &Path, memory_mode: u32) -> R
     std::fs::set_permissions(vmstate_path, Permissions::from_mode(0o444))?;
     let memory_path = directory.join("memory");
     let memory = File::create_new(&memory_path)?;
-    memory.set_len(write_sparse(&mut decoder, &memory)?)?;
+    let size = read_u64(&mut decoder)?;
+    read_extents(&mut decoder, &memory, size)?;
+    memory.set_len(size)?;
     memory.sync_all()?;
     std::fs::set_permissions(memory_path, Permissions::from_mode(memory_mode))?;
     Ok(())
 }
 
-fn write_sparse(source: &mut impl Read, file: &File) -> Result<u64> {
-    let mut buffer = vec![0; 1 << 20];
-    let mut offset = 0;
+fn read_extents(packed: &mut impl Read, memory: &File, size: u64) -> Result<()> {
+    let mut buffer = vec![0; MAX_EXTENT];
     loop {
-        let filled = fill(source, &mut buffer)?;
-        if filled == 0 {
-            return Ok(offset);
+        let mut header = [0; 16];
+        match fill(packed, &mut header)? {
+            0 => return Ok(()),
+            16 => {}
+            read => bail!("size snapshot ends inside an extent header ({read} bytes)"),
         }
-        let mut block_offset = offset;
-        for block in buffer[..filled].chunks(BLOCK) {
-            if block.iter().any(|byte| *byte != 0) {
-                file.write_all_at(block, block_offset)?;
-            }
-            block_offset += block.len() as u64;
-        }
-        offset += filled as u64;
+        let offset = u64::from_le_bytes(header[..8].try_into()?);
+        let length = usize::try_from(u64::from_le_bytes(header[8..].try_into()?))?;
+        ensure!(
+            length <= MAX_EXTENT && offset + length as u64 <= size,
+            "size snapshot extent {offset}+{length} is outside its {size}-byte memory"
+        );
+        packed.read_exact(&mut buffer[..length])?;
+        memory.write_all_at(&buffer[..length], offset)?;
     }
+}
+
+fn read_u64(source: &mut impl Read) -> Result<u64> {
+    let mut bytes = [0; 8];
+    source.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 fn fill(source: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
