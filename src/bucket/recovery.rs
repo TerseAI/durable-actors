@@ -48,13 +48,6 @@ pub(crate) struct CheckpointProgress {
     pub base_due: bool,
 }
 
-/// Where a session's history stood when a base of its database was taken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BaseMark {
-    pub version: u64,
-    pub logged: u64,
-}
-
 /// Walks `snapshot`'s SQLite history back to the first full copy it reaches: `base` when the walk
 /// meets its version and transaction, a checkpoint, or the history's first snapshot.
 pub(crate) async fn resolve(

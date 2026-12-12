@@ -334,34 +334,6 @@ impl CheckpointHold {
     }
 }
 
-/// A read of the database as it stands, held open so a copy made through it sees no later commit.
-pub(crate) fn read_at_head(path: &Path) -> Result<rusqlite::Connection> {
-    let reader = rusqlite::Connection::open(path)?;
-    reader.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-    reader.execute_batch("BEGIN")?;
-    reader.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
-        row.get::<_, i64>(0)
-    })?;
-    Ok(reader)
-}
-
-/// A page-for-page copy, in `directory`, of the database `reader` holds a read of: later commits
-/// in the history replay onto it by page number.
-pub(crate) fn copy_database(
-    reader: rusqlite::Connection,
-    directory: &Path,
-) -> Result<tempfile::TempPath> {
-    let copy = tempfile::NamedTempFile::new_in(directory)?.into_temp_path();
-    let mut target = rusqlite::Connection::open(&copy)?;
-    let done = rusqlite::backup::Backup::new(&reader, &mut target)?.step(-1)?;
-    ensure!(
-        done == rusqlite::backup::StepResult::Done,
-        "database copy did not finish"
-    );
-    target.close().map_err(|(_, error)| error)?;
-    Ok(copy)
-}
-
 fn fold_wal(path: &Path) -> Result<()> {
     let db = rusqlite::Connection::open(path)?;
     let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;

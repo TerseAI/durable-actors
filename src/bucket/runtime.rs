@@ -89,22 +89,6 @@ impl RuntimeStorageReader {
             .await
     }
 
-    pub(crate) async fn session_base_due(&self) -> Option<super::BaseMark> {
-        self.snapshots.session_base_due().await
-    }
-
-    pub(crate) async fn upload_session_base(
-        &self,
-        mark: super::BaseMark,
-        snapshot: &crate::storage::SnapshotRef,
-        txid: u64,
-        file: &std::path::Path,
-    ) -> Result<u64> {
-        self.snapshots
-            .upload_session_base(mark, snapshot, txid, file)
-            .await
-    }
-
     pub(crate) async fn read_sqlite(
         &self,
         snapshot: VerifiedSnapshot,

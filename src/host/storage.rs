@@ -261,23 +261,6 @@ impl ActorStorage for HostStorage {
         self.base_due.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    async fn session_base_due(&self) -> Option<crate::bucket::BaseMark> {
-        self.runtime.session_base_due().await
-    }
-
-    async fn upload_session_base(
-        &self,
-        mark: crate::bucket::BaseMark,
-        snapshot: &crate::storage::SnapshotRef,
-        txid: u64,
-        file: &std::path::Path,
-    ) -> Result<u64> {
-        self.ensure_authority()?;
-        self.runtime
-            .upload_session_base(mark, snapshot, txid, file)
-            .await
-    }
-
     async fn restored_in_slot(
         &self,
         snapshot: &crate::storage::VerifiedSnapshot,

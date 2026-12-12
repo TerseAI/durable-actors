@@ -121,25 +121,6 @@ impl Session {
         Ok(())
     }
 
-    pub fn session_base_due(&self) -> Option<crate::bucket::recovery::BaseMark> {
-        (self.healthy && self.checkpoint.session_base_due(self.version)).then(|| {
-            crate::bucket::recovery::BaseMark {
-                version: self.version,
-                logged: self.checkpoint.logged_bytes(),
-            }
-        })
-    }
-
-    pub fn based_in_session(
-        &mut self,
-        mark: crate::bucket::recovery::BaseMark,
-        base: super::base::BaseName,
-    ) {
-        if base.owner_epoch == self.stream.owner_epoch && base.version == mark.version {
-            self.checkpoint.based_in_session(base, mark.logged);
-        }
-    }
-
     pub async fn restored(
         &mut self,
         snapshot: &crate::storage::VerifiedSnapshot,
