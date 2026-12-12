@@ -120,7 +120,8 @@ pub enum AnalyticsBackend {
 #[derive(Clone)]
 pub struct RuntimeImages {
     pub typescript: String,
-    pub python: String,
+    /// `None` on Firecracker, which runs TypeScript actors only.
+    pub python: Option<String>,
 }
 
 impl RuntimeImages {
@@ -143,7 +144,10 @@ impl RuntimeImages {
         Ok(
             match crate::bundle::ActorRuntime::from_entrypoint(entrypoint)? {
                 crate::bundle::ActorRuntime::Typescript => &self.typescript,
-                crate::bundle::ActorRuntime::Python => &self.python,
+                crate::bundle::ActorRuntime::Python => self
+                    .python
+                    .as_deref()
+                    .context("Python actors are not supported on Firecracker")?,
             },
         )
     }
@@ -162,6 +166,7 @@ pub struct SandboxProviderConfig {
 pub(crate) enum SandboxBackend {
     Gke(GkeConfig),
     Modal(ModalConfig),
+    Firecracker(crate::sandbox::firecracker::FirecrackerConfig),
 }
 
 impl ControlPlaneProcessConfig {
@@ -200,10 +205,13 @@ async fn serve_routes(
     routes: tonic::service::Routes,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    axum::serve(listener, routes.into_axum_router())
-        .with_graceful_shutdown(shutdown)
-        .await
-        .context("serve durable-actors control plane")
+    axum::serve(
+        crate::entrypoint::accept_options(listener),
+        routes.into_axum_router(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .context("serve durable-actors control plane")
 }
 
 async fn control_plane_routes(
@@ -357,7 +365,8 @@ async fn control_plane_routes(
     )
     .await?;
     // Every replica watches the same pods, so only the pool manager reports their kills.
-    let provider = sandbox_provider(&config.sandbox_provider, connections, None, secrets).await?;
+    let provider =
+        sandbox_provider(&config.sandbox_provider, connections, None, secrets, None).await?;
     let mut provisioner = sandbox_provisioner(
         config.sandbox_provider,
         provider,
@@ -519,6 +528,7 @@ fn sandbox_provisioner(
         config.pool,
         Some(config.runtime_images.clone()),
         claims,
+        None,
     );
     pool.start(stop);
     super::service::SandboxHostProvisioner::new(
@@ -538,23 +548,97 @@ async fn sandbox_provider(
     connections: crate::sandbox::connections::HostConnections,
     kills: Option<KillReporting>,
     secrets: Arc<dyn SecretResolver>,
+    autoscale: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<Arc<dyn crate::sandbox::SandboxProvider>> {
     Ok(Arc::new(match &config.backend {
         SandboxBackend::Gke(gke) => {
             crate::sandbox::gke::provider(gke.clone(), secrets, connections, kills).await?
+        }
+        SandboxBackend::Firecracker(firecracker) => {
+            crate::sandbox::firecracker::provider(
+                firecracker.clone(),
+                sandboxd_credentials(firecracker),
+                secrets,
+                connections,
+                autoscale,
+            )
+            .await?
         }
         SandboxBackend::Modal(modal) => {
             crate::sandbox::modal::provider(
                 modal.clone(),
                 &[
                     &config.runtime_images.typescript,
-                    &config.runtime_images.python,
+                    config
+                        .runtime_images
+                        .python
+                        .as_deref()
+                        .context("Modal requires DURABLE_ACTORS_PYTHON_IMAGE")?,
                 ],
                 secrets,
                 connections,
             )
             .await?
         }
+    }))
+}
+
+fn sandboxd_credentials(
+    firecracker: &crate::sandbox::firecracker::FirecrackerConfig,
+) -> Arc<dyn crate::sandbox::firecracker::caller_identity::Credentials> {
+    Arc::new(
+        crate::sandbox::firecracker::caller_identity::kubernetes::ProjectedToken(
+            firecracker.sandboxd_token_file.clone(),
+        ),
+    )
+}
+
+fn firecracker_config(
+    get: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<crate::sandbox::firecracker::FirecrackerConfig> {
+    let number = |value: Option<String>, name: &str, default: u64| -> Result<u64> {
+        value
+            .map_or(Ok(default), |value| value.parse())
+            .with_context(|| format!("{name} must be an integer"))
+    };
+    let namespace = required(get, "DURABLE_ACTORS_FIRECRACKER_NAMESPACE")?;
+    Ok(crate::sandbox::firecracker::FirecrackerConfig {
+        capacity: firecracker_capacity(get, &namespace)?,
+        namespace,
+        sandboxd_selector: required(get, "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_SELECTOR")?,
+        sandboxd_port: number(
+            get("DURABLE_ACTORS_FIRECRACKER_SANDBOXD_PORT"),
+            "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_PORT",
+            7200,
+        )? as u16,
+        sandboxd_token_file: required(get, "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN_FILE")?
+            .into(),
+    })
+}
+
+fn firecracker_capacity(
+    get: &mut impl FnMut(&str) -> Option<String>,
+    namespace: &str,
+) -> Result<Option<crate::sandbox::firecracker::capacity::CapacityConfig>> {
+    use crate::sandbox::firecracker::capacity::{CapacityConfig, Limits};
+    let Some(deployment) = get("DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_DEPLOYMENT")
+        .filter(|deployment| !deployment.is_empty())
+    else {
+        return Ok(None);
+    };
+    let limits = Limits {
+        min_nodes: pool_number(get, "DURABLE_ACTORS_FIRECRACKER_MIN_NODES", 2, 1, 1000)?,
+        max_nodes: pool_number(get, "DURABLE_ACTORS_FIRECRACKER_MAX_NODES", 24, 1, 1000)?,
+    };
+    ensure!(
+        limits.min_nodes <= limits.max_nodes,
+        "DURABLE_ACTORS_FIRECRACKER_MIN_NODES must not exceed DURABLE_ACTORS_FIRECRACKER_MAX_NODES"
+    );
+    Ok(Some(CapacityConfig {
+        namespace: get("DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_NAMESPACE")
+            .unwrap_or_else(|| namespace.into()),
+        deployment,
+        limits,
     }))
 }
 
@@ -622,14 +706,17 @@ pub async fn serve_pool_manager(
         database.clone(),
     ));
     let kills = kill_reporting(&config, &database).await?;
+    let stop = tokio_util::sync::CancellationToken::new();
     // Only serving replicas assign hosts, so the pool manager resolves no secrets.
     let provider = sandbox_provider(
         &config.sandbox_provider,
         crate::sandbox::connections::HostConnections::new()?,
         kills,
         Arc::new(NoSecrets),
+        Some(stop.clone()),
     )
     .await?;
+    let abandoned_leases = abandoned_leases(&config, &database, &stop).await?;
     // Serving replicas claim sandboxes; the pool manager only fills and trims the pool.
     let pool = crate::sandbox::pool::SparePool::with_runtime_images(
         database.clone(),
@@ -637,6 +724,7 @@ pub async fn serve_pool_manager(
         config.sandbox_provider.pool,
         Some(config.sandbox_provider.runtime_images),
         Arc::new(NoPlatformEvents),
+        abandoned_leases,
     );
     let stale_after = (pool.config.refill_interval * 3).max(Duration::from_secs(60));
     let health = pool.clone();
@@ -656,7 +744,6 @@ pub async fn serve_pool_manager(
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .context("bind durable-actors pool manager")?;
-    let stop = tokio_util::sync::CancellationToken::new();
     let housekeeping = tokio::spawn(pool.run(registry, stop.clone()));
     let sweep = history_sweep(&config.storage, &database, stop.clone())?;
     info!(bind = %config.bind, "durable-actors pool manager is ready");
@@ -670,6 +757,32 @@ pub async fn serve_pool_manager(
         sweep.await??;
     }
     Ok(())
+}
+
+/// Ends the lease of an actor whose Firecracker VM stopped. Only sandboxd proves its
+/// VM's process is gone; a pod missing from the Kubernetes API may still run on a lost node.
+async fn abandoned_leases(
+    config: &ControlPlaneProcessConfig,
+    database: &PostgresDatabase,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Option<Arc<dyn crate::host_leases::AbandonedLeases>>> {
+    if !matches!(
+        config.sandbox_provider.backend,
+        SandboxBackend::Firecracker(_)
+    ) {
+        return Ok(None);
+    }
+    let authority = Arc::new(GcsBucket::new(&config.storage.bucket).await?);
+    let storage =
+        RuntimeStorageReader::new(authority.clone(), Arc::new(crate::clock::SystemClock))?
+            .with_persistence(
+                config.storage.persistence.clone(),
+                Arc::new(crate::bucket::BucketSnapshots(authority.clone())),
+            )?;
+    Ok(Some(Arc::new(crate::ownership::Ownerships::new(
+        ownership_store(config.storage.ownership, database, authority, stop),
+        Arc::new(storage),
+    ))))
 }
 
 /// The history sweep of a Rapid installation, which runs beside the pool's housekeeping because
@@ -1116,8 +1229,13 @@ fn sandbox_provider_config(
     )?;
     let default_resources = host_resources(get)?;
     let fleet_maximum = pool_number(get, "DURABLE_ACTORS_SPARE_FLEET_MAX", 256, 0, u32::MAX)?;
-    let tiers = pool_tiers(get, &default_resources, fleet_maximum)?;
     let (backend, regions) = sandbox_backend(get, &control_plane_url)?;
+    // Firecracker VMs start for one actor, so they keep no idle spares.
+    let default_idle = match backend {
+        SandboxBackend::Firecracker(_) => 0,
+        _ => 64,
+    };
+    let tiers = pool_tiers(get, &default_resources, fleet_maximum, default_idle)?;
     let otlp_endpoint = get("DURABLE_ACTORS_OTLP_ENDPOINT")
         .filter(|endpoint| !endpoint.is_empty())
         .map(|endpoint| validated_http_url(&endpoint, "DURABLE_ACTORS_OTLP_ENDPOINT"))
@@ -1125,7 +1243,9 @@ fn sandbox_provider_config(
     Ok(SandboxProviderConfig {
         runtime_images: RuntimeImages {
             typescript: runtime_image(get, "DURABLE_ACTORS_TYPESCRIPT_IMAGE")?,
-            python: runtime_image(get, "DURABLE_ACTORS_PYTHON_IMAGE")?,
+            python: (!matches!(backend, SandboxBackend::Firecracker(_)))
+                .then(|| runtime_image(get, "DURABLE_ACTORS_PYTHON_IMAGE"))
+                .transpose()?,
         },
         pool: crate::sandbox::pool::PoolConfig {
             control_plane_url: Some(control_plane_url.clone()),
@@ -1194,7 +1314,7 @@ fn sandbox_backend(
 ) -> Result<(SandboxBackend, Vec<String>)> {
     match get("DURABLE_ACTORS_SANDBOX_PROVIDER")
         .as_deref()
-        .unwrap_or("gke")
+        .unwrap_or("firecracker")
     {
         "gke" => {
             let zones = placement_zones(get)?;
@@ -1231,6 +1351,10 @@ fn sandbox_backend(
                 regions,
             ))
         }
+        "firecracker" => Ok((
+            SandboxBackend::Firecracker(firecracker_config(get)?),
+            placement_zones(get)?.into_keys().collect(),
+        )),
         "modal" => {
             let url = reqwest::Url::parse(control_plane_url)?;
             ensure!(
@@ -1405,6 +1529,7 @@ fn pool_tiers(
     get: &mut impl FnMut(&str) -> Option<String>,
     default_resources: &crate::sandbox::ResourceLimits,
     fleet_maximum: u32,
+    default_idle: u32,
 ) -> Result<Vec<crate::sandbox::pool::PoolTier>> {
     let tiers = match get("DURABLE_ACTORS_SPARE_TIERS") {
         Some(tiers) => {
@@ -1416,7 +1541,7 @@ fn pool_tiers(
         }
         None => vec![crate::sandbox::pool::PoolTier {
             resources: default_resources.clone(),
-            idle: pool_number(get, "DURABLE_ACTORS_SPARE_IDLE", 64, 0, u32::MAX)?,
+            idle: pool_number(get, "DURABLE_ACTORS_SPARE_IDLE", default_idle, 0, u32::MAX)?,
         }],
     };
     let idle = tiers

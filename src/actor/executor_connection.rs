@@ -307,7 +307,8 @@ impl ActorExecutorListener {
             matches!(
                 read_client_message(&mut reader).await?,
                 Some(ActorExecutorClientMessage::Warm {
-                    protocol: ACTOR_EXECUTOR_PROTOCOL_VERSION
+                    protocol: ACTOR_EXECUTOR_PROTOCOL_VERSION,
+                    ..
                 })
             ),
             "generic executor did not finish warming"

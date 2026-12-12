@@ -26,7 +26,7 @@ use crate::{
         NoPlatformEvents, PlatformEvents, deployments::DeploymentEvent, sessions::SessionRevocation,
     },
     sandbox::{
-        EnsureHostRequest, HostSandboxRuntimeConfig, HostTermination, SandboxProvider,
+        EnsureHostRequest, HostSandboxRuntimeConfig, HostTermination, NoCapacity, SandboxProvider,
         SandboxRetired, TerminateHostsRequest,
     },
 };
@@ -300,6 +300,9 @@ impl ControlPlaneService {
             .await?;
         if let Some(build) = local_build {
             build.commit().await;
+        }
+        if changed {
+            self.provisioner.deployed(&prepared);
         }
         Ok(changed)
     }
@@ -778,6 +781,7 @@ impl ControlPlaneService {
     ) -> Result<RoutedActor> {
         let deadline = tokio::time::Instant::now() + super::CONTROL_PLANE_REQUEST_TIMEOUT;
         let mut failed = FailedHosts::default();
+        let mut capacity_waits = capacity_waits();
         loop {
             match self
                 .route_actor(
@@ -804,14 +808,22 @@ impl ControlPlaneService {
                     tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
                 }
                 Err(error) if error.is::<HostFailed>() => failed.add(actor, error, deadline)?,
+                Err(error) if error.is::<NoCapacity>() => {
+                    let wait = capacity_waits.next().unwrap_or(CAPACITY_WAIT_MAX);
+                    if tokio::time::Instant::now() + wait >= deadline {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(wait).await;
+                }
                 result => return result,
             }
         }
     }
 
+    /// Polled rather than notified: the host's `Stopped` report may reach another replica.
     async fn wait_for_shutdown(&self, actor: &ActorKey, host: &ShuttingDownHost) -> Result<()> {
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
             if host.lease.expires_at_ms <= crate::clock::Clock::now_ms(&crate::clock::SystemClock)?
                 || self.routes.get(actor).await != Some(RouteEntry::Draining(host.identity.clone()))
             {
@@ -973,20 +985,32 @@ impl ControlPlaneService {
             .unwrap_or_else(|| requested_region.to_owned());
         let host = new_host_id(&spec.host_config_key());
         let session = uuid::Uuid::new_v4().to_string();
-        let claim = match self
+        let node = owner_hint.and_then(OwnershipHint::node);
+        let started = Instant::now();
+        let claimed = self
             .ownerships
             .claim(actor, &host, &session, &region, owner_hint.cloned())
-            .await?
-        {
-            Claim::Won(claim) => claim,
-            Claim::Held => return Err(OwnershipHeld.into()),
+            .await;
+        let claim = match claimed {
+            Ok(Claim::Won(claim)) => claim,
+            Ok(Claim::Held) => return Err(OwnershipHeld.into()),
+            Err(error) => return Err(error),
         };
-        let node = owner_hint.and_then(OwnershipHint::node);
-        let (lease, owner_epoch, initial_reply) = match self
+        let claim_ms = elapsed_ms(started);
+        self.provisioner
+            .prestart(spec, &region, actor, &session, node);
+        let prestarted = Prestarted {
+            provisioner: &*self.provisioner,
+            session: &session,
+        };
+        let provisioned = self
             .provisioner
             .ensure_actor_host(spec, &region, actor, &claim, node, operation)
-            .await
-        {
+            .await;
+        drop(prestarted);
+        tracing::info!(event = "actor_host_ensured", actor_id = %actor.actor_id, session_id = %session,
+            claim_ms, total_ms = elapsed_ms(started), ok = provisioned.is_ok());
+        let (lease, owner_epoch, initial_reply) = match provisioned {
             Ok(ready) => ready,
             Err(error) if error.is::<Unassigned>() => {
                 self.release_claim(&claim).await;
@@ -1013,6 +1037,7 @@ impl ControlPlaneService {
                 warn!(error = %format!("{error:#}"), "claimed host route left to its first renewal");
             }
         });
+        self.keep_node(actor, &lease.id);
         Ok(RoutedActor {
             initial_reply,
             host_state: HostState::Cold,
@@ -1028,6 +1053,18 @@ impl ControlPlaneService {
             },
             host_config_key: spec.host_config_key(),
         })
+    }
+
+    /// The host's own start report can arrive before the pool knows its node, so the node is
+    /// kept here too, where the pool already does.
+    fn keep_node(&self, actor: &ActorKey, host: &HostId) {
+        let (provisioner, routes) = (self.provisioner.clone(), self.routes.clone());
+        let (actor, host) = (actor.clone(), host.clone());
+        tokio::spawn(async move {
+            if let Some(node) = provisioner.host_node(&host).await {
+                routes.keep_last_node(&actor, &node).await;
+            }
+        });
     }
 
     /// Gives back a claim no host received, leaving the record as its predecessor sealed it.
@@ -1253,6 +1290,20 @@ impl std::fmt::Display for ActorStartFailed {
 
 impl std::error::Error for ActorStartFailed {}
 
+const CAPACITY_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(250);
+const CAPACITY_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Jittered, so requests that found the platform full do not all retry together.
+fn capacity_waits() -> impl Iterator<Item = std::time::Duration> {
+    use backon::BackoffBuilder;
+    backon::ExponentialBuilder::new()
+        .with_jitter()
+        .with_min_delay(CAPACITY_WAIT_MIN)
+        .with_max_delay(CAPACITY_WAIT_MAX)
+        .without_max_times()
+        .build()
+}
+
 /// Provisioning failed before any host received the claim, so the claim can be given back.
 #[derive(Debug)]
 pub(crate) struct Unassigned;
@@ -1371,6 +1422,17 @@ impl std::fmt::Display for RegionConflict {
 
 impl std::error::Error for RegionConflict {}
 
+struct Prestarted<'a> {
+    provisioner: &'a dyn HostProvisioner,
+    session: &'a str,
+}
+
+impl Drop for Prestarted<'_> {
+    fn drop(&mut self) {
+        self.provisioner.abandon_prestart(self.session);
+    }
+}
+
 #[async_trait]
 pub(crate) trait HostProvisioner: Send + Sync {
     async fn prepare_deployment(
@@ -1382,9 +1444,21 @@ pub(crate) trait HostProvisioner: Send + Sync {
         HostLaunchSpec,
         Option<super::contracts::PublicActorContract>,
     )>;
+    fn prestart(
+        &self,
+        _spec: &HostLaunchSpec,
+        _region: &str,
+        _actor: &ActorKey,
+        _session: &str,
+        _node: Option<&str>,
+    ) {
+    }
+    fn abandon_prestart(&self, _session: &str) {}
     fn check_sandboxes(&self, _spec: &HostLaunchSpec) -> Result<()> {
         Ok(())
     }
+    /// Runs once `spec` is registered, without delaying the deployment.
+    fn deployed(&self, _spec: &HostLaunchSpec) {}
 
     async fn wait_ready(&self, _host: &HostId) -> Result<()> {
         Ok(())
@@ -1512,19 +1586,40 @@ impl HostProvisioner for SandboxHostProvisioner {
             .as_ref()
             .context("hosted deployments require artifact storage access")?
             .validate_code(&manifest)?;
+        let platform_image = self
+            .runtime_images
+            .as_ref()
+            .map(|images| images.for_entrypoint(manifest.entrypoint()?))
+            .transpose()?;
         let mut prepared = source.clone();
         if source.image_policy == super::admin::ImagePolicy::Platform {
-            prepared.image_ref = self
-                .runtime_images
-                .as_ref()
+            prepared.image_ref = platform_image
                 .context("hosted deployments require runtime images")?
-                .for_entrypoint(manifest.entrypoint()?)?
                 .into();
         } else {
             crate::sandbox::gke::validate_image(&source.image_ref)?;
         }
         prepared.validate()?;
         Ok((prepared, None))
+    }
+
+    fn prestart(
+        &self,
+        spec: &HostLaunchSpec,
+        region: &str,
+        actor: &ActorKey,
+        session: &str,
+        node: Option<&str>,
+    ) {
+        match self.spare_request(spec, region, actor, session, node) {
+            Ok(request) => self.provider.prestart(request, &spec.secret_refs),
+            Err(error) => warn!(error = %format!("{error:#}"), "sandbox not prestarted"),
+        }
+    }
+
+    fn abandon_prestart(&self, session: &str) {
+        self.provider
+            .abandon_prestart(&crate::sandbox::actor_sandbox_name(session));
     }
 
     fn check_sandboxes(&self, spec: &HostLaunchSpec) -> Result<()> {
@@ -1535,6 +1630,12 @@ impl HostProvisioner for SandboxHostProvisioner {
         }
         Ok(())
     }
+
+    fn deployed(&self, spec: &HostLaunchSpec) {
+        self.provider
+            .prepare_sizes(spec.actor_resources(&self.default_resources));
+    }
+
     async fn wait_ready(&self, host: &HostId) -> Result<()> {
         match &self.pool {
             Some(pool) => pool.wait_ready(host.as_str()).await,
@@ -1633,9 +1734,10 @@ impl SandboxHostProvisioner {
         let launched = self
             .provision(spec, region, actor, request, node, started_at)
             .await;
-        if launched.is_err() {
+        if let Err(error) = &launched {
+            let refund = error.is::<NoCapacity>();
             admission
-                .release(organization, actor, &host, &session)
+                .release(organization, actor, &host, &session, refund)
                 .await;
         }
         launched
@@ -1714,6 +1816,7 @@ impl SandboxHostProvisioner {
         };
         let (runtime_config, spare) = tokio::join!(token, spare);
         request.spare = spare.context(Unassigned)?;
+        request.preferred_node = node.map(str::to_owned);
         let spare_miss = match (&self.pool, &request.spare) {
             (Some(pool), None) => Some(pool.miss(spec, &request.resources).as_str()),
             _ => None,
@@ -1752,14 +1855,15 @@ impl SandboxHostProvisioner {
         if let Some(operation) = &mut request.initial_operation {
             operation.routing_ms += elapsed_ms(started_at);
         }
+        let prepared_at_ms = elapsed_ms(started_at);
         let handle = match self.ensure_host(&request).await {
             Ok(handle) => handle,
             Err(error) => {
                 if let Some(pool) = &self.pool {
                     let _ = pool.failed(request.host_id.as_str()).await;
                 }
-                // Reported where the read failed; no host received the claim.
-                if error.is::<SecretsUnavailable>() {
+                // No host received the claim.
+                if error.is::<SecretsUnavailable>() || error.is::<NoCapacity>() {
                     return Err(error.context(Unassigned));
                 }
                 warn!(
@@ -1799,7 +1903,7 @@ impl SandboxHostProvisioner {
                     .spare
                     .as_ref()
                     .map(|spare| spare.name.clone())
-                    .unwrap_or_else(|| format!("do-actor-{}", request.session_id));
+                    .unwrap_or_else(|| crate::sandbox::actor_sandbox_name(&request.session_id));
                 let remembered = pool
                     .remember(
                         lease.id.as_str(),
@@ -1809,7 +1913,7 @@ impl SandboxHostProvisioner {
                                 .spare
                                 .as_ref()
                                 .map(|spare| spare.node.clone())
-                                .unwrap_or_default(),
+                                .unwrap_or_else(|| provisioning.node.clone()),
                             control_route: String::new(),
                             control_token: String::new(),
                             name: sandbox.clone(),
@@ -1870,6 +1974,9 @@ impl SandboxHostProvisioner {
             provider_route_read_at_ms = provisioning.as_ref().and_then(|value| value.route_read_at_ms),
             provider_provider_completed_at_ms = provisioning.as_ref().map(|value| value.completed_at_ms),
             secrets_ms = provisioning.as_ref().and_then(|value| value.secrets_ms),
+            assignment_sent_ms = provisioning.as_ref().and_then(|value| value.assignment_sent).map(|sent| sent.as_secs_f64() * 1000.0),
+            created_ms = provisioning.as_ref().and_then(|value| value.created).map(|created| created.as_secs_f64() * 1000.0),
+            prepared_at_ms,
             lease_validated_at_ms,
             completed_at_ms = elapsed_ms(started_at),
             outcome = "ready",
@@ -1891,6 +1998,43 @@ impl SandboxHostProvisioner {
             }
             None => assignment.await,
         }
+    }
+
+    fn spare_request(
+        &self,
+        spec: &HostLaunchSpec,
+        region: &str,
+        actor: &ActorKey,
+        session: &str,
+        node: Option<&str>,
+    ) -> Result<crate::sandbox::CreateSpareRequest> {
+        let options = spec
+            .sandboxes
+            .get(&actor.actor_name)
+            .cloned()
+            .unwrap_or_default();
+        Ok(crate::sandbox::CreateSpareRequest {
+            control_plane_url: Some(self.runtime.control_plane_url.clone()),
+            otlp_endpoint: self.runtime.otlp_endpoint.clone(),
+            kind: crate::sandbox::SpareKind::Actor,
+            name: crate::sandbox::actor_sandbox_name(session),
+            image_ref: self.image_ref(spec)?,
+            canonical_region: region.to_owned(),
+            resources: options.resources(self.default_resources.clone()),
+            placement: Some(crate::sandbox::SparePlacement {
+                actor: actor.clone(),
+                reserve_cpu: options.cpu.is_some(),
+                node: node.map(str::to_owned),
+                code: spec.code_snapshot.clone(),
+            }),
+        })
+    }
+
+    fn image_ref(&self, spec: &HostLaunchSpec) -> Result<String> {
+        Ok(match &self.runtime_images {
+            Some(images) => images.for_deployment(spec)?.into(),
+            None => spec.image_ref.clone(),
+        })
     }
 
     fn request(
@@ -1934,15 +2078,14 @@ impl SandboxHostProvisioner {
             session_id,
             host_token,
             slot_token: None,
+            preferred_node: None,
+            reserve_cpu: options.cpu.is_some(),
             jwt_public_keys: self.issuer.verifier_keys_json()?,
             control_plane_url: self.runtime.control_plane_url.clone(),
             otlp_endpoint: self.runtime.otlp_endpoint.clone(),
             jwt_issuer: self.runtime.jwt_issuer.clone(),
             invocation_jwt_audience: self.runtime.invocation_jwt_audience.clone(),
-            image_ref: match &self.runtime_images {
-                Some(images) => images.for_deployment(spec)?.into(),
-                None => spec.image_ref.clone(),
-            },
+            image_ref: self.image_ref(spec)?,
             working_directory: spec.working_directory.clone(),
             actor_entrypoint: spec
                 .actor_entrypoint

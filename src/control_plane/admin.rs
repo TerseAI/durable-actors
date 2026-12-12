@@ -129,6 +129,20 @@ impl HostLaunchSpec {
         }
         Ok(())
     }
+
+    pub(crate) fn actor_resources(
+        &self,
+        defaults: &crate::sandbox::ResourceLimits,
+    ) -> Vec<crate::sandbox::ResourceLimits> {
+        let mut sizes = vec![defaults.clone()];
+        for options in self.sandboxes.values() {
+            let size = options.resources(defaults.clone());
+            if !sizes.contains(&size) {
+                sizes.push(size);
+            }
+        }
+        sizes
+    }
 }
 
 #[async_trait]

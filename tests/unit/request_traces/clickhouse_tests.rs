@@ -516,8 +516,10 @@ fn span_rows_map_to_request_traces() {
         outcome: "completed".into(),
         state_version: Some(7),
         metadata: r#"{"userId":"alice"}"#.into(),
+        error_code: String::new(),
     };
     let event = row.into_event().unwrap();
+    assert_eq!(event.trace.error_code, None);
     assert_eq!(event.event_id, "00f067aa0ba902b7");
     assert_eq!(event.trace.kind, RequestKind::Websocket);
     assert_eq!(event.trace.outcome, RequestOutcome::Completed);
@@ -845,6 +847,7 @@ async fn resources_count_only_samples_from_the_actors_claimed_sandboxes() -> Res
             "container.memory.working_set",
             200.0 * 1024.0 * 1024.0,
         ),
+        (&pod, 13, "container.memory.peak", 300.0 * 1024.0 * 1024.0),
         (&other_pod, 13, "container.cpu.usage", 2.0),
     ];
     for (pod_name, at_seconds, metric, value) in samples {
@@ -891,6 +894,7 @@ async fn resources_count_only_samples_from_the_actors_claimed_sandboxes() -> Res
             at_ms: 10_000,
             cpu_cores: Some(0.5),
             memory_bytes: Some(200 * 1024 * 1024),
+            memory_peak_bytes: Some(300 * 1024 * 1024),
         }]
     );
     assert_eq!(
@@ -921,6 +925,7 @@ async fn resources_count_only_samples_from_the_actors_claimed_sandboxes() -> Res
             at_ms: 12_000,
             cpu_cores: Some(0.5),
             memory_bytes: Some(200 * 1024 * 1024),
+            memory_peak_bytes: Some(300 * 1024 * 1024),
         }]
     );
     Ok(())

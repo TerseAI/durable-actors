@@ -13,7 +13,7 @@ test("importing actor definitions does not load remote transports or TypeScript 
         import { plugin } from "bun";
         import assert from "node:assert/strict";
         plugin({ name: "prevent-eager-dependencies", setup(build) {
-            build.onResolve({ filter: /(?:^|\/node_modules\/)(?:@grpc\/|(?:protobufjs|ws|tsx|typescript|dts-bundle-generator)(?:\/|$))/ }, args => {
+            build.onLoad({ filter: /(?:^|\/node_modules\/)(?:@grpc\/|(?:protobufjs|ws|tsx|typescript|dts-bundle-generator)(?:\/|$))/ }, args => {
                 throw new Error("eager dependency: " + args.path);
             });
         } });

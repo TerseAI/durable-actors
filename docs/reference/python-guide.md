@@ -1,5 +1,7 @@
 # Python guide
 
+Python actors run on the `gke` and `modal` providers only. The `firecracker` provider rejects Python deployments.
+
 ## Before you start
 
 Install Python 3.11+ and uv. The CLI installs its matching native runtime through a platform wheel for Linux or macOS, on x64 or ARM64.

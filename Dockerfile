@@ -1,3 +1,5 @@
+ARG BUN_VERSION=1.4.4
+
 FROM rust:1.91.0-bookworm AS builder
 
 WORKDIR /build
@@ -14,7 +16,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && mkdir -p /out \
     && cp target/release/durable-actors target/release/durable-actors-host /out/
 
-FROM oven/bun:1.4.2 AS sdk-builder
+FROM oven/bun:${BUN_VERSION} AS sdk-builder
 WORKDIR /build
 COPY package.json bun.lock bunfig.toml ./
 COPY sdk/package.json ./sdk/package.json
@@ -26,13 +28,21 @@ COPY sdk/scripts/build-host-runtime.mjs ./sdk/scripts/build-host-runtime.mjs
 COPY sdk/LICENSE.md ./sdk/LICENSE.md
 RUN bun sdk/scripts/build-host-runtime.mjs /out/sdk
 
+FROM sdk-builder AS sdk-warmup
+COPY sdk/tsconfig.build.json ./sdk/tsconfig.build.json
+COPY sdk/warmup ./sdk/warmup
+# Only the public declarations matter here; the client generator's own types need the full SDK build.
+RUN cd sdk && (bun run tsc -p tsconfig.build.json > /dev/null || test -f dist/index.d.ts) \
+    && mkdir -p warmup/node_modules && ln -s /build/sdk warmup/node_modules/durable-actors \
+    && bun src/compiler/deployment-build.ts warmup src/warmup.ts /out/warmup > /dev/null
+
 FROM python:3.13-slim-bookworm AS python-sdk
 WORKDIR /build
 COPY sdk-python/pyproject.toml sdk-python/README.md sdk-python/LICENSE.md ./
 COPY sdk-python/src ./src
 RUN pip install --no-cache-dir .
 
-FROM oven/bun:1.4.2 AS bun
+FROM oven/bun:${BUN_VERSION} AS bun
 
 FROM golang:1.26.0-bookworm AS collector-builder
 WORKDIR /build
@@ -87,3 +97,41 @@ ENTRYPOINT ["/usr/local/bin/otelcol"]
 FROM runtime-base AS control-plane
 COPY --from=builder /out/durable-actors /usr/local/bin/durable-actors
 ENV DURABLE_ACTORS_PROCESS_ROLE=control_plane
+
+FROM typescript AS firecracker-guest
+USER root
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl git procps \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir /slot /scratch \
+    && useradd --uid 10001 --no-create-home --home-dir /tmp/home executor
+COPY --from=sdk-warmup /out/warmup /node_modules/durable-actors/warmup
+
+FROM debian:bookworm-slim AS firecracker-images
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl e2fsprogs \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o /tmp/firecracker.tgz \
+        https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz \
+    && curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o /vmlinux \
+        https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155 \
+    && echo "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd  /tmp/firecracker.tgz" | sha256sum -c - \
+    && echo "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2  /vmlinux" | sha256sum -c - \
+    && tar -xzOf /tmp/firecracker.tgz release-v1.18.0-x86_64/firecracker-v1.18.0-x86_64 > /firecracker \
+    && tar -xzOf /tmp/firecracker.tgz release-v1.18.0-x86_64/jailer-v1.18.0-x86_64 > /jailer \
+    && chmod 755 /firecracker /jailer
+COPY --from=firecracker-guest / /rootfs/
+RUN rm -f /rootfs/etc/resolv.conf && ln -s /tmp/resolv.conf /rootfs/etc/resolv.conf \
+    && printf '127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n' > /rootfs/etc/hosts \
+    && mke2fs -q -t ext4 -L rootfs -d /rootfs /rootfs.ext4 "$(( $(du -sm /rootfs | cut -f1) * 3 / 2 + 64 ))M"
+
+FROM debian:bookworm-slim AS sandboxd
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates conntrack e2fsprogs iproute2 iptables procps \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=firecracker-images /firecracker /jailer /vmlinux /rootfs.ext4 /work/
+RUN cd /work && sha256sum firecracker vmlinux rootfs.ext4 | sha256sum | cut -d' ' -f1 > images.sha256
+COPY --from=builder /out/durable-actors /usr/local/bin/durable-actors
+COPY --chmod=755 firecracker/netns.sh /work/netns.sh
+ENV DURABLE_ACTORS_PROCESS_ROLE=sandboxd RUST_LOG=warn,durable_actors=info
+ENTRYPOINT ["/usr/local/bin/durable-actors"]

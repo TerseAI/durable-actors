@@ -60,6 +60,7 @@ struct UsageRow {
     bucket: u64,
     cpu_cores: Option<f64>,
     memory_bytes: Option<u64>,
+    memory_peak_bytes: Option<u64>,
 }
 
 impl UsageRow {
@@ -68,6 +69,7 @@ impl UsageRow {
             at_ms: bucket_start(query, self.bucket),
             cpu_cores: self.cpu_cores,
             memory_bytes: self.memory_bytes,
+            memory_peak_bytes: self.memory_peak_bytes,
         }
     }
 }

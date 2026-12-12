@@ -25,6 +25,7 @@ pub(crate) fn code_artifact(generation: i64) -> String {
             generation,
             sha256: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0; 32]),
         }],
+        disk: None,
     }
     .encode()
     .unwrap()

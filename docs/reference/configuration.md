@@ -62,7 +62,7 @@ A process with `DURABLE_ACTORS_PROCESS_ROLE=socket_edge` serves `/v1/socket` and
 | --------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `DURABLE_ACTORS_HOST_IDLE_TIMEOUT_MS`   | `10000` | Actor idle time before eviction; 1–86400000 ms. Applies locally too. Method calls and WebSocket handlers reset the timer; running handlers defer eviction. Open WebSockets remain at the gateway and do not keep the sandbox alive. Automatic gateway replies do not reset actor idle time. |
 | `DURABLE_ACTORS_HOST_STARTUP_MS`        | `30000` | How long the executor may take to load the actor's code, in milliseconds.                                                                                                                                                                                                                   |
-| `DURABLE_ACTORS_SPARE_IDLE` | `64` | Ready actor sandboxes of the default actor size per image and configured compute region; must not exceed the fleet budget. Zero creates hosts on demand. Control-plane replicas must share pool settings. Customer secrets are installed at assignment. |
+| `DURABLE_ACTORS_SPARE_IDLE` | `64`, or `0` with `firecracker` | Ready actor sandboxes of the default actor size per image and configured compute region; must not exceed the fleet budget. Zero creates hosts on demand. Control-plane replicas must share pool settings. Customer secrets are installed at assignment. |
 | `DURABLE_ACTORS_SPARE_TIERS` | Unset | Spare sizes as a JSON list, replacing `DURABLE_ACTORS_SPARE_IDLE`: `[{"cpuMillis":250,"cpuLimitMillis":null,"memoryMiB":256,"memoryLimitMiB":256,"warm":2},{"cpuMillis":250,"cpuLimitMillis":null,"memoryMiB":512,"memoryLimitMiB":512,"warm":1}]`. Each tier keeps `warm` ready sandboxes per image and region. Every field is required; a `null` `cpuLimitMillis` leaves CPU uncapped. An actor starts on a spare only when its requests and limits equal a tier, counting the limits it inherits from the default actor size; other sizes start a new sandbox. Tiers must differ, and their `warm` counts together must not exceed the fleet budget. |
 | `DURABLE_ACTORS_SPARE_FLEET_MAX` | `256` | Maximum unassigned spares across pools and tiers. Active actors do not count against this budget. |
 | `DURABLE_ACTORS_SPARE_MAX_STARTING` | `32` | Maximum simultaneous spare starts across pools and tiers. The pool that has waited longest starts first, so a busy tier cannot starve another. |
@@ -124,6 +124,8 @@ Every deployment must have a valid `organization_id`; local development uses `lo
 
 ## Kubernetes hosting
 
+Deprecated: actors in GKE Sandbox pods (`DURABLE_ACTORS_SANDBOX_PROVIDER=gke`); use the [Firecracker data plane](#firecracker-data-plane). The other settings in this section apply to every provider.
+
 Use the [self-hosting guide](../self-hosting.md) and [Helm chart](../../charts/durable-actors/README.md) to run on GKE Sandbox with PostgreSQL and one Standard GCS bucket. One controller handles HTTP and WebSockets, and actor pods start on demand. The chart sets `DURABLE_ACTORS_SPARE_IDLE=0`, or `DURABLE_ACTORS_SPARE_TIERS` from `actors.tiers`; the runtime's standalone default above remains 64.
 
 | Variable | Description |
@@ -167,7 +169,7 @@ Use the [self-hosting guide](../self-hosting.md) and [Helm chart](../../charts/d
 | `DURABLE_ACTORS_GKE_RUNTIME_CLASS` | RuntimeClass of sandbox pods, default `gvisor` (the class GKE provides). gVisor's own memory counts against a pod's limit, and GKE's class declares no overhead for it. To add it on top of the limit, create a RuntimeClass with the `gvisor` handler, the same scheduling as GKE's class and an `overhead.podFixed.memory`, and name it here. Under any other class than `gvisor` the pods carry the volume mount annotations GKE adds only for its own. |
 | `DURABLE_ACTORS_GKE_POD_ANNOTATIONS` | JSON object of annotations added to every sandbox pod, for cluster tooling such as a log agent. The pool manager's own gVisor annotations take precedence. The chart sets it from `actors.podAnnotations`. |
 | `DURABLE_ACTORS_TYPESCRIPT_IMAGE` | TypeScript actor OCI image pinned by SHA-256 digest; selected for compiled `.mjs` artifacts. |
-| `DURABLE_ACTORS_PYTHON_IMAGE` | Python actor OCI image pinned by SHA-256 digest; selected for compiled `.pyz` artifacts. |
+| `DURABLE_ACTORS_PYTHON_IMAGE` | Python actor OCI image pinned by SHA-256 digest; selected for compiled `.pyz` artifacts. Not used by the `firecracker` provider, which runs TypeScript actors only and rejects `.pyz` deployments. |
 | `DURABLE_ACTORS_EXECUTOR_RUNTIME` | Set by actor images to `typescript` or `python`; selects the executor before a warm spare is assigned. Native hosts infer it from the compiled entrypoint. |
 | `DURABLE_ACTORS_JWT_SIGNING_KEY` | Shared base64 Ed25519 PKCS#8 key; stable across restarts. |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Optional ADC file; use Workload Identity on GKE. |
@@ -267,12 +269,14 @@ Names starting with `DURABLE_ACTORS_`, `DURABLE_OBJECT_`, `MODAL_`, `LD_` or `DY
 
 ## Modal data plane
 
-Set `DURABLE_ACTORS_SANDBOX_PROVIDER=modal` to run hosts on Modal. The default is `gke`.
+Deprecated: use the [Firecracker data plane](#firecracker-data-plane).
+
+Set `DURABLE_ACTORS_SANDBOX_PROVIDER=modal` to run hosts on Modal.
 Both providers use the same PostgreSQL spare pool, deployment API, actor runtime, and GCS storage.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DURABLE_ACTORS_SANDBOX_PROVIDER` | `gke` | `gke` or `modal`. |
+| `DURABLE_ACTORS_SANDBOX_PROVIDER` | `firecracker` | `firecracker`, the provider for new deployments (see [Firecracker data plane](#firecracker-data-plane)), or the deprecated `gke` and `modal`. |
 | `DURABLE_ACTORS_MODAL_APP` | Required for Modal | Dedicated Modal App for this control-plane installation. |
 | `DURABLE_ACTORS_MODAL_REGIONS` | Required for Modal | JSON mapping of canonical actor regions to Modal regions, e.g. `{"north-america-west":"us-west"}`. |
 | `DURABLE_ACTORS_MODAL_TIMEOUT_SECONDS` | `3600` | Maximum sandbox lifetime, 120–86400 seconds, including time spent as a spare. |
@@ -289,3 +293,28 @@ accessible without private registry credentials.
 
 Modal hosts receive a project's secrets from the configured [secret store](#secrets), like
 every other host.
+
+## Firecracker data plane
+
+Set `DURABLE_ACTORS_SANDBOX_PROVIDER=firecracker` to run each actor in its own Firecracker microVM on GKE nodes with nested virtualization. A sandboxd pod on every node, a DaemonSet of the runtime image with `DURABLE_ACTORS_PROCESS_ROLE=sandboxd`, starts and stops the node's VMs.
+
+```
+control plane, pool manager ── service-account token ──► sandboxd (one per node)
+                                                            └── one microVM per actor
+```
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DURABLE_ACTORS_FIRECRACKER_NAMESPACE` | Required | Namespace of the sandboxd pods. |
+| `DURABLE_ACTORS_FIRECRACKER_SANDBOXD_SELECTOR` | Required | Label selector of the sandboxd pods. |
+| `DURABLE_ACTORS_FIRECRACKER_SANDBOXD_PORT` | `7200` | Port of sandboxd's API. |
+| `DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN_FILE` | Required | Projected service-account token for the audience `durable-actors-sandboxd`, sent to sandboxd. |
+| `DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_DEPLOYMENT` | Unset | Deployment with one placeholder pod per node that the pool manager scales to size the node pool. Unset, the node pool's size is left alone. |
+| `DURABLE_ACTORS_FIRECRACKER_PLACEHOLDER_NAMESPACE` | sandboxd's namespace | Namespace of the placeholder Deployment. |
+| `DURABLE_ACTORS_FIRECRACKER_MIN_NODES` | `2` | Fewest nodes the pool manager sizes the pool to; 1–1000. |
+| `DURABLE_ACTORS_FIRECRACKER_MAX_NODES` | `24` | Most nodes the pool manager sizes the pool to; 1–1000 and at least the minimum. |
+
+- Each VM starts for one actor, so keep `DURABLE_ACTORS_SPARE_IDLE` at `0`. `DURABLE_ACTORS_GKE_ZONE` or `DURABLE_ACTORS_GKE_ZONES` name where actors run.
+- sandboxd admits only the control plane's service account, checked with the Kubernetes TokenReview API. Give sandboxd's service account the `system:auth-delegator` role.
+- sandboxd reads each deployment's code from the artifact bucket and compiles it on its node, so give its identity read access to that bucket.
+- sandboxd drains its VMs when its pod stops. Give the pod a termination grace period longer than the drain, 15 minutes by default.

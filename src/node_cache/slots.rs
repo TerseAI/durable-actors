@@ -54,6 +54,34 @@ struct CleanRecord {
     actor: String,
     snapshot: SnapshotRef,
     txid: u64,
+    /// sandboxd uploads it from the parked disk.
+    #[serde(default)]
+    base: bool,
+}
+
+/// The guest wrote the record, so it must name `actor`.
+pub(crate) fn due_base(
+    actor: &ActorKey,
+    read: impl Fn(&str) -> Result<Option<Vec<u8>>>,
+) -> Result<Option<(String, SnapshotRef, u64)>> {
+    let parked = format!(
+        "/{}/{PARKED}/{}",
+        super::GUEST_CACHE,
+        super::actor_digest(actor)
+    );
+    let Some(record) = read(&format!("{parked}/{RECORD}"))? else {
+        return Ok(None);
+    };
+    let record: CleanRecord = serde_json::from_slice(&record)?;
+    if !record.base {
+        return Ok(None);
+    }
+    ensure!(
+        crate::storage_paths::actor_from_snapshot(&record.snapshot.object)? == *actor,
+        "the parked record names another actor"
+    );
+    let database = format!("{parked}/{DATABASE}/{DATABASE_FILE}");
+    Ok(Some((database, record.snapshot, record.txid)))
 }
 
 /// Moves actor databases between hosts' slots and parked directories (`actors/<actor>/db`) by
@@ -75,6 +103,7 @@ pub(super) enum SlotLayout {
     /// A directory per local host, named by the token's host ID. The local runtime creates it and
     /// deletes it when the host exits.
     Hosts(PathBuf),
+    Guest(PathBuf),
 }
 
 impl SqliteSlots {
@@ -148,12 +177,13 @@ impl SqliteSlots {
             actor: actor_name(actor),
             snapshot: snapshot.clone(),
             txid,
+            base,
         };
         let _moving = self.moving(actor, false).await;
         self.store.forget(&key).await;
         let file = blocking(move || park(&source, &parked, &record)).await?;
         self.store.track(&key, file.bytes).await;
-        if base {
+        if base && !matches!(self.layout, Some(SlotLayout::Guest(_))) {
             self.uploads.start(actor, database, snapshot, txid).await;
         }
         Ok(file)
@@ -164,6 +194,7 @@ impl SqliteSlots {
         match self.layout.as_ref()? {
             SlotLayout::Kubelet(_) => host.slot.as_deref(),
             SlotLayout::Hosts(_) => Some(host.host_id.as_str()),
+            SlotLayout::Guest(_) => Some("guest"),
         }
     }
 
@@ -195,6 +226,7 @@ impl SqliteSlots {
                 ensure!(uid.hyphenated().to_string() == name, "invalid slot");
                 Ok(pods.join(name).join("volumes/kubernetes.io~empty-dir/slot"))
             }
+            SlotLayout::Guest(slot) => Ok(slot.clone()),
             SlotLayout::Hosts(hosts) => {
                 ensure!(
                     !name.is_empty()

@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { type TestContext, test } from "node:test"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { promisify } from "node:util"
 
 import { installSdk } from "../fixtures/installed-sdk.js"
@@ -36,23 +36,32 @@ test("validated actors retain identity and socket context and keep build output 
     assert.match(invoked.stdout, /invocation passed/)
 })
 
-async function localProject(t: TestContext, initialization: string) {
+test("decorated actors in separate modules keep their own private members", async t => {
+    const actor = (name: string) => `
+import { Actor, Ephemeral } from "durable-actors"
+export class ${name} extends Actor {
+    @Ephemeral cache = 0
+    static label(): string { return ${name}.#name() }
+    static #name(): string { return "${name}" }
+    async read(): Promise<string> { return ${name}.label() }
+}
+`
+    const { project, args } = await localProject(t, {
+        "actors.ts": 'export { First } from "./first.js"\nexport { Second } from "./second.js"\n',
+        "first.ts": actor("First"),
+        "second.ts": actor("Second")
+    })
+    await run("bun", args, { timeout: 15_000 })
+    const { actors } = await import(pathToFileURL(path.join(project, "build/actors.mjs")).href)
+    assert.deepEqual([actors.First.label(), actors.Second.label()], ["First", "Second"])
+})
+
+async function localProject(t: TestContext, sources: string | Record<string, string>) {
     const project = await mkdtemp(path.join(tmpdir(), "local-build-"))
     t.after(() => rm(project, { recursive: true, force: true }))
     const sdk = await installSdk(project)
-    await writeFile(
-        path.join(project, "actors.ts"),
-        `
-import { Actor } from "durable-actors"
-${initialization}
-export class Counter extends Actor<null, string> {
-    async read(): Promise<string> {
-        this.broadcast("hello")
-        return this.id + ":" + (await this.getConnections()).length
-    }
-}
-`
-    )
+    const files = typeof sources === "string" ? { "actors.ts": counter(sources) } : sources
+    for (const [name, source] of Object.entries(files)) await writeFile(path.join(project, name), source)
     await writeFile(
         path.join(project, "tsconfig.json"),
         JSON.stringify({
@@ -74,4 +83,17 @@ export class Counter extends Actor<null, string> {
         "local"
     ]
     return { sdk, project, args }
+}
+
+function counter(initialization: string): string {
+    return `
+import { Actor } from "durable-actors"
+${initialization}
+export class Counter extends Actor<null, string> {
+    async read(): Promise<string> {
+        this.broadcast("hello")
+        return this.id + ":" + (await this.getConnections()).length
+    }
+}
+`
 }

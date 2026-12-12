@@ -127,9 +127,10 @@ impl ActorAdmission {
         actor: &ActorKey,
         host: &HostId,
         session: &str,
+        refund: bool,
     ) {
         let activation = Activation::new(organization, actor, host.as_str(), session);
-        if let Err(error) = self.reservations.release(&activation).await {
+        if let Err(error) = self.reservations.release(&activation, refund).await {
             tracing::warn!(organization_id = organization, error = %format!("{error:#}"), "failed launch kept its activation slot");
         }
     }
@@ -184,7 +185,7 @@ impl LifecycleObserver for ActorAdmission {
 #[async_trait]
 pub(super) trait ReservationStore: Send + Sync {
     async fn reserve(&self, activation: &Activation, limits: OrganizationLimits) -> Result<()>;
-    async fn release(&self, activation: &Activation) -> Result<()>;
+    async fn release(&self, activation: &Activation, refund: bool) -> Result<()>;
     async fn observe(&self, activation: &Activation, report: &LifecycleReport) -> Result<()>;
 }
 

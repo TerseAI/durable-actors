@@ -10,7 +10,7 @@ Please follow our [code of conduct](CODE_OF_CONDUCT.md). Report vulnerabilities 
 
 To use Durable Actors in your own application, start with the [language quickstarts](README.md#languages). To develop this repository, install:
 
-- Bun 1.4.2 (the pinned runtime and package manager).
+- Bun 1.4.4 (the pinned runtime and package manager).
 - Rust 1.91+ with Cargo and rustfmt, and a native C/C++ build toolchain.
 - Helm 3 for changes to the Kubernetes chart.
 - Python 3.11+ and uv for changes to `sdk-python`.

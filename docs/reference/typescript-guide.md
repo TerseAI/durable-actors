@@ -376,6 +376,7 @@ export class BankAccount extends Actor {
 - Assigning a `@Persisted` field writes its JSON value through the same SQL execution path as `this.db.exec()`.
 - Reassign objects and arrays to persist changes: `this.messages = [...this.messages, message]`. Nested mutations such as `this.messages.push(message)` only change memory; they are not saved, even at method completion. Assign `undefined` to remove a saved field value rather than using `delete`.
 - Saved fields are restored before persistence tracking begins. Defaults are inserted only for fields missing from SQLite, so adding a persisted property initializes existing actors without replacing their saved values. Initialization does not delete existing rows.
+- A new actor saves its defaults with its first write. Until then, defaults computed at construction, such as `Date.now()` or a random ID, can differ between activations.
 - Bind values with `?` placeholders. Values can be strings, numbers, bigints, byte arrays, or `null`.
 - `exec` keys each row by column name, so a result with duplicate names (such as `SELECT a.id, b.id` from a join) keeps only the last. `this.db.query(sql, ...bindings)` returns `{ columns, rows }` with each row as an array in column order. ORM drivers that read rows by position build on `query`; for Drizzle, use [`durable-actors/drizzle`](#using-drizzle).
 - Actor constructors must accept the opaque `ActorContext` and pass it to `super(context)` before using `this`. Classes without a constructor forward the context automatically.
@@ -510,7 +511,7 @@ export class BankAccount extends Actor {
 }
 ```
 
-`cpu` and `memoryMiB` are requests; `cpuLimit` and `memoryLimitMiB` cap them and must be at least the request. An omitted limit inherits the server default, which may leave CPU uncapped, and is raised to fit your request. The server rejects deployments outside its configured range. Actors without `@Compute` resources start on prewarmed sandboxes, as do sizes the server keeps a spare tier for; other sizes start a new sandbox.
+`cpu` and `memoryMiB` are requests; `cpuLimit` and `memoryLimitMiB` cap them and must be at least the request. An omitted limit inherits the server default, which may leave CPU uncapped, and is raised to fit your request. The server rejects deployments outside its configured range. In a Firecracker microVM, an actor that uses more memory than its limit is stopped: the call in flight fails with the code `out_of_memory`, and the next call starts the actor again from its saved state. Actors without `@Compute` resources start on prewarmed sandboxes, as do sizes the server keeps a spare tier for; other sizes start a new sandbox.
 
 
 ## Using Unchecked<> 

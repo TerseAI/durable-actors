@@ -77,6 +77,7 @@ spec:
             periodSeconds: 10
           env:
             - {name: DURABLE_ACTORS_PROCESS_ROLE, value: {{ $workload.role }}}
+            - {name: DURABLE_ACTORS_SANDBOX_PROVIDER, value: gke}
             - {name: DURABLE_ACTORS_CONTROL_PLANE_BIND, value: "0.0.0.0:7100"}
             - {name: DURABLE_ACTORS_ALARM_POLL_INTERVAL_MS, value: {{ $.Values.alarms.pollIntervalMs | quote }}}
             - {name: DURABLE_ACTORS_POSTGRES_MAX_CONNECTIONS, value: {{ $.Values.postgres.maxConnections | quote }}}

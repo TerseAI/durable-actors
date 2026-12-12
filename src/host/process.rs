@@ -12,7 +12,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{error, info};
 
 use crate::{
-    actor::{ActorExecutorConnection, ActorExecutorListener},
+    actor::{ActorExecutor, ActorExecutorConnection, ActorExecutorListener},
     bundle::ActorRuntime,
     clock::SystemClock,
     control_plane::{ActorJwtVerifier, ActorTokenPurpose, ControlPlaneClient},
@@ -23,6 +23,8 @@ use super::{
     ActorHost, HostEndpoint, HostId, HostLeaseMaintainer, LeaseRenewalTask,
     actor_host::{ActorPhase, ActorStatus},
     config::{ActorHostConfig, ExecutorConfig, HostNetwork, InvocationAuth, LeaseTiming},
+    executor_cgroup::ExecutorCgroup,
+    out_of_memory::MemoryWatchedExecutor,
     telemetry::HostTelemetry,
 };
 
@@ -100,16 +102,10 @@ pub(super) async fn serve_assigned_host(
         sockets.clone(),
     );
     let mut started = false;
+    let mut activated_at_ms = None;
     let initialized = async {
-        let owner_epoch = initialize_executor(
-            &executor_connection,
-            &host,
-            &sockets,
-            &database,
-            &control_plane,
-            telemetry.as_ref(),
-        )
-        .await?;
+        let owner_epoch = host.activate().await?.owner_epoch;
+        activated_at_ms = Some(timings.elapsed_ms());
         let mut ready = HostReadiness {
             initial_reply: None,
             host_id: host_id.clone(),
@@ -139,6 +135,7 @@ pub(super) async fn serve_assigned_host(
         anyhow::Ok(ready)
     }
     .await;
+    timings.actor_activated_at_ms = activated_at_ms;
     let ready = match initialized {
         Ok(ready) => ready,
         Err(error) => {
@@ -170,7 +167,7 @@ pub(super) async fn serve_assigned_host(
     let serving = server_stop.clone();
     let routes = service.router();
     let mut server = Box::pin(async move {
-        axum::serve(listener, routes)
+        axum::serve(crate::entrypoint::accept_options(listener), routes)
             .with_graceful_shutdown(async move { serving.cancelled().await })
             .await
             .context("serve actor host endpoints")
@@ -235,27 +232,6 @@ pub(super) async fn serve_assigned_host(
     unregister_result
 }
 
-async fn initialize_executor(
-    connection: &ActorExecutorConnection,
-    host: &Arc<ActorHost>,
-    sockets: &Arc<super::sockets::HostSockets>,
-    database: &Arc<super::HostDatabase>,
-    control_plane: &Arc<ControlPlaneClient>,
-    telemetry: Option<&HostTelemetry>,
-) -> Result<u64> {
-    connection
-        .mark_ready(
-            host.actor().clone(),
-            Some(sockets.clone()),
-            Some(sockets.clone()),
-            Some(database.background(host.actor().clone())),
-            Some(control_plane.clone()),
-            telemetry.map(HostTelemetry::log_sink),
-        )
-        .await?;
-    Ok(host.activate().await?.owner_epoch)
-}
-
 struct PreparedActorHostResources {
     control_plane: Arc<ControlPlaneClient>,
     storage: Arc<super::storage::HostStorage>,
@@ -316,6 +292,7 @@ async fn prepare_actor_host(
     let stop = CancellationToken::new();
     let credentials = stop.clone().drop_guard();
     let assignment = &config.assignment;
+    let storage_opened = Instant::now();
     let storage = Arc::new(
         super::storage::HostStorage::new(
             config.storage.clone(),
@@ -330,6 +307,10 @@ async fn prepare_actor_host(
         .with_claim(assignment.claim.clone())
         .with_node_cache(node_cache.clone()),
     );
+    tracing::info!(
+        event = "host_storage_opened",
+        duration_ms = storage_opened.elapsed().as_secs_f64() * 1000.0
+    );
     if !assignment.claim.is_new() {
         prepare_slot(storage.as_ref(), node_cache.as_ref());
     }
@@ -341,6 +322,12 @@ async fn prepare_actor_host(
         replication,
         node_cache.clone(),
     );
+    let sockets = Arc::new(super::sockets::HostSockets::new(
+        assignment.actor.clone(),
+        storage.clone(),
+        control_plane.clone(),
+    ));
+    let telemetry = HostTelemetry::from_env(control_plane.authorization())?;
     let started = timings.started_at;
     let storage_ready = async {
         let result = prepare_storage(
@@ -384,7 +371,20 @@ async fn prepare_actor_host(
             .await
         };
         timings.executor_ready_at_ms = Some(started.elapsed().as_secs_f64() * 1_000.0);
-        result
+        let (connection, javascript) = result?;
+        // Attaching needs no database, so it runs while the database opens.
+        connection
+            .mark_ready(
+                assignment.actor.clone(),
+                Some(sockets.clone()),
+                Some(sockets.clone()),
+                Some(database.background(assignment.actor.clone())),
+                Some(control_plane.clone()),
+                telemetry.as_ref().map(HostTelemetry::log_sink),
+            )
+            .await?;
+        timings.executor_attached_at_ms = Some(started.elapsed().as_secs_f64() * 1_000.0);
+        Ok((connection, javascript))
     };
     let (lease, executor) = tokio::join!(storage_ready, executor_ready);
     let (lease, renewal) = lease?;
@@ -396,16 +396,19 @@ async fn prepare_actor_host(
             return Err(error);
         }
     };
-    let sockets = Arc::new(super::sockets::HostSockets::new(
-        assignment.actor.clone(),
-        storage.clone(),
-        control_plane.clone(),
-    ));
-    let telemetry = HostTelemetry::from_env(control_plane.authorization())?;
+    let executor = executor_connection.executor();
+    let executor: Arc<dyn ActorExecutor> = match ExecutorCgroup::from_env() {
+        Some(cgroup) => Arc::new(MemoryWatchedExecutor::new(
+            executor,
+            cgroup,
+            config.resources.memory_limit_mib,
+        )),
+        None => executor,
+    };
     let mut host = ActorHost::new(
         endpoint,
         assignment.actor.clone(),
-        executor_connection.executor(),
+        executor,
         database.clone(),
         sockets.clone(),
     );
@@ -502,6 +505,9 @@ pub(super) struct HostStartupTimings {
     storage_ready_at_ms: Option<f64>,
     database_ready_at_ms: Option<f64>,
     executor_ready_at_ms: Option<f64>,
+    executor_attached_at_ms: Option<f64>,
+    actor_activated_at_ms: Option<f64>,
+    pub(super) assignment_waited_ms: Option<f64>,
     replication_ready_at_ms: Option<f64>,
     javascript_spawned_at_ms: Option<f64>,
     lease_registered_at_ms: Option<f64>,
@@ -518,6 +524,9 @@ impl HostStartupTimings {
             storage_ready_at_ms: None,
             database_ready_at_ms: None,
             executor_ready_at_ms: None,
+            executor_attached_at_ms: None,
+            actor_activated_at_ms: None,
+            assignment_waited_ms: None,
             replication_ready_at_ms: None,
             javascript_spawned_at_ms: None,
             lease_registered_at_ms: None,
@@ -552,6 +561,9 @@ fn log_startup(
         storage_ready_at_ms = timings.storage_ready_at_ms,
         database_ready_at_ms = timings.database_ready_at_ms,
         executor_ready_at_ms = timings.executor_ready_at_ms,
+        executor_attached_at_ms = timings.executor_attached_at_ms,
+        actor_activated_at_ms = timings.actor_activated_at_ms,
+        assignment_waited_ms = timings.assignment_waited_ms,
         replication_ready_at_ms = timings.replication_ready_at_ms,
         javascript_spawned_at_ms = timings.javascript_spawned_at_ms,
         lease_registered_at_ms = timings.lease_registered_at_ms,
@@ -659,12 +671,52 @@ pub(super) fn spawn_executor_process(
 ) -> Result<tokio::process::Child> {
     let socket = listener.socket_path().display().to_string();
     let mut command = executor_command(generic, &socket, runtime);
+    run_as_executor_user(&mut command, listener.socket_path())?;
     // Bun cannot open a socket that its thread can block on, so it inherits its database channel.
     // A Python worker process connects its own.
     if runtime != ActorRuntime::Python {
         listener.inherit_database_channel(&mut command)?;
     }
     command.spawn().context("start actor executor")
+}
+
+/// Leaving root drops all capabilities; `no_new_privs` stops setuid programs regaining them.
+fn run_as_executor_user(command: &mut Command, socket: &std::path::Path) -> Result<()> {
+    let Ok(uid) = std::env::var("DURABLE_ACTORS_EXECUTOR_UID") else {
+        return Ok(());
+    };
+    let uid: u32 = uid.parse().context("DURABLE_ACTORS_EXECUTOR_UID")?;
+    anyhow::ensure!(uid != 0, "the executor cannot run as root");
+    std::fs::set_permissions(socket, std::os::unix::fs::PermissionsExt::from_mode(0o666))?;
+    #[cfg(target_os = "linux")]
+    if let Some(root) = std::env::var_os("DURABLE_ACTORS_EXECUTOR_ROOT") {
+        return enter_root(command, root.into(), uid);
+    }
+    command.uid(uid).gid(uid);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        command.pre_exec(|| Ok(nix::sys::prctl::set_no_new_privs()?));
+    }
+    Ok(())
+}
+
+/// The child leaves root itself: `chroot` needs the capabilities that leaving root drops, and
+/// `Command` leaves root before its own `pre_exec` runs.
+#[cfg(target_os = "linux")]
+fn enter_root(command: &mut Command, root: std::path::PathBuf, uid: u32) -> Result<()> {
+    use nix::unistd::{Gid, Uid, chdir, chroot, setgid, setgroups, setuid};
+    let directory = std::env::current_dir()?;
+    unsafe {
+        command.pre_exec(move || {
+            chroot(&root)?;
+            chdir(&directory)?;
+            setgroups(&[])?;
+            setgid(Gid::from_raw(uid))?;
+            setuid(Uid::from_raw(uid))?;
+            Ok(nix::sys::prctl::set_no_new_privs()?)
+        });
+    }
+    Ok(())
 }
 
 fn executor_command(generic: bool, socket: &str, runtime: ActorRuntime) -> Command {

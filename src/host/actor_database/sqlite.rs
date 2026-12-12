@@ -39,6 +39,26 @@ const MAX_NESTING: usize = 127;
 // A write that would grow the file past this fails with SQLITE_FULL, before the sandbox runs out of disk.
 const MAX_DATABASE_BYTES: i64 = 10_000_000_000;
 
+/// SQLite runs in the host process, outside the actor's memory limit, so the guest caps it.
+pub(crate) fn limit_heap() -> Result<()> {
+    let Some(mib) = std::env::var("DURABLE_ACTORS_SQLITE_HEAP_LIMIT_MIB").ok() else {
+        return Ok(());
+    };
+    let bytes = mib.parse::<i64>()? << 20;
+    unsafe { rusqlite::ffi::sqlite3_hard_heap_limit64(bytes) };
+    Ok(())
+}
+
+pub(crate) fn out_of_memory(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ErrorCode::OutOfMemory
+        )
+    })
+}
+
 pub(crate) struct SqliteDatabase {
     engine: Arc<Mutex<Engine>>,
 }
@@ -48,6 +68,8 @@ pub(crate) struct Executed {
     pub result: Result<DatabaseResult>,
     pub committed: bool,
     pub rows_written: u64,
+    /// The call changed the actor's data, as opposed to storing defaults for its fields.
+    pub wrote: bool,
 }
 
 impl SqliteDatabase {
@@ -95,6 +117,7 @@ struct Engine {
     committed: Arc<AtomicBool>,
     indexes: Indexes,
     index_rows: Cell<u64>,
+    wrote: Cell<bool>,
 }
 
 impl Engine {
@@ -125,6 +148,7 @@ impl Engine {
             committed,
             indexes: Indexes::default(),
             index_rows: Cell::new(0),
+            wrote: Cell::new(false),
         })
     }
 
@@ -149,6 +173,7 @@ impl Engine {
             result,
             committed,
             rows_written,
+            wrote: self.wrote.take(),
         })
     }
 
@@ -169,8 +194,14 @@ impl Engine {
         match call {
             DatabaseCall::Exec { sql, bindings, .. } => return self.exec(&sql, &bindings, rows),
             DatabaseCall::InitializeFields { fields } => self.initialize(&fields)?,
-            DatabaseCall::PersistField { name, value, .. } => self.persist(&name, &value)?,
-            DatabaseCall::DeleteField { name, .. } => self.delete(&name)?,
+            DatabaseCall::PersistField { name, value, .. } => {
+                self.wrote.set(true);
+                self.persist(&name, &value)?
+            }
+            DatabaseCall::DeleteField { name, .. } => {
+                self.wrote.set(true);
+                self.delete(&name)?
+            }
             DatabaseCall::Fields { .. }
             | DatabaseCall::Alarm
             | DatabaseCall::SetAlarm { .. }
@@ -194,6 +225,7 @@ impl Engine {
         // as a commit outside a transaction. The rollback hook clears it if the statement fails.
         if !statement.readonly() {
             self.committed.store(true, Ordering::Relaxed);
+            self.wrote.set(true);
         }
         let result = send_rows(statement, rusqlite::params_from_iter(bindings), rows);
         // Usage reporting never fails the actor's statement.

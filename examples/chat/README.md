@@ -6,7 +6,7 @@ An Express + React chatroom with shared messages and persistent history.
 
 ## Run locally
 
-Requires Bun 1.4.2+.
+Requires Bun 1.4.4+.
 
 ```sh
 bunx durable-actors init chat-example --template chat

@@ -116,6 +116,7 @@ async fn relative_state_directories_are_absolute_in_host_configuration() -> Resu
                 host_state: HostState::Warm,
                 routing_ms: 0.0,
                 outcome: crate::request_traces::RequestOutcome::Completed,
+                error_code: None,
                 metadata: None,
             },
         }])

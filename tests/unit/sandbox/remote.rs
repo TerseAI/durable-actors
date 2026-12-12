@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 struct Cluster {
     creates: AtomicUsize,
@@ -89,6 +90,7 @@ async fn prewarmed_assignment_uses_ready_host_without_creating_a_pod() -> Result
         retires: AtomicUsize::new(0),
     });
     let provider = RemoteSandboxProvider {
+        prestarts: Default::default(),
         name: "gke",
         cluster: cluster.clone(),
         secrets: Arc::new(Secrets::default()),
@@ -114,6 +116,7 @@ fn request() -> Result<EnsureHostRequest> {
             generation: 1,
             sha256: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
         }],
+        disk: None,
     };
     Ok(EnsureHostRequest {
         initial_operation: None,
@@ -141,6 +144,8 @@ fn request() -> Result<EnsureHostRequest> {
         session_id: uuid::Uuid::new_v4().to_string(),
         host_token: "host-jwt".into(),
         slot_token: None,
+        preferred_node: None,
+        reserve_cpu: false,
         jwt_public_keys: "{}".into(),
         otlp_endpoint: None,
         control_plane_url: "http://control:7100".into(),
@@ -158,13 +163,13 @@ fn request() -> Result<EnsureHostRequest> {
 fn a_host_in_a_sandbox_created_for_it_gets_a_token_naming_its_slot() -> Result<()> {
     let mut request = request()?;
     let spare = request.spare.take().unwrap();
-    let environment = assignment_environment(&request, &spare)?;
+    let environment = assignment_environment(&request, Some(&spare))?;
     assert_eq!(environment["DURABLE_ACTORS_HOST_TOKEN"], "host-jwt");
 
     request.slot_token = Some(crate::sandbox::SlotToken(Arc::new(|slot| {
         Ok(format!("host-jwt-in-{slot}"))
     })));
-    let environment = assignment_environment(&request, &spare)?;
+    let environment = assignment_environment(&request, Some(&spare))?;
 
     assert_eq!(environment["DURABLE_ACTORS_HOST_TOKEN"], "host-jwt-in-uid");
     Ok(())
@@ -179,7 +184,7 @@ fn python_assignment_uses_its_manifest_entrypoint() -> Result<()> {
     manifest.files[0].path = "actors.pyz".into();
     request.code_snapshot = Some(manifest.encode()?);
     request.actor_entrypoint = Some("actors.pyz".into());
-    let environment = assignment_environment(&request, request.spare.as_ref().unwrap())?;
+    let environment = assignment_environment(&request, request.spare.as_ref())?;
     assert_eq!(
         environment["DURABLE_ACTORS_ENTRYPOINT"],
         "/customer/actors.pyz"
@@ -212,6 +217,7 @@ impl HostAssignment for ExpiredAssignment {
 #[tokio::test]
 async fn assignment_rejects_a_host_whose_lease_expired_before_its_reply() -> Result<()> {
     let provider = RemoteSandboxProvider {
+        prestarts: Default::default(),
         name: "gke",
         secrets: Arc::new(Secrets::default()),
         cluster: Arc::new(Cluster {
@@ -233,6 +239,7 @@ async fn modal_assignment_failure_retires_the_claimed_spare() -> Result<()> {
         retires: AtomicUsize::new(0),
     });
     let provider = RemoteSandboxProvider {
+        prestarts: Default::default(),
         name: "modal",
         secrets: Arc::new(Secrets::default()),
         cluster: cluster.clone(),
@@ -413,4 +420,130 @@ async fn declined_assignment_operation_has_a_known_outcome() -> Result<()> {
     assert_eq!(decline.message, "é".repeat(2048));
     server.abort();
     Ok(())
+}
+
+struct NoAssignment;
+#[async_trait]
+impl HostAssignment for NoAssignment {
+    async fn assign(
+        &self,
+        _: &SpareHandle,
+        _: HashMap<String, String>,
+        _: CustomerSecrets,
+        _: Option<assignment::InitialOperation>,
+    ) -> Result<ActorHostHandle> {
+        panic!("a host without its secrets is not assigned")
+    }
+}
+
+#[derive(Default)]
+struct ActorCluster {
+    started: AtomicUsize,
+    abandoned: AtomicUsize,
+}
+#[async_trait]
+impl SandboxCluster for ActorCluster {
+    async fn stopped_spares(&self, _: &[SpareHandle]) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    async fn create_spare(&self, _: &CreateSpareRequest) -> Result<SpareHandle> {
+        anyhow::bail!("an actor's VM starts with its assignment")
+    }
+    async fn create_assigned(
+        &self,
+        request: &CreateSpareRequest,
+        assignment: tokio::sync::oneshot::Receiver<Vec<u8>>,
+    ) -> Result<Assigned> {
+        request.placement.as_ref().context("placement missing")?;
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let Ok(assignment) = assignment.await else {
+            self.abandoned.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("assignment abandoned");
+        };
+        let assignment: assignment::AssignmentRequest = serde_json::from_slice(&assignment)?;
+        let spare = SpareHandle {
+            name: request.name.clone(),
+            ..actor_request()?.spare.unwrap()
+        };
+        assert!(
+            !assignment
+                .environment
+                .contains_key("DURABLE_ACTORS_HOST_ROUTE")
+        );
+        let mut environment = assignment.environment;
+        environment.insert("DURABLE_ACTORS_HOST_ROUTE".into(), spare.route.clone());
+        let host = Assign
+            .assign(
+                &spare,
+                environment,
+                assignment.secrets,
+                assignment.operation,
+            )
+            .await?;
+        Ok((spare, host))
+    }
+    fn starts_for_actors(&self) -> bool {
+        true
+    }
+    async fn retire_spare(&self, _: &SpareHandle) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn actor_request() -> Result<EnsureHostRequest> {
+    Ok(EnsureHostRequest {
+        image_ref: format!("registry/runtime@sha256:{}", "a".repeat(64)),
+        ..request()?
+    })
+}
+
+#[tokio::test]
+async fn a_prestarted_sandbox_is_taken_by_its_host_with_secrets_resolved_once() -> Result<()> {
+    let cluster = Arc::new(ActorCluster::default());
+    let secrets = Arc::new(Secrets::default());
+    let provider = RemoteSandboxProvider {
+        prestarts: Default::default(),
+        name: "firecracker",
+        cluster: cluster.clone(),
+        secrets: secrets.clone(),
+        assignment: Arc::new(Assign),
+    };
+    let mut request = actor_request()?;
+    request.spare = None;
+
+    provider.prestart(spare_request(&request), &request.secret_refs);
+    provider.ensure_host(&request).await?;
+
+    assert_eq!(cluster.started.load(Ordering::SeqCst), 1);
+    assert_eq!(secrets.resolved.load(Ordering::SeqCst), 1);
+
+    request.session_id = uuid::Uuid::new_v4().to_string();
+    provider.ensure_host(&request).await?;
+    assert_eq!(cluster.started.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sandbox_whose_secrets_fail_is_abandoned_and_its_start_fails() -> Result<()> {
+    let cluster = Arc::new(ActorCluster::default());
+    let provider = RemoteSandboxProvider {
+        prestarts: Default::default(),
+        name: "firecracker",
+        cluster: cluster.clone(),
+        secrets: Arc::new(UnavailableSecrets),
+        assignment: Arc::new(NoAssignment),
+    };
+    let mut request = actor_request()?;
+    request.spare = None;
+
+    let error = provider.ensure_host(&request).await.unwrap_err();
+
+    assert_eq!(error.to_string(), "secret unavailable");
+    for _ in 0..100 {
+        if cluster.abandoned.load(Ordering::SeqCst) == 1 {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+    anyhow::bail!("the VM's assignment was not abandoned")
 }

@@ -64,6 +64,9 @@ pub(crate) struct UsageBucket {
     pub at_ms: u64,
     pub cpu_cores: Option<f64>,
     pub memory_bytes: Option<u64>,
+    /// The most the sandbox has held since it started, which samples miss between them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_peak_bytes: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]

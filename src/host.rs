@@ -3,10 +3,12 @@ mod actor_host;
 mod assignment;
 mod config;
 pub(crate) mod data;
+pub(crate) mod executor_cgroup;
 pub(crate) mod http;
 mod lease_maintenance;
 mod lifecycle;
 mod memory;
+mod out_of_memory;
 mod persistence;
 mod process;
 pub(crate) mod sockets;
@@ -32,9 +34,12 @@ pub async fn serve_role(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     return_large_allocations_when_freed()?;
+    actor_database::limit_sqlite_heap()?;
     match role {
-        "spare" => serve_spare(shutdown).await,
+        "spare" => Box::pin(serve_spare(shutdown)).await,
         "host" => serve_actor_host(shutdown).await,
+        #[cfg(target_os = "linux")]
+        "firecracker_init" => crate::sandbox::firecracker::guest::run(),
         role => anyhow::bail!("unsupported DURABLE_ACTORS_PROCESS_ROLE {role:?}"),
     }
 }

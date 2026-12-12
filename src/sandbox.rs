@@ -8,6 +8,7 @@ use crate::host::HostId;
 
 pub(crate) mod assignment;
 pub(crate) mod connections;
+pub mod firecracker;
 pub(crate) mod gke;
 mod kube_retry;
 mod local;
@@ -100,6 +101,17 @@ pub struct CreateSpareRequest {
     pub image_ref: String,
     pub canonical_region: String,
     pub resources: ResourceLimits,
+    #[serde(skip)]
+    pub placement: Option<SparePlacement>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SparePlacement {
+    pub actor: crate::actor::ActorKey,
+    /// The actor set its CPU request, so its node reserves it; a default request bursts instead.
+    pub reserve_cpu: bool,
+    pub node: Option<String>,
+    pub code: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -124,6 +136,10 @@ pub struct EnsureHostRequest {
     /// was unknown when the control plane signed it.
     #[serde(skip)]
     pub slot_token: Option<SlotToken>,
+    #[serde(skip)]
+    pub preferred_node: Option<String>,
+    #[serde(skip)]
+    pub reserve_cpu: bool,
     pub jwt_public_keys: String,
     pub control_plane_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,6 +206,8 @@ pub struct ActorHostHandle {
 #[serde(rename_all = "camelCase")]
 pub struct ActorHostProvisioning {
     pub provider: String,
+    #[serde(default)]
+    pub node: String,
     pub resource_id: String,
     pub reused: bool,
     pub started_at_ms: u64,
@@ -200,9 +218,15 @@ pub struct ActorHostProvisioning {
     pub host_ready_observed_at_ms: Option<u64>,
     pub route_read_at_ms: Option<u64>,
     pub completed_at_ms: u64,
-    /// How long resolving the project's secrets took, beside the sandbox's start.
+    /// How long resolving the project's secrets took, beside or ahead of the sandbox's start.
     #[serde(default)]
     pub secrets_ms: Option<u64>,
+    /// From the VM's create to its assignment following, the control plane's own work meanwhile.
+    #[serde(skip)]
+    pub assignment_sent: Option<std::time::Duration>,
+    /// From the VM's create to its host's readiness.
+    #[serde(skip)]
+    pub created: Option<std::time::Duration>,
     #[serde(default)]
     pub command_spawned_at_ms: Option<u64>,
     #[serde(default)]
@@ -250,6 +274,17 @@ impl std::fmt::Display for SandboxRetired {
 
 impl std::error::Error for SandboxRetired {}
 
+#[derive(Debug)]
+pub(crate) struct NoCapacity;
+
+impl std::fmt::Display for NoCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the platform is at capacity; retry shortly")
+    }
+}
+
+impl std::error::Error for NoCapacity {}
+
 #[async_trait]
 pub trait SandboxProvider: Send + Sync {
     async fn prewarm_spares(&self, _spares: &[SpareHandle]) {}
@@ -264,14 +299,30 @@ pub trait SandboxProvider: Send + Sync {
     async fn retire_spare(&self, _request: &SpareHandle) -> Result<()> {
         anyhow::bail!("provider does not support generic spares")
     }
+    fn retirement_proves_stop(&self) -> bool {
+        false
+    }
     async fn stopped_spares(&self, spares: &[SpareHandle]) -> Result<Vec<String>>;
     /// Deletes finished sandboxes; providers whose sandboxes disappear on exit need nothing.
     async fn reap_finished(&self) -> Result<()> {
         Ok(())
     }
 
+    fn prestart(&self, _request: CreateSpareRequest, _secret_refs: &[String]) {}
+    fn abandon_prestart(&self, _name: &str) {}
+    /// Readies sandboxes of these sizes ahead of their first use, in the background.
+    fn prepare_sizes(&self, _resources: Vec<ResourceLimits>) {}
+
     async fn ensure_host(&self, request: &EnsureHostRequest) -> Result<ActorHostHandle>;
     async fn terminate_hosts(&self, request: &TerminateHostsRequest) -> Result<HostTermination>;
+}
+
+pub(crate) fn actor_sandbox_name(session: &str) -> String {
+    format!("do-actor-{session}")
+}
+
+pub(crate) fn actor_sandbox_session(sandbox: &str) -> Option<&str> {
+    sandbox.strip_prefix("do-actor-")
 }
 
 #[derive(Clone)]

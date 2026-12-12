@@ -11,9 +11,10 @@ mod server;
 mod slots;
 mod store;
 
+pub(crate) use bases::upload as upload_base;
 pub(crate) use client::{NodeCacheClient, NodeCacheConnection};
 pub(crate) use restores::{SlotRestored, SlotStorage};
-pub(crate) use slots::SlotFile;
+pub(crate) use slots::{SlotFile, due_base};
 
 const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 /// tokio reads a file through one thread-pool hop per chunk, which at `ReaderStream`'s 4 KiB
@@ -35,13 +36,7 @@ pub async fn serve_node_cache(shutdown: impl Future<Output = ()> + Send + 'stati
     );
     // One client for the node's own base uploads and prepared downloads, with a transfer for each.
     let bucket = match &config.base_bucket {
-        Some(name) => Some(Arc::new(
-            crate::bucket::GcsBucket::for_restore(
-                name,
-                google_cloud_auth::credentials::Builder::default().build()?,
-            )
-            .await?,
-        ) as Arc<dyn crate::bucket::Bucket>),
+        Some(name) => Some(base_bucket(name).await?),
         None => None,
     };
     let slots = Arc::new(
@@ -57,7 +52,7 @@ pub async fn serve_node_cache(shutdown: impl Future<Output = ()> + Send + 'stati
     let listener = TcpListener::bind(config.bind).await?;
     tracing::info!(bind = %config.bind, "node cache is ready");
     let router = server::router(store, slots, tokens, bucket, Some(config.control_plane_url));
-    axum::serve(listener, router)
+    axum::serve(crate::entrypoint::accept_options(listener), router)
         .with_graceful_shutdown(shutdown)
         .await
         .context("serve node cache")
@@ -85,6 +80,56 @@ pub(crate) async fn local_router(
         None,
         None,
     ))
+}
+
+/// Every assignment and resume brings the current keys, so a VM suspended across a rotation
+/// keeps up.
+#[derive(Clone)]
+pub(crate) struct GuestSlotKeys(Arc<keys::HostTokens>);
+
+impl GuestSlotKeys {
+    /// Takes the issuer settings from the host's assignment, which the VM's boot environment lacks.
+    pub(crate) fn set(
+        &self,
+        assignment: &std::collections::HashMap<String, String>,
+        public_keys: &str,
+    ) -> Result<()> {
+        let config = verifier_config(&mut |name| {
+            assignment
+                .get(name)
+                .cloned()
+                .or_else(|| std::env::var(name).ok())
+        })?;
+        self.0
+            .set(crate::control_plane::ActorJwtVerifier::for_scope(
+                public_keys,
+                config.issuer,
+                config.audience,
+                crate::control_plane::ActorTokenPurpose::ControlPlane,
+                config.max_lifetime,
+            )?);
+        Ok(())
+    }
+}
+
+pub(crate) async fn serve_guest_slot(
+    root: PathBuf,
+    control_plane_url: Option<String>,
+) -> Result<GuestSlotKeys> {
+    let directory = root.join(GUEST_CACHE);
+    let store = Arc::new(
+        store::DiskStore::open(directory.clone(), LOCAL_CAPACITY_BYTES, DEFAULT_MAX_ENTRIES)
+            .await?,
+    );
+    let layout = Some(slots::SlotLayout::Guest(root.join("active")));
+    let uploads = bases::BaseUploads::new(None, store.staging().join("bases"));
+    let slots =
+        Arc::new(slots::SqliteSlots::open(directory, layout, store.clone(), uploads).await?);
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 7103)).await?;
+    let keys = keys::HostTokens::unloaded();
+    let router = server::router(store, slots, keys.clone(), None, control_plane_url);
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    Ok(GuestSlotKeys(keys))
 }
 
 struct NodeCacheConfig {
@@ -135,31 +180,46 @@ impl NodeCacheConfig {
                 .filter(|name| !name.is_empty()),
             capacity_bytes,
             max_entries,
-            control_plane_url: control_plane_url.clone(),
-            verifier: keys::VerifierConfig {
-                jwks_url: format!(
-                    "{}{}",
-                    control_plane_url.trim_end_matches('/'),
-                    crate::control_plane::JWKS_PATH
-                ),
-                issuer: get("DURABLE_ACTORS_JWT_ISSUER")
-                    .unwrap_or_else(|| crate::control_plane::DEFAULT_JWT_ISSUER.into()),
-                audience: get("DURABLE_ACTORS_AUTHORITY_JWT_AUDIENCE")
-                    .unwrap_or_else(|| crate::control_plane::DEFAULT_AUTHORITY_AUDIENCE.into()),
-                max_lifetime: Duration::from_secs(
-                    get("DURABLE_ACTORS_JWT_MAX_TTL_SECONDS")
-                        .map(|value| value.parse())
-                        .transpose()
-                        .context("DURABLE_ACTORS_JWT_MAX_TTL_SECONDS must be an integer")?
-                        .unwrap_or(crate::control_plane::DEFAULT_JWT_TTL_SECONDS),
-                ),
-            },
+            verifier: verifier_config(&mut get)?,
+            control_plane_url,
         })
     }
 }
 
+fn verifier_config(get: &mut impl FnMut(&str) -> Option<String>) -> Result<keys::VerifierConfig> {
+    Ok(keys::VerifierConfig {
+        jwks_url: format!(
+            "{}{}",
+            get("DURABLE_ACTORS_CONTROL_PLANE_URL")
+                .context("DURABLE_ACTORS_CONTROL_PLANE_URL is required")?
+                .trim_end_matches('/'),
+            crate::control_plane::JWKS_PATH
+        ),
+        issuer: get("DURABLE_ACTORS_JWT_ISSUER")
+            .unwrap_or_else(|| crate::control_plane::DEFAULT_JWT_ISSUER.into()),
+        audience: get("DURABLE_ACTORS_AUTHORITY_JWT_AUDIENCE")
+            .unwrap_or_else(|| crate::control_plane::DEFAULT_AUTHORITY_AUDIENCE.into()),
+        max_lifetime: Duration::from_secs(
+            get("DURABLE_ACTORS_JWT_MAX_TTL_SECONDS")
+                .map(|value| value.parse())
+                .transpose()
+                .context("DURABLE_ACTORS_JWT_MAX_TTL_SECONDS must be an integer")?
+                .unwrap_or(crate::control_plane::DEFAULT_JWT_TTL_SECONDS),
+        ),
+    })
+}
+
+const GUEST_CACHE: &str = "cache";
+
+pub(crate) async fn base_bucket(name: &str) -> Result<Arc<dyn crate::bucket::Bucket>> {
+    let credentials = google_cloud_auth::credentials::Builder::default().build()?;
+    Ok(Arc::new(
+        crate::bucket::GcsBucket::for_restore(name, credentials).await?,
+    ))
+}
+
 /// Actor state is keyed by a digest of the actor, so paths never carry customer names.
-fn actor_digest(actor: &crate::actor::ActorKey) -> String {
+pub(crate) fn actor_digest(actor: &crate::actor::ActorKey) -> String {
     use aws_lc_rs::digest::{SHA256, digest};
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     URL_SAFE_NO_PAD.encode(digest(&SHA256, actor.storage_key().as_str().as_bytes()).as_ref())

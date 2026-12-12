@@ -123,6 +123,35 @@ async fn parking_moves_a_symlinked_database_directory_without_following_it() -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn a_guest_slot_leaves_a_due_base_for_sandboxd_to_read() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (cache, slot) = (root.path().join("cache"), root.path().join("active"));
+    std::fs::create_dir_all(&slot)?;
+    let store = Arc::new(DiskStore::open(cache.clone(), 1 << 30, 1 << 10).await?);
+    let uploads = BaseUploads::new(None, store.staging().join("bases"));
+    let layout = Some(SlotLayout::Guest(slot.clone()));
+    let slots = SqliteSlots::open(cache, layout, store, uploads).await?;
+    slots.check_out(&actor("one"), "guest", None, false).await?;
+    write_value(&slot.join(DATABASE), 89)?;
+    slots
+        .park(&actor("one"), "guest", snapshot(1), 7, true)
+        .await?;
+
+    let read = |path: &str| {
+        let file = root.path().join(path.trim_start_matches('/'));
+        Ok(file.exists().then(|| std::fs::read(file)).transpose()?)
+    };
+    let (database, snapshot, txid) = due_base(&actor("one"), read)?.unwrap();
+    assert_eq!((snapshot.state_version, txid), (1, 7));
+    assert_eq!(
+        read_value(root.path().join(&database[1..]).parent().unwrap())?,
+        89
+    );
+    assert!(due_base(&actor("two"), read)?.is_none());
+    Ok(())
+}
+
 struct Node {
     root: tempfile::TempDir,
     slots: SqliteSlots,
