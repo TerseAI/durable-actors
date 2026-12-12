@@ -43,6 +43,7 @@ use crate::{
 };
 
 const VMM_OVERHEAD_MIB: u32 = 64;
+const STARTUP_MEMORY_MIB: [u32; 2] = [512, 1024];
 const EXIT_NOTE_GRACE: Duration = Duration::from_millis(250);
 /// A guest too busy to answer in time misses one usage sample.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -141,7 +142,11 @@ impl Vms {
         let (disks, scratch) = (blank(SLOT_IMAGE), blank(SCRATCH_IMAGE));
         let memory = Budget::new(config.memory_mib);
         Arc::new(Self {
-            size_snapshots: Arc::new(SizeSnapshots::new(memory.clone(), snapshots)),
+            size_snapshots: Arc::new(SizeSnapshots::new(
+                memory.clone(),
+                snapshots,
+                startup_sizes(&config).into_iter().collect(),
+            )),
             code: CodeDisks::new(&config),
             memory,
             cpu: Budget::new(config.cpu_millis),
@@ -178,13 +183,8 @@ impl Vms {
         Ok(())
     }
 
-    /// Pulls the default size and every size other nodes of this release shared.
     async fn pull_sizes(self: Arc<Self>) {
-        let mut sizes = self.size_snapshots.shared().await;
-        let default = self.size(&self.config.default_resources);
-        if !sizes.contains(&default) {
-            sizes.push(default);
-        }
+        let sizes = startup_sizes(&self.config);
         futures_util::future::join_all(sizes.into_iter().map(|size| self.prepare_size(size))).await;
     }
 
@@ -359,7 +359,7 @@ impl Vms {
     }
 
     fn size(&self, resources: &ResourceLimits) -> VmSize {
-        VmSize::of(resources).uncapped(resources, self.config.uncapped_vcpus)
+        vm_size(&self.config, resources)
     }
 
     async fn prepare_size(&self, size: VmSize) {
@@ -601,11 +601,7 @@ impl Vms {
             jail,
             bundle.and_then(|bundle| bundle.disk.as_ref()),
         )?;
-        let snapshot = self
-            .size_snapshots
-            .get(&self.config, size)
-            .await?
-            .link(&self.config, jail)?;
+        let snapshot = self.size_snapshots.link(&self.config, size, jail).await?;
         let disk = match parked {
             Some(disk) => disk,
             None => self.disks.take().await?,
@@ -969,6 +965,24 @@ pub(super) async fn load_snapshot(
     };
     served.started.await.context("VM memory not served")?;
     Ok(Some(served.recorded))
+}
+
+/// The default size and the common memory sizes above it, pulled at start and never evicted.
+fn startup_sizes(config: &SandboxdConfig) -> Vec<VmSize> {
+    let default = &config.default_resources;
+    let common = STARTUP_MEMORY_MIB.map(|memory_mib| ResourceLimits {
+        memory_mib,
+        memory_limit_mib: Some(memory_mib),
+        ..default.clone()
+    });
+    std::iter::once(default.clone())
+        .chain(common)
+        .map(|resources| vm_size(config, &resources))
+        .collect()
+}
+
+fn vm_size(config: &SandboxdConfig, resources: &ResourceLimits) -> VmSize {
+    VmSize::of(resources).uncapped(resources, config.uncapped_vcpus)
 }
 
 async fn load(jail: &Jail, memory: serde_json::Value) -> Result<()> {

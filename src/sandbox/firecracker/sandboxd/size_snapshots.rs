@@ -1,7 +1,7 @@
 //! A size snapshot holds no customer code and no secrets.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -28,9 +28,11 @@ const SNAPSHOT_CELL: u32 = 0;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 const MIB: u64 = 1 << 20;
 const GUEST_GATEWAY: &str = "172.16.0.1";
+/// Sizes kept on disk besides the pinned ones; the least recently used goes first.
+const CACHED_SIZES: usize = 16;
 
 pub(super) struct SizeSnapshots {
-    built: Mutex<HashMap<VmSize, Arc<OnceCell<PathBuf>>>>,
+    cache: Mutex<Cache>,
     /// Builds share network namespace 0, so they run one at a time.
     building: tokio::sync::Mutex<()>,
     memory: Arc<Budget>,
@@ -75,46 +77,48 @@ impl SizeSnapshot {
 }
 
 impl SizeSnapshots {
-    pub fn new(memory: Arc<Budget>, store: Option<SnapshotStore>) -> Self {
+    pub fn new(memory: Arc<Budget>, store: Option<SnapshotStore>, pinned: HashSet<VmSize>) -> Self {
         Self {
-            built: Mutex::default(),
+            cache: Mutex::new(Cache::new(pinned)),
             building: tokio::sync::Mutex::new(()),
             memory,
             store,
         }
     }
 
-    pub async fn get(&self, config: &SandboxdConfig, size: VmSize) -> Result<SizeSnapshot> {
-        self.built_once(config, size, false).await
+    /// Links under the cache lock, so eviction cannot remove the snapshot in between.
+    pub async fn link(&self, config: &SandboxdConfig, size: VmSize, jail: &Jail) -> Result<Linked> {
+        loop {
+            let cell = self.obtained(config, size, false).await?;
+            let cache = self.cache.lock().unwrap();
+            if let Some(directory) = cache.current(size, &cell) {
+                return SizeSnapshot::at(directory).link(config, jail);
+            }
+        }
     }
 
-    pub async fn prepare(&self, config: &SandboxdConfig, size: VmSize) -> Result<SizeSnapshot> {
-        self.built_once(config, size, true).await
+    pub async fn get(&self, config: &SandboxdConfig, size: VmSize) -> Result<()> {
+        self.obtained(config, size, false).await.map(drop)
     }
 
-    async fn built_once(
+    pub async fn prepare(&self, config: &SandboxdConfig, size: VmSize) -> Result<()> {
+        self.obtained(config, size, true).await.map(drop)
+    }
+
+    async fn obtained(
         &self,
         config: &SandboxdConfig,
         size: VmSize,
         ahead: bool,
-    ) -> Result<SizeSnapshot> {
-        let cell = self.built.lock().unwrap().entry(size).or_default().clone();
-        let directory = cell
-            .get_or_try_init(|| self.obtain(config, size, ahead))
-            .await?;
-        Ok(SizeSnapshot::at(directory))
-    }
-
-    /// The sizes other nodes of this release built.
-    pub async fn shared(&self) -> Vec<VmSize> {
-        let Some(store) = &self.store else {
-            return Vec::new();
-        };
-        store.sizes().await.unwrap_or_else(|error| {
-            tracing::warn!(event = "firecracker_size_snapshots_not_listed",
-                error = %format!("{error:#}"), "sizes left to their first VMs");
-            Vec::new()
-        })
+    ) -> Result<Arc<OnceCell<PathBuf>>> {
+        let cell = self.cache.lock().unwrap().used(size);
+        if !cell.initialized() {
+            cell.get_or_try_init(|| self.obtain(config, size, ahead))
+                .await?;
+            let evicted = self.cache.lock().unwrap().evict(CACHED_SIZES);
+            tokio::spawn(remove_evicted(evicted));
+        }
+        Ok(cell)
     }
 
     /// Shares the hot pages a restore of `size` recorded, so other nodes skip recording them.
@@ -165,6 +169,67 @@ impl SizeSnapshots {
         self.memory
             .take(u64::from(size.memory_mib))
             .ok_or_else(|| MemoryFull.into())
+    }
+}
+
+/// Size snapshot directories by size, with when each size was last used.
+struct Cache {
+    sizes: HashMap<VmSize, (Arc<OnceCell<PathBuf>>, u64)>,
+    pinned: HashSet<VmSize>,
+    clock: u64,
+}
+
+impl Cache {
+    fn new(pinned: HashSet<VmSize>) -> Self {
+        Self {
+            sizes: HashMap::new(),
+            pinned,
+            clock: 0,
+        }
+    }
+
+    fn used(&mut self, size: VmSize) -> Arc<OnceCell<PathBuf>> {
+        self.clock += 1;
+        let (cell, used) = self.sizes.entry(size).or_default();
+        *used = self.clock;
+        cell.clone()
+    }
+
+    fn current(&self, size: VmSize, cell: &Arc<OnceCell<PathBuf>>) -> Option<&PathBuf> {
+        let (current, _) = self.sizes.get(&size)?;
+        Arc::ptr_eq(current, cell).then(|| current.get()).flatten()
+    }
+
+    /// Moves evicted directories aside, so a size obtained again gets a fresh directory.
+    fn evict(&mut self, capacity: usize) -> Vec<PathBuf> {
+        let mut evictable: Vec<_> = self
+            .sizes
+            .iter()
+            .filter(|(size, (cell, _))| !self.pinned.contains(size) && cell.initialized())
+            .map(|(size, (_, used))| (*used, *size))
+            .collect();
+        evictable.sort_unstable_by_key(|(used, _)| *used);
+        let excess = evictable.len().saturating_sub(capacity);
+        evictable
+            .into_iter()
+            .take(excess)
+            .filter_map(|(_, size)| {
+                let (cell, _) = self.sizes.remove(&size)?;
+                let directory = cell.get()?;
+                let evicted = directory.with_extension(format!("evicted-{}", self.clock));
+                std::fs::rename(directory, &evicted).ok()?;
+                Some(evicted)
+            })
+            .collect()
+    }
+}
+
+async fn remove_evicted(directories: Vec<PathBuf>) {
+    for directory in directories {
+        if let Err(error) = tokio::fs::remove_dir_all(&directory).await {
+            tracing::warn!(event = "firecracker_size_snapshot_not_removed",
+                directory = %directory.display(), %error, "evicted size snapshot left on disk");
+        }
     }
 }
 
@@ -391,3 +456,7 @@ fn guest_code_cache(url: &str) -> Result<String> {
     url.set_host(Some(GUEST_GATEWAY))?;
     Ok(url.to_string())
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/sandbox/firecracker/size_snapshots.rs"]
+mod tests;

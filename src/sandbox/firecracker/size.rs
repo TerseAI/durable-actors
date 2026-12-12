@@ -34,14 +34,6 @@ impl VmSize {
     pub fn key(self) -> String {
         format!("v{}-m{}", self.vcpus, self.memory_mib)
     }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        let (vcpus, memory_mib) = key.strip_prefix('v')?.split_once("-m")?;
-        Some(Self {
-            vcpus: vcpus.parse().ok()?,
-            memory_mib: memory_mib.parse().ok()?,
-        })
-    }
 }
 
 pub(crate) fn executor_memory_max_bytes(resources: &ResourceLimits) -> u64 {
