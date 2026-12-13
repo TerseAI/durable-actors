@@ -21,6 +21,8 @@ use super::{
 };
 
 const CONTROL_PLANE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PREWARM_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
+const PREWARM_ATTEMPTS: u32 = 5;
 
 #[derive(Clone)]
 pub struct ControlPlaneClient {
@@ -193,13 +195,35 @@ impl ControlPlaneClient {
         Self::from_channel(channel, token.as_ref())
     }
 
+    /// A lost connect is retried on a new socket rather than waiting out the whole connect timeout.
     pub(crate) async fn prewarm(endpoint: &str) -> Result<Self> {
-        let channel = control_plane_endpoint(endpoint)?
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .keep_alive_while_idle(true)
-            .connect()
-            .await
-            .context("prewarm actor control-plane connection")?;
+        let started = std::time::Instant::now();
+        let mut attempts = 0;
+        let channel = loop {
+            attempts += 1;
+            let connected = control_plane_endpoint(endpoint)?
+                .connect_timeout(PREWARM_ATTEMPT_TIMEOUT)
+                .http2_keep_alive_interval(Duration::from_secs(30))
+                .keep_alive_while_idle(true)
+                .connect()
+                .await;
+            match connected {
+                Ok(channel) => break channel,
+                Err(error) if attempts < PREWARM_ATTEMPTS => {
+                    tracing::warn!(event = "control_plane_prewarm_retried", attempts, error = %error);
+                }
+                Err(error) => {
+                    return Err(
+                        anyhow::Error::new(error).context("prewarm actor control-plane connection")
+                    );
+                }
+            }
+        };
+        tracing::info!(
+            event = "control_plane_prewarmed",
+            attempts,
+            duration_ms = started.elapsed().as_secs_f64() * 1000.0
+        );
         Self::from_channel(channel, "unassigned-spare")
     }
 

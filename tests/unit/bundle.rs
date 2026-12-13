@@ -45,6 +45,7 @@ async fn bundle_downloads_are_bounded_until_their_bodies_finish() -> Result<()> 
         files: std::iter::once(artifact("actors.mjs", b"code"))
             .chain((1..12).map(|index| artifact(&format!("python/{index}.py"), b"code")))
             .collect(),
+        disk: None,
     };
     let root = tempfile::tempdir()?;
     let directory = root.path().to_owned();
@@ -119,6 +120,30 @@ async fn streamed_code_is_published_only_after_its_digest_matches() -> Result<()
 }
 
 #[tokio::test]
+async fn a_root_marked_with_its_bundle_is_not_downloaded_again() -> Result<()> {
+    use google_cloud_auth::credentials::anonymous;
+
+    let root = tempfile::tempdir()?;
+    let bundle = ActorBundle {
+        bucket: "code-bucket".into(),
+        files: vec![artifact("actors.mjs", b"code")],
+        disk: None,
+    };
+    tokio::fs::write(root.path().join(MARKER), bundle.key()).await?;
+    let unreachable = Storage::builder()
+        .with_endpoint("http://127.0.0.1:1")
+        .with_credentials(anonymous::Builder::new().build())
+        .build()
+        .await?;
+
+    bundle.install(root.path(), &unreachable, None).await?;
+
+    tokio::fs::write(root.path().join(MARKER), "another bundle").await?;
+    assert!(!bundle.installed_in(root.path()).await);
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_code_downloads_preserve_existing_files_and_remove_staging() -> Result<()> {
     let root = tempfile::tempdir()?;
     tokio::fs::write(root.path().join("actors.mjs"), b"old").await?;
@@ -148,7 +173,12 @@ async fn interrupted_code_downloads_preserve_existing_files_and_remove_staging()
 #[tokio::test]
 async fn artifact_paths_cannot_escape_the_sandbox_code_directory() -> Result<()> {
     let root = tempfile::tempdir()?;
-    for path in ["../outside.mjs", "/outside.mjs", "nested/../../outside.mjs"] {
+    for path in [
+        "../outside.mjs",
+        "/outside.mjs",
+        "nested/../../outside.mjs",
+        MARKER,
+    ] {
         assert!(
             install_file(
                 root.path(),
@@ -174,6 +204,7 @@ fn python_code_manifests_include_the_entrypoint_and_installed_dependencies() -> 
             artifact("actors.pyz", b"code"),
             artifact("python/dependency/module.so", b"native"),
         ],
+        disk: None,
     };
     let decoded = ActorBundle::decode(&manifest.encode()?)?;
     assert_eq!(decoded.entrypoint()?, "actors.pyz");
@@ -230,6 +261,7 @@ async fn node_cache_hits_skip_gcs_and_misses_fill_the_cache() -> Result<()> {
     let bundle = ActorBundle {
         bucket: "code-bucket".into(),
         files: vec![cached, missing.clone()],
+        disk: None,
     };
     let root = tempfile::tempdir()?;
 
@@ -270,4 +302,37 @@ async fn serve(
     let url = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move { axum::serve(listener, routes).await });
     Ok((url, tokio_util::task::AbortOnDropHandle::new(server)))
+}
+
+#[test]
+fn a_disk_travels_with_the_bundle_and_its_absence_changes_no_encoding() -> Result<()> {
+    let mut bundle = ActorBundle {
+        bucket: "code-bucket".into(),
+        files: vec![artifact("actors.mjs", b"code")],
+        disk: None,
+    };
+    let encoded = bundle.encode()?;
+    assert!(!String::from_utf8(URL_SAFE_NO_PAD.decode(&encoded[4..])?)?.contains("disk"));
+    bundle.disk = Some(DeploymentDisk {
+        bucket: "code-bucket".into(),
+        object: "artifacts/1/disk.squashfs".into(),
+        generation: 7,
+        sha256: checksum(b"disk"),
+    });
+    let decoded = ActorBundle::decode(&bundle.encode()?)?;
+    assert_eq!(decoded.disk.map(|disk| disk.generation), Some(7));
+    bundle.disk.as_mut().unwrap().generation = 0;
+    assert!(bundle.encode().is_err());
+    assert!(validate_path(".environment/usr/bin/git").is_err());
+    Ok(())
+}
+
+#[test]
+fn the_key_matches_the_one_the_sdk_writes_on_a_disk() {
+    let bundle = ActorBundle {
+        bucket: "code-bucket".into(),
+        files: vec![artifact("lib/a.js", b"a"), artifact("actors.mjs", b"code")],
+        disk: None,
+    };
+    assert_eq!(bundle.key(), "e77wCUqVgxPEpHWSTAcwI7sFgHg--YsRXzwnEM9EKkc");
 }

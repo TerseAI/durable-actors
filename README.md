@@ -37,7 +37,7 @@ bunx terse-cli@latest install
 
 ### 1. Create your project
 
-Install Bun 1.4.2+.
+Install Bun 1.4.4+.
 
 ```sh
 bunx durable-actors init my-actors

@@ -18,6 +18,9 @@ use tokio::io::AsyncWriteExt;
 use crate::node_cache::NodeCacheClient;
 
 const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+pub(crate) const MARKER: &str = ".durable-actors-bundle";
+/// Where a deployment disk holds the project's image.
+pub(crate) const ENVIRONMENT: &str = ".environment";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActorRuntime {
@@ -42,6 +45,8 @@ impl ActorRuntime {
 pub(crate) struct ActorBundle {
     pub bucket: String,
     pub files: Vec<BundleFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DeploymentDisk>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,6 +56,30 @@ pub(crate) struct BundleFile {
     pub object: String,
     pub generation: i64,
     pub sha256: String,
+}
+
+/// A squashfs built at deploy time: the files, compiled, with the [`MARKER`], and the project's
+/// image under [`ENVIRONMENT`] when it has one.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeploymentDisk {
+    pub bucket: String,
+    pub object: String,
+    pub generation: i64,
+    pub sha256: String,
+}
+
+impl DeploymentDisk {
+    pub async fn download_to(&self, destination: &Path, storage: &Storage) -> Result<()> {
+        let bucket = format!("projects/_/buckets/{}", self.bucket);
+        let chunks = read(storage, &bucket, &self.object, self.generation).await?;
+        write_verified(destination, &self.sha256, chunks).await
+    }
+
+    fn validate(&self) -> Result<()> {
+        crate::storage::validate_bucket(&self.bucket)?;
+        validate_identity(&self.object, self.generation, &self.sha256)
+    }
 }
 
 impl ActorBundle {
@@ -81,6 +110,9 @@ impl ActorBundle {
         cache: Option<&NodeCacheClient>,
     ) -> Result<usize> {
         self.validate()?;
+        if self.installed_in(root).await {
+            return Ok(0);
+        }
         let bucket = format!("projects/_/buckets/{}", self.bucket);
         let hits = AtomicUsize::new(0);
         futures_util::stream::iter(self.files.iter().map(Ok))
@@ -103,6 +135,26 @@ impl ActorBundle {
         Ok(hits.into_inner())
     }
 
+    pub fn key(&self) -> String {
+        let mut files: Vec<_> = self
+            .files
+            .iter()
+            .map(|file| (&file.path, &file.sha256))
+            .collect();
+        files.sort();
+        let mut hash = Digest::new(&SHA256);
+        for (path, sha256) in files {
+            hash.update(format!("{path}\0{sha256}\n").as_bytes());
+        }
+        URL_SAFE_NO_PAD.encode(hash.finish().as_ref())
+    }
+
+    pub async fn installed_in(&self, root: &Path) -> bool {
+        tokio::fs::read_to_string(root.join(MARKER))
+            .await
+            .is_ok_and(|marked| marked == self.key())
+    }
+
     pub fn entrypoint(&self) -> Result<&str> {
         let names: Vec<_> = self
             .files
@@ -122,16 +174,22 @@ impl ActorBundle {
         for file in &self.files {
             validate_path(&file.path)?;
             ensure!(paths.insert(&file.path), "duplicate artifact path");
-            ensure!(
-                file.generation > 0
-                    && !file.object.is_empty()
-                    && URL_SAFE_NO_PAD.decode(&file.sha256)?.len() == 32,
-                "invalid artifact identity"
-            );
+            validate_identity(&file.object, file.generation, &file.sha256)?;
+        }
+        if let Some(disk) = &self.disk {
+            disk.validate()?;
         }
         self.entrypoint()?;
         Ok(())
     }
+}
+
+fn validate_identity(object: &str, generation: i64, sha256: &str) -> Result<()> {
+    ensure!(
+        generation > 0 && !object.is_empty() && URL_SAFE_NO_PAD.decode(sha256)?.len() == 32,
+        "invalid artifact identity"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -163,18 +221,30 @@ async fn install_cached(root: &Path, file: &BundleFile, cache: &NodeCacheClient)
 }
 
 async fn download(root: &Path, file: &BundleFile, storage: &Storage, bucket: &str) -> Result<()> {
+    let chunks = read(storage, bucket, &file.object, file.generation).await?;
+    install_file(root, file, chunks).await
+}
+
+async fn read(
+    storage: &Storage,
+    bucket: &str,
+    object: &str,
+    generation: i64,
+) -> Result<impl Stream<Item = Result<Bytes>>> {
     let response = storage
-        .read_object(bucket, &file.object)
-        .set_generation(file.generation)
+        .read_object(bucket, object)
+        .set_generation(generation)
         .send()
         .await?;
-    let chunks = futures_util::stream::try_unfold(response, |mut response| async {
-        match response.next().await {
-            Some(chunk) => Ok(Some((chunk?, response))),
-            None => anyhow::Ok(None),
-        }
-    });
-    install_file(root, file, chunks).await
+    Ok(futures_util::stream::try_unfold(
+        response,
+        |mut response| async {
+            match response.next().await {
+                Some(chunk) => Ok(Some((chunk?, response))),
+                None => anyhow::Ok(None),
+            }
+        },
+    ))
 }
 
 fn fill_cache(cache: NodeCacheClient, digest: String, path: std::path::PathBuf) {
@@ -191,10 +261,20 @@ async fn install_file(
     chunks: impl Stream<Item = Result<Bytes>>,
 ) -> Result<()> {
     validate_path(&artifact.path)?;
-    let destination = root.join(&artifact.path);
+    write_verified(&root.join(&artifact.path), &artifact.sha256, chunks).await
+}
+
+async fn write_verified(
+    destination: &Path,
+    sha256: &str,
+    chunks: impl Stream<Item = Result<Bytes>>,
+) -> Result<()> {
     let parent = destination.parent().context("artifact parent missing")?;
     tokio::fs::create_dir_all(parent).await?;
-    let temporary = tempfile::NamedTempFile::new_in(parent)?;
+    // The executor runs as another user.
+    let temporary = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))
+        .tempfile_in(parent)?;
     let mut file = tokio::fs::File::from_std(temporary.reopen()?);
     let mut hash = Digest::new(&SHA256);
     futures_util::pin_mut!(chunks);
@@ -204,7 +284,7 @@ async fn install_file(
     }
     file.flush().await?;
     ensure!(
-        URL_SAFE_NO_PAD.encode(hash.finish().as_ref()) == artifact.sha256,
+        URL_SAFE_NO_PAD.encode(hash.finish().as_ref()) == sha256,
         "artifact digest mismatch"
     );
     drop(file);
@@ -219,6 +299,11 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
                 .components()
                 .all(|part| matches!(part, Component::Normal(_))),
         "artifact path must stay inside the customer directory"
+    );
+    ensure!(path != MARKER, "artifact path {MARKER} is reserved");
+    ensure!(
+        !path.starts_with(ENVIRONMENT),
+        "artifact paths starting with {ENVIRONMENT} are reserved"
     );
     Ok(())
 }

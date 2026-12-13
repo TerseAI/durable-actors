@@ -1,6 +1,6 @@
 # Actors
 
-Requires Bun 1.4.2+ on your PATH.
+Requires Bun 1.4.4+ on your PATH.
 
 ```sh
 bun install

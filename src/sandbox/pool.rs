@@ -8,6 +8,7 @@ use super::{CreateSpareRequest, ResourceLimits, SandboxProvider, SpareHandle, Sp
 use crate::{
     actor::ActorKey,
     control_plane::admin::{AdminRegistry, HostLaunchSpec},
+    host_leases::AbandonedLeases,
     platform_events::{PlatformEvents, sandboxes::SandboxClaim},
     postgres::PostgresDatabase,
 };
@@ -67,6 +68,7 @@ const STATUS_INTERVAL_MS: u64 = 60_000;
 
 /// How often an assignment in flight extends its sandbox's claim, which lasts 120 seconds.
 const CLAIM_EXTENSION_INTERVAL: Duration = Duration::from_secs(30);
+const RETIRE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How often a request waiting for a claimed host looks at it: soon at first, as most
 /// assignments take milliseconds, then rarely, as one running a long first call may take minutes.
@@ -79,6 +81,7 @@ pub(crate) struct SparePool {
     pub config: PoolConfig,
     runtime_images: Option<crate::control_plane::RuntimeImages>,
     claims: Arc<dyn PlatformEvents<SandboxClaim>>,
+    abandoned_leases: Option<Arc<dyn AbandonedLeases>>,
     heartbeat: std::sync::atomic::AtomicU64,
     status_reported: std::sync::atomic::AtomicU64,
     refills: replenishment::RefillTurns,
@@ -97,16 +100,19 @@ impl SparePool {
             config,
             None,
             Arc::new(crate::platform_events::NoPlatformEvents),
+            None,
         )
     }
 
-    /// `claims` records which actor each claimed sandbox runs.
+    /// `claims` records which actor each claimed sandbox runs. `abandoned_leases` ends the lease
+    /// of a host whose sandbox the provider reports stopped.
     pub fn with_runtime_images(
         database: PostgresDatabase,
         provider: Arc<dyn SandboxProvider>,
         config: PoolConfig,
         runtime_images: Option<crate::control_plane::RuntimeImages>,
         claims: Arc<dyn PlatformEvents<SandboxClaim>>,
+        abandoned_leases: Option<Arc<dyn AbandonedLeases>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             store: PoolStore(database, config.kind),
@@ -114,6 +120,7 @@ impl SparePool {
             config,
             runtime_images,
             claims,
+            abandoned_leases,
             heartbeat: now_ms().into(),
             status_reported: 0.into(),
             refills: Default::default(),
@@ -203,7 +210,7 @@ impl SparePool {
         config_key: &str,
         actor: Option<&ActorKey>,
     ) -> Result<()> {
-        let name = format!("do-actor-{session}");
+        let name = super::actor_sandbox_name(session);
         let [project_id, actor_name, actor_id] = claims::columns(actor);
         self.store.0.execute(
             "INSERT INTO durable_actors_spares (name, pool_key, status, host_id, host_config_key, project_id, actor_name, actor_id, expires_at) \
@@ -553,6 +560,7 @@ impl SparePool {
             canonical_region: region.clone(),
             resources: tier.resources.clone(),
             kind: self.config.kind,
+            placement: None,
         };
         let handle = tokio::time::timeout(
             Duration::from_secs(110),
@@ -589,14 +597,31 @@ impl SparePool {
     }
 
     async fn retire(&self, handle: SpareHandle) -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(30), self.provider.retire_spare(&handle))
+        tokio::time::timeout(RETIRE_TIMEOUT, self.provider.retire_spare(&handle))
             .await
             .context("spare retirement timed out")??;
+        let retired = match self.provider.retirement_proves_stop() {
+            true => {
+                let stopped = self
+                    .store
+                    .0
+                    .connection()
+                    .await?
+                    .query(
+                        "SELECT name, host_id, project_id, actor_name, actor_id \
+                         FROM durable_actors_spares WHERE name = $1 AND status = 'retiring'",
+                        &[&handle.name],
+                    )
+                    .await?;
+                self.release_leases(&stopped).await
+            }
+            false => vec![handle.name],
+        };
         self.store
             .0
             .execute(
-                "DELETE FROM durable_actors_spares WHERE name = $1 AND status = 'retiring'",
-                &[&handle.name],
+                "DELETE FROM durable_actors_spares WHERE name = ANY($1) AND status = 'retiring'",
+                &[&retired],
             )
             .await?;
         Ok(())

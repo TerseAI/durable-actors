@@ -143,7 +143,7 @@ async fn copy(mut source: std::fs::File, staging: &Path) -> Result<tempfile::Tem
     .await?
 }
 
-async fn upload(bucket: &dyn Bucket, copy: &Path, snapshot: &SnapshotRef, txid: u64) {
+pub(crate) async fn upload(bucket: &dyn Bucket, copy: &Path, snapshot: &SnapshotRef, txid: u64) {
     let started = Instant::now();
     let (uploaded, resources) = crate::process_usage::measure(crate::bucket::upload_sqlite_base(
         bucket, snapshot, txid, copy,

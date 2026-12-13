@@ -34,14 +34,14 @@ pub struct PlatformTelemetryConfig {
     pub token_file: PathBuf,
 }
 
-pub(super) struct OtlpPlatformEvents {
+pub(crate) struct OtlpPlatformEvents {
     logger: SdkLogger,
     // Flushes buffered events when the process shuts down.
     _provider: SdkLoggerProvider,
 }
 
 impl OtlpPlatformEvents {
-    pub(super) fn connect(config: &PlatformTelemetryConfig, gateway_id: &str) -> Result<Self> {
+    pub(crate) fn connect(config: &PlatformTelemetryConfig, gateway_id: &str) -> Result<Self> {
         let exporter = LogExporter::builder()
             .with_tonic()
             .with_endpoint(&config.endpoint)

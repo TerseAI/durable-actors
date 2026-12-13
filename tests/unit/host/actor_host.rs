@@ -43,6 +43,8 @@ mod rows;
 mod sqlite;
 use sqlite::{exec, fields, persist_fields, replication, write_fields};
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(900);
+
 fn counter() -> ActorKey {
     ActorKey {
         project_id: "default".into(),
@@ -60,7 +62,14 @@ fn create_host(
     replication: Arc<dyn crate::litestream::Replicator>,
 ) -> ActorHost {
     let database = HostDatabase::new(endpoint.clone(), storage, writer, replication, None);
-    ActorHost::new(endpoint, counter(), executor, database, publisher)
+    ActorHost::new(
+        endpoint,
+        counter(),
+        executor,
+        database,
+        publisher,
+        REQUEST_TIMEOUT,
+    )
 }
 
 type RestoredDatabase = (Value, Vec<Vec<SqlValue>>);
@@ -198,6 +207,133 @@ async fn commits_fields_and_sql_and_recovers_them_at_one_version() -> Result<()>
     Ok(())
 }
 
+/// Stores a new actor's defaults as its hydration does, then reads its fields, and increments
+/// `count` when asked to write. A restored actor's fields are read as stored.
+struct DefaultsExecutor;
+
+#[async_trait]
+impl ActorExecutor for DefaultsExecutor {
+    fn supports(&self, _: &str) -> bool {
+        true
+    }
+    async fn invoke(
+        &self,
+        invocation: ActorMethodInvocation,
+        database: Arc<dyn ActorDatabase>,
+    ) -> Result<ActorMethodOutcome> {
+        if invocation.request_id != "restored" {
+            let defaults = [("count", "0"), ("label", "\"new\"")]
+                .into_iter()
+                .map(|(name, value)| {
+                    Ok((
+                        name.to_owned(),
+                        serde_json::value::RawValue::from_string(value.into())?,
+                    ))
+                })
+                .collect::<Result<_>>()?;
+            database
+                .call(
+                    DatabaseCall::InitializeFields { fields: defaults },
+                    rows::ignored(),
+                )
+                .await?;
+        }
+        if invocation.request_id == "assign-default" {
+            persist_fields(&*database, json!({"label": "new"}), true).await?;
+            anyhow::bail!("the method throws after assigning");
+        }
+        let mut values = fields(&*database).await?;
+        if invocation.request_id.starts_with("write") {
+            values["count"] = json!(values["count"].as_u64().unwrap_or(0) + 1);
+            persist_fields(&*database, json!({"count": values["count"]}), false).await?;
+        }
+        database.call(DatabaseCall::Commit, rows::ignored()).await?;
+        Ok(ActorMethodOutcome::Completed {
+            result: values.into(),
+            effects: vec![],
+        })
+    }
+}
+
+async fn defaults_host(storage: FakeAuthority, writes: Arc<FakeStateTransport>) -> ActorHost {
+    create_host(
+        HostEndpoint {
+            id: super::super::HostId::new("host-1"),
+            route: "http://host.invalid/".into(),
+        },
+        Arc::new(DefaultsExecutor),
+        Arc::new(storage),
+        writes,
+        Arc::new(EmptySocketPublisher),
+        replication().await,
+    )
+}
+
+fn returned(value: Value) -> ActorExecutionResult {
+    ActorExecutionResult::Completed {
+        result: value.into(),
+        effects: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn reads_on_a_new_actor_persist_nothing() -> Result<()> {
+    let writes = Arc::new(FakeStateTransport::default());
+    let host = defaults_host(FakeAuthority::default(), writes.clone()).await;
+    for request in ["read-1", "read-2"] {
+        assert_eq!(
+            invoke(&host, request).await?,
+            returned(json!({"count": 0, "label": "new"}))
+        );
+    }
+    host.drain(Duration::from_secs(1)).await?;
+    assert!(writes.writes.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_actors_first_write_saves_its_defaults_with_it() -> Result<()> {
+    let writes = Arc::new(FakeStateTransport::default());
+    let host = defaults_host(FakeAuthority::default(), writes.clone()).await;
+    invoke(&host, "read").await?;
+    assert_eq!(
+        invoke(&host, "write").await?,
+        returned(json!({"count": 1, "label": "new"}))
+    );
+    host.drain(Duration::from_secs(1)).await?;
+    let snapshots = writes.writes.lock().unwrap().clone();
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "the first write is the first publication"
+    );
+
+    let restored = defaults_host(
+        FakeAuthority {
+            initial_state: Some((1, snapshots[0].clone())),
+            ..Default::default()
+        },
+        writes.clone(),
+    )
+    .await;
+    assert_eq!(
+        invoke(&restored, "restored").await?,
+        returned(json!({"count": 1, "label": "new"}))
+    );
+    restored.drain(Duration::from_secs(1)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn assigning_a_new_actors_default_saves_it_immediately() -> Result<()> {
+    let writes = Arc::new(FakeStateTransport::default());
+    let host = defaults_host(FakeAuthority::default(), writes.clone()).await;
+    let _ = invoke(&host, "assign-default").await?;
+    assert_eq!(writes.writes.lock().unwrap().len(), 1);
+    host.drain(Duration::from_secs(1)).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn ordinary_methods_execute_and_commit_without_a_socket_gateway() -> Result<()> {
     let executor = Arc::new(IncrementingExecutor {
@@ -324,7 +460,7 @@ impl ActorExecutor for SerialAdmissionExecutor {
     }
 }
 
-struct ExhaustedExecutor;
+struct ExhaustedExecutor(&'static str);
 
 #[tokio::test]
 async fn reentrant_completions_commit_in_snapshot_order_even_when_delivered_out_of_order()
@@ -675,6 +811,72 @@ async fn application_errors_preserve_the_worker_and_committed_state() -> Result<
     }
     assert_eq!(invoke(&host, "after-failure").await?, completed(2));
     host.drain(Duration::from_secs(1)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_call_past_its_time_limit_fails_and_stops_the_host_without_committing() -> Result<()> {
+    struct HangingExecutor;
+
+    #[async_trait]
+    impl ActorExecutor for HangingExecutor {
+        fn supports(&self, _: &str) -> bool {
+            true
+        }
+
+        async fn invoke(
+            &self,
+            _: ActorMethodInvocation,
+            database: Arc<dyn ActorDatabase>,
+        ) -> Result<ActorMethodOutcome> {
+            persist_fields(&*database, json!({"count": 999}), false).await?;
+            std::future::pending().await
+        }
+
+        async fn evict(&self, _: bool, _: Arc<dyn ActorDatabase>) -> Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    let endpoint = HostEndpoint {
+        id: super::super::HostId::new("host-1"),
+        route: "http://host.invalid/".into(),
+    };
+    let state = Arc::new(FakeStateTransport::default());
+    let authority = Arc::new(FakeAuthority {
+        persisted: Some(state.clone()),
+        ..Default::default()
+    });
+    let database = HostDatabase::new(
+        endpoint.clone(),
+        authority,
+        state.clone(),
+        replication().await,
+        None,
+    );
+    let host = ActorHost::new(
+        endpoint,
+        counter(),
+        Arc::new(HangingExecutor),
+        database,
+        Arc::new(EmptySocketPublisher),
+        Duration::from_millis(50),
+    );
+    let result = tokio::time::timeout(Duration::from_secs(2), invoke(&host, "hang")).await??;
+    assert!(
+        matches!(result, ActorExecutionResult::Failed { failure } if failure.code == "timed_out")
+    );
+    let mut status = host.status();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        status.wait_for(|status| status.phase == ActorPhase::Stopped),
+    )
+    .await??;
+    assert_eq!(
+        invoke(&host, "next").await?,
+        ActorExecutionResult::HostUnavailable
+    );
+    assert!(state.writes.lock().unwrap().is_empty());
     Ok(())
 }
 
@@ -1238,8 +1440,8 @@ impl ActorExecutor for ExhaustedExecutor {
         _database: Arc<dyn ActorDatabase>,
     ) -> Result<ActorMethodOutcome> {
         Ok(ActorMethodOutcome::Failed(ActorInvocationFailure {
-            code: "resource_exhausted".into(),
-            message: "actor session message is too large".into(),
+            code: self.0.into(),
+            message: "actor used too much of a resource".into(),
         }))
     }
 }
@@ -1603,6 +1805,7 @@ async fn early_database_preparation_restores_once_without_hydrating_customer_cod
         executor.clone(),
         database,
         Arc::new(EmptySocketPublisher),
+        REQUEST_TIMEOUT,
     );
     assert_eq!(host.activate().await?.state_version, 3);
     host.activate().await?;
@@ -2023,24 +2226,128 @@ async fn retries_an_ambiguous_commit_without_executing_the_request_twice() -> Re
     Ok(())
 }
 
+/// Counts each run in `count`. `immediate-*` requests publish their write as it happens, as the
+/// TypeScript SDK does, and `big-*` requests return more than a kept result holds.
+struct RecordedExecutor(AtomicU64);
+
+#[async_trait]
+impl ActorExecutor for RecordedExecutor {
+    fn supports(&self, _: &str) -> bool {
+        true
+    }
+    async fn invoke(
+        &self,
+        invocation: ActorMethodInvocation,
+        database: Arc<dyn ActorDatabase>,
+    ) -> Result<ActorMethodOutcome> {
+        let count = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+        let immediate = invocation.request_id.starts_with("immediate");
+        persist_fields(&*database, json!({ "count": count }), immediate).await?;
+        database.call(DatabaseCall::Commit, rows::ignored()).await?;
+        let result = if invocation.request_id.starts_with("big") {
+            json!("x".repeat(70 << 10))
+        } else {
+            json!(count)
+        };
+        Ok(ActorMethodOutcome::Completed {
+            result: result.into(),
+            effects: vec![],
+        })
+    }
+}
+
 #[tokio::test]
-async fn preserves_executor_resource_exhaustion() -> Result<()> {
+async fn retries_of_recent_requests_never_run_again_here_or_after_a_restore() -> Result<()> {
+    let already_completed = || ActorExecutionResult::Failed {
+        failure: ActorInvocationFailure::already_completed(),
+    };
+    let executor = Arc::new(RecordedExecutor(AtomicU64::new(0)));
+    let writes = Arc::new(FakeStateTransport::default());
+    let endpoint = HostEndpoint {
+        id: super::super::HostId::new("host-1"),
+        route: "http://host.invalid/".into(),
+    };
     let host = create_host(
-        HostEndpoint {
-            id: super::super::HostId::new("host-1"),
-            route: "http://host.invalid/".into(),
-        },
-        Arc::new(ExhaustedExecutor),
+        endpoint.clone(),
+        executor.clone(),
         Arc::new(FakeAuthority::default()),
-        Arc::new(FakeStateTransport::default()),
+        writes.clone(),
         Arc::new(EmptySocketPublisher),
         replication().await,
     );
-
+    assert_eq!(invoke(&host, "a").await?, completed(1));
     assert!(matches!(
-        invoke(&host, "request-1").await?,
-        ActorExecutionResult::Failed { ref failure } if failure.code == "resource_exhausted"
+        invoke(&host, "big").await?,
+        ActorExecutionResult::Completed { .. }
     ));
+    assert_eq!(invoke(&host, "immediate").await?, completed(3));
+    assert_eq!(invoke(&host, "immediate").await?, completed(3));
+    assert_eq!(invoke(&host, "b").await?, completed(4));
+    assert_eq!(invoke(&host, "a").await?, completed(1));
+    assert_eq!(invoke(&host, "big").await?, already_completed());
+    assert_eq!(invoke(&host, "immediate").await?, completed(3));
+    assert_eq!(executor.0.load(Ordering::Relaxed), 4);
+    host.drain(Duration::from_secs(1)).await?;
+
+    let snapshots = writes.writes.lock().unwrap().clone();
+    let decoded = snapshots
+        .iter()
+        .map(StateSnapshot::decode)
+        .collect::<Result<Vec<_>>>()?;
+    let history = decoded
+        .iter()
+        .skip(1)
+        .zip(snapshots.iter())
+        .map(|(next, bytes)| {
+            (
+                next.sqlite.parent.as_ref().unwrap().object.clone(),
+                bytes.clone(),
+            )
+        })
+        .collect();
+    let head = decoded.last().unwrap().state_version;
+    let restored = create_host(
+        endpoint,
+        executor.clone(),
+        Arc::new(FakeAuthority {
+            initial_state: Some((head, snapshots.last().unwrap().clone())),
+            history,
+            ..Default::default()
+        }),
+        writes.clone(),
+        Arc::new(EmptySocketPublisher),
+        replication().await,
+    );
+    assert_eq!(invoke(&restored, "b").await?, completed(4));
+    assert_eq!(invoke(&restored, "a").await?, already_completed());
+    assert_eq!(invoke(&restored, "big").await?, already_completed());
+    assert_eq!(invoke(&restored, "immediate").await?, already_completed());
+    assert_eq!(executor.0.load(Ordering::Relaxed), 4);
+    assert_eq!(invoke(&restored, "c").await?, completed(5));
+    restored.drain(Duration::from_secs(1)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn preserves_executor_resource_failures() -> Result<()> {
+    for code in ["resource_exhausted", "out_of_memory"] {
+        let host = create_host(
+            HostEndpoint {
+                id: super::super::HostId::new("host-1"),
+                route: "http://host.invalid/".into(),
+            },
+            Arc::new(ExhaustedExecutor(code)),
+            Arc::new(FakeAuthority::default()),
+            Arc::new(FakeStateTransport::default()),
+            Arc::new(EmptySocketPublisher),
+            replication().await,
+        );
+
+        assert!(matches!(
+            invoke(&host, "request-1").await?,
+            ActorExecutionResult::Failed { ref failure } if failure.code == code
+        ));
+    }
     Ok(())
 }
 
@@ -2650,6 +2957,7 @@ async fn background_database_writes_outlive_invocations() -> Result<()> {
         }),
         database,
         Arc::new(EmptySocketPublisher),
+        REQUEST_TIMEOUT,
     );
     assert_eq!(invoke(&host, "request-1").await?, completed(1));
     persist_fields(&*background, json!({"count": 5}), true).await?;
@@ -2711,6 +3019,7 @@ async fn background_database_follows_the_owner_epoch_across_activations() -> Res
         Arc::new(Executor),
         database,
         Arc::new(EmptySocketPublisher),
+        REQUEST_TIMEOUT,
     );
     let call = |method: &'static str, owner_epoch: u64| {
         host.invoke_actor(

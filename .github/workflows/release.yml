@@ -31,7 +31,7 @@ jobs:
         steps:
             - uses: oven-sh/setup-bun@v2
               with:
-                  bun-version: "1.4.2"
+                  bun-version: "1.4.4"
             - name: Read release version
               id: version
               env:
@@ -286,7 +286,7 @@ jobs:
         steps:
             - uses: oven-sh/setup-bun@v2
               with:
-                  bun-version: "1.4.2"
+                  bun-version: "1.4.4"
             - name: Checkout the tagged commit
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -618,7 +618,7 @@ jobs:
         steps:
             - uses: oven-sh/setup-bun@v2
               with:
-                  bun-version: "1.4.2"
+                  bun-version: "1.4.4"
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
             - name: Install Helm
               run: |

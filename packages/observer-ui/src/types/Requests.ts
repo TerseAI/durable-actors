@@ -19,6 +19,7 @@ export interface RequestTrace {
     queueWaitMs: number | null
     hostState: "cold" | "warm"
     outcome: RequestOutcome
+    errorCode?: string
 }
 
 export interface RequestTracePage {

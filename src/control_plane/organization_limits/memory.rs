@@ -65,11 +65,14 @@ impl ReservationStore for MemoryReservations {
         Ok(())
     }
 
-    async fn release(&self, activation: &Activation) -> Result<()> {
+    async fn release(&self, activation: &Activation, refund: bool) -> Result<()> {
         let mut organizations = self.organizations.lock().unwrap();
         if let Some(usage) = organizations.get_mut(&activation.organization) {
             usage.active.remove(activation);
-            usage.sessions.remove(activation);
+            let reserved = usage.sessions.remove(activation).is_some();
+            if let (true, true, Some(tokens)) = (refund, reserved, usage.tokens.as_mut()) {
+                *tokens += 1.0;
+            }
         }
         Ok(())
     }

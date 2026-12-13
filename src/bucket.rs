@@ -27,7 +27,9 @@ use async_trait::async_trait;
 pub use crate::payload::Payload;
 pub use file::FileBucket;
 pub use gcs::GcsBucket;
-pub(crate) use gcs::{WarmStorage, bearer as bearer_headers, forwarded_token};
+pub(crate) use gcs::{
+    WarmStorage, bearer as bearer_headers, forwarded_token, storage as gcs_storage,
+};
 pub(crate) use runtime::{CachedBase, advance};
 pub use runtime::{LoadedActor, RuntimeStorage, RuntimeStorageReader};
 

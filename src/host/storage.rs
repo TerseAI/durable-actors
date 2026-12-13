@@ -271,6 +271,31 @@ impl ActorStorage for HostStorage {
             .await
     }
 
+    async fn request_node_base(&self, head: &crate::storage::SnapshotRef) {
+        let Some(path) = std::env::var_os("DURABLE_ACTORS_GUEST_BASE_REQUEST") else {
+            return;
+        };
+        let Some(storage) = self.slot_storage() else {
+            return;
+        };
+        if !self.runtime.take_session_base(head.state_version).await {
+            return;
+        }
+        let request = crate::node_cache::SlotRestore {
+            storage,
+            head: head.clone(),
+            head_bytes: None,
+        };
+        match write_replacing(std::path::Path::new(&path), &request).await {
+            Ok(()) => tracing::info!(
+                event = "sqlite_node_base_requested",
+                state_version = head.state_version
+            ),
+            Err(error) => tracing::warn!(event = "sqlite_node_base_request_failed",
+                error = %format!("{error:#}")),
+        }
+    }
+
     fn slot_storage(&self) -> Option<crate::node_cache::SlotStorage> {
         let forwarding = self.forwarding.as_ref()?;
         let tokens = forwarding.credentials.tokens.read().unwrap();
@@ -441,9 +466,15 @@ impl HostStorage {
     /// reopens that file and needs neither the base's snapshot nor its checkpoint.
     async fn activate(&self) -> Result<HostLease> {
         let claim = self.claim.as_ref().context("ownership claim missing")?;
+        let started = Instant::now();
         let cached = crate::bucket::CachedBase {
             parked: self.find_parked().await,
         };
+        tracing::info!(
+            event = "parked_database_checked",
+            parked = cached.parked.is_some(),
+            duration_ms = started.elapsed().as_secs_f64() * 1000.0
+        );
         let loaded = match self.runtime.adopt(claim, &cached).await {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -584,6 +615,14 @@ impl CredentialsProvider for HostCredentials {
     async fn universe_domain(&self) -> Option<String> {
         Some("googleapis.com".into())
     }
+}
+
+/// The reader sees the old file or the new one, never half of either.
+async fn write_replacing(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
+    let staged = path.with_extension("tmp");
+    tokio::fs::write(&staged, serde_json::to_vec(value)?).await?;
+    tokio::fs::rename(&staged, path).await?;
+    Ok(())
 }
 
 #[cfg(test)]

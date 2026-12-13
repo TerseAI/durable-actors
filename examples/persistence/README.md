@@ -2,7 +2,7 @@
 
 [persistence-tests](persistence-tests/README.md) runs the actor that exercises immediate writes, atomic rollback, interleaving, and crash recovery. The separate [CLI](cli/README.md) calls it through a generated client. No model API key is needed.
 
-With Bun 1.4.2 or newer and Rust 1.91 or newer, from the repository root:
+With Bun 1.4.4 or newer and Rust 1.91 or newer, from the repository root:
 
 ```sh
 bun install --frozen-lockfile

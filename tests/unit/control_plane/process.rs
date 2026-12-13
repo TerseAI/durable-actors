@@ -529,6 +529,7 @@ async fn echo_websocket(upgrade: yawc::IncomingUpgrade) -> Response {
 fn process_environment() -> HashMap<&'static str, &'static str> {
     HashMap::from([
         ("DURABLE_ACTORS_PERSISTENCE", "rapid"),
+        ("DURABLE_ACTORS_SANDBOX_PROVIDER", "gke"),
         ("DURABLE_ACTORS_JWT_SIGNING_KEY", "c2lnbmluZw=="),
         ("DURABLE_ACTORS_SECRET", "api-key"),
         ("DURABLE_ACTORS_BUCKET", "actor-state-test"),
@@ -792,6 +793,27 @@ fn compiled_artifacts_select_their_language_image() -> Result<()> {
 }
 
 #[test]
+fn firecracker_rejects_python_artifacts() -> Result<()> {
+    let mut values = process_environment();
+    values.insert("DURABLE_ACTORS_SANDBOX_PROVIDER", "firecracker");
+    values.insert("DURABLE_ACTORS_FIRECRACKER_NAMESPACE", "terse-firecracker");
+    values.insert(
+        "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_SELECTOR",
+        "app=sandboxd",
+    );
+    values.insert("DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN_FILE", "/token");
+    values.remove("DURABLE_ACTORS_PYTHON_IMAGE");
+    let config = ControlPlaneProcessConfig::from_lookup(|name| {
+        values.get(name).map(|value| (*value).into())
+    })?;
+    let images = &config.sandbox_provider.runtime_images;
+    assert!(images.for_entrypoint("actors.mjs").is_ok());
+    let error = images.for_entrypoint("actors.pyz").unwrap_err();
+    assert!(format!("{error:#}").contains("Python actors are not supported"));
+    Ok(())
+}
+
+#[test]
 fn replicas_share_caches_through_redis_when_configured() -> Result<()> {
     let mut values = process_environment();
     let parse = |values: &HashMap<&str, &str>| {
@@ -880,5 +902,30 @@ fn modal_configuration_does_not_require_kubernetes() -> Result<()> {
         invalid.insert(key, value);
         assert!(parse(&invalid).is_err(), "accepted {key}={value}");
     }
+    Ok(())
+}
+
+#[test]
+fn an_unset_sandbox_provider_selects_firecracker() -> Result<()> {
+    let mut values = process_environment();
+    values.remove("DURABLE_ACTORS_SANDBOX_PROVIDER");
+    values.extend([
+        ("DURABLE_ACTORS_FIRECRACKER_NAMESPACE", "actors"),
+        (
+            "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_SELECTOR",
+            "app=sandboxd",
+        ),
+        (
+            "DURABLE_ACTORS_FIRECRACKER_SANDBOXD_TOKEN_FILE",
+            "/var/run/secrets/sandboxd/token",
+        ),
+    ]);
+    let config = ControlPlaneProcessConfig::from_lookup(|name| {
+        values.get(name).map(|value| (*value).into())
+    })?;
+    assert!(matches!(
+        config.sandbox_provider.backend,
+        SandboxBackend::Firecracker(_)
+    ));
     Ok(())
 }

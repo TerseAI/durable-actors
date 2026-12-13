@@ -84,6 +84,7 @@ fn request() -> CreateSpareRequest {
             memory_mib: 256,
             memory_limit_mib: Some(256),
         },
+        placement: None,
     }
 }
 

@@ -27,7 +27,7 @@
         "prettier": "^3.8.1",
         "wscat": "6.1.0"
     },
-    "packageManager": "bun@1.4.2",
+    "packageManager": "bun@1.4.4",
     "workspaces": [
         "sdk",
         "packages/*",
@@ -37,7 +37,7 @@
         "examples/pi/*"
     ],
     "engines": {
-        "bun": ">=1.4.2"
+        "bun": ">=1.4.4"
     },
     "trustedDependencies": [
         "esbuild"

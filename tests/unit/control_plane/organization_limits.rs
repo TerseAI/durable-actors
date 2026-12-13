@@ -124,8 +124,32 @@ async fn releasing_a_failed_launch_frees_capacity() -> Result<()> {
         let next = activation("o", "p", "two", "next");
         store.reserve(&failed, limits).await?;
         assert_quota(store.reserve(&next, limits).await, 1);
-        store.release(&failed).await?;
+        store.release(&failed, false).await?;
         store.reserve(&next, limits).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refunded_release_gives_the_start_token_back() -> Result<()> {
+    for store in stores()? {
+        let limits = limits(10, 1, 1);
+        store
+            .reserve(&activation("o", "p", "one", "first"), limits)
+            .await?;
+        store
+            .release(&activation("o", "p", "one", "first"), true)
+            .await?;
+        store
+            .reserve(&activation("o", "p", "one", "second"), limits)
+            .await?;
+        let third = store
+            .reserve(&activation("o", "p", "one", "third"), limits)
+            .await;
+        assert!(matches!(
+            third.unwrap_err().downcast_ref(),
+            Some(AdmissionRejected::Rate { .. })
+        ));
     }
     Ok(())
 }

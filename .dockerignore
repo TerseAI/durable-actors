@@ -27,6 +27,9 @@
 !sdk/scripts/build-host-runtime.mjs
 !sdk/src
 !sdk/src/**
+!sdk/tsconfig.build.json
+!sdk/warmup
+!sdk/warmup/**
 !packages
 !packages/observer-ui
 !packages/observer-ui/package.json
@@ -47,3 +50,5 @@
 !collector
 !collector/**
 collector/build
+!firecracker
+!firecracker/netns.sh

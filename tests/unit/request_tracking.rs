@@ -63,6 +63,27 @@ async fn interrupted_requests_publish_the_same_completion_without_admission() {
 }
 
 #[tokio::test]
+async fn a_failed_result_records_its_error_code() {
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let observer = RecordingObserver(records.clone());
+    let (mut tracker, _response) = RequestTracker::new(
+        Instant::now(),
+        HostState::Warm,
+        0.0,
+        Some(Box::new(observer)),
+    );
+    tracker.complete(&Ok(ActorExecutionResult::Failed {
+        failure: crate::actor::ActorInvocationFailure {
+            code: "out_of_memory".into(),
+            message: "actor ran out of memory".into(),
+        },
+    }));
+    let records = records.lock().unwrap();
+    assert!(matches!(records[0].outcome, RequestOutcome::Failed));
+    assert_eq!(records[0].error_code.as_deref(), Some("out_of_memory"));
+}
+
+#[tokio::test]
 async fn response_timing_is_available_without_an_observer() {
     let (mut tracker, response) = RequestTracker::new(Instant::now(), HostState::Warm, 0.0, None);
     tracker.admitted();
