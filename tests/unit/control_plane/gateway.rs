@@ -1,5 +1,8 @@
 use super::*;
-use crate::{control_plane::ActorJwtVerifier, request_tracking::HostState};
+use crate::{
+    control_plane::{ActorJwtVerifier, ControlPlaneService},
+    request_tracking::HostState,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 
@@ -137,9 +140,11 @@ async fn gateways_keep_connections_and_metadata_when_the_actor_host_changes() ->
         started: tokio::sync::Semaphore::new(0),
         ready: tokio::sync::Semaphore::new(0),
         unavailable: AtomicUsize::new(0),
+        claims: std::sync::Mutex::new(Vec::new()),
     });
+    let ownership = crate::ownership::testing::TestOwnership::default();
     let service = ControlPlaneService::new(
-        Arc::new(crate::placement::testing::LocalObjectPlacementStore::default()),
+        ownership.ownerships.clone(),
         ActorJwtVerifier::for_scope(
             issuer.verifier_keys_json()?,
             "issuer",
@@ -192,10 +197,8 @@ async fn gateways_keep_connections_and_metadata_when_the_actor_host_changes() ->
                 tokio_tungstenite::connect_async(grant["websocketUrl"].as_str().unwrap()).await?;
             sockets.push(socket);
         }
-        for _ in 0..2 {
-            provisioner.started.acquire().await?.forget();
-        }
-        provisioner.ready.add_permits(2);
+        provisioner.started.acquire().await?.forget();
+        provisioner.ready.add_permits(1);
         for socket in &mut sockets {
             assert_eq!(
                 socket.next().await.transpose()?,
@@ -209,12 +212,17 @@ async fn gateways_keep_connections_and_metadata_when_the_actor_host_changes() ->
                 .iter()
                 .filter(|&&state| state == HostState::Cold)
                 .count(),
-            2
+            1
         );
         assert_eq!(gateways[0].connections.registry.count(&actor).await, 1);
         assert_eq!(gateways[1].connections.registry.count(&actor).await, 1);
         assert_eq!(gateways[1].connections.bus.count(&actor).await?, 2);
         retiring.store(true, Ordering::SeqCst);
+        let retired = provisioner.claims.lock().unwrap()[0].record.lease.clone();
+        ownership
+            .ownerships
+            .release(&actor, &retired.id, &retired.session_id, None)
+            .await?;
         *provisioner.route.lock().unwrap() = host_routes[1].clone();
         provisioner.unavailable.store(2, Ordering::SeqCst);
         provisioner.ready.add_permits(20);
@@ -262,6 +270,7 @@ struct PausedProvisioner {
     started: tokio::sync::Semaphore,
     ready: tokio::sync::Semaphore,
     unavailable: std::sync::atomic::AtomicUsize,
+    claims: std::sync::Mutex<Vec<crate::ownership::ActorClaim>>,
 }
 
 #[async_trait::async_trait]
@@ -283,8 +292,8 @@ impl super::super::service::HostProvisioner for PausedProvisioner {
         _: &super::super::admin::HostLaunchSpec,
         region: &str,
         actor: &crate::actor::ActorKey,
-        new_actor: bool,
-        _: Option<&crate::bucket::OwnershipHint>,
+        claim: &crate::ownership::ActorClaim,
+        _node: Option<&str>,
         _: Option<&crate::sandbox::assignment::InitialOperation>,
     ) -> Result<(
         crate::host_leases::HostLease,
@@ -293,7 +302,7 @@ impl super::super::service::HostProvisioner for PausedProvisioner {
     )> {
         assert_eq!(region, "north-america-east");
         assert_eq!(actor.actor_id, "one");
-        assert!(new_actor);
+        assert!(claim.is_new());
         if self
             .unavailable
             .fetch_update(
@@ -303,18 +312,16 @@ impl super::super::service::HostProvisioner for PausedProvisioner {
             )
             .is_ok()
         {
-            return Err(crate::sandbox::HostNotReady.into());
+            return Err(anyhow::Error::from(crate::sandbox::HostNotReady)
+                .context(super::super::service::Unassigned));
         }
+        self.claims.lock().unwrap().push(claim.clone());
         self.started.add_permits(1);
         self.ready.acquire().await?.forget();
+        let route = self.route.lock().unwrap().clone();
         Ok((
-            crate::host_leases::HostLease {
-                id: crate::host::HostId::new("host"),
-                session_id: "session".into(),
-                route: self.route.lock().unwrap().clone(),
-                expires_at_ms: u64::MAX,
-            },
-            7,
+            crate::ownership::testing::ready_lease(claim, &route),
+            claim.record.epoch,
             None,
         ))
     }
@@ -325,5 +332,246 @@ impl super::super::service::HostProvisioner for PausedProvisioner {
         _: &[String],
     ) -> Result<crate::sandbox::HostTermination> {
         unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn session_sockets_run_calls_renew_and_close_when_the_session_expires() -> Result<()> {
+    use super::super::session::SessionScope;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let issuer = super::super::service::tests::test_issuer()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64;
+    let session_as = |role: &str, subject: &str, actor_id: &str, lifetime_ms: i64| {
+        let scope = SessionScope {
+            actor_name: Some("Room".into()),
+            actor_id: Some(actor_id.into()),
+            metadata: Some(serde_json::json!({"role": role})),
+        };
+        issuer
+            .issue_session("test".into(), subject.into(), now + lifetime_ms, scope)
+            .map(|issued| issued.token)
+    };
+    let session = |subject: &str, actor_id: &str, lifetime_ms: i64| {
+        session_as("editor", subject, actor_id, lifetime_ms)
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let hub = super::super::socket_bus::MemorySocketHub::default();
+    let gateway = test_gateway(&issuer, format!("http://{address}"), &hub)?;
+    let backend = Arc::new(CallBackend::default());
+    let router = gateway.clone().router(backend.clone());
+    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, router).await
+    }));
+    let url = format!("ws://{address}/v1/socket?project=test&actorName=Room&actorId=one");
+    let connect = |token: Option<String>| {
+        let mut request = url.clone().into_client_request().unwrap();
+        let protocols = match token {
+            Some(token) => format!("durable-actors, {token}"),
+            None => "durable-actors".into(),
+        };
+        request
+            .headers_mut()
+            .insert("sec-websocket-protocol", protocols.parse().unwrap());
+        tokio_tungstenite::connect_async(request)
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        assert!(connect(None).await.is_err());
+        assert!(
+            connect(Some(session("ada", "two", 300_000)?))
+                .await
+                .is_err()
+        );
+        let first = session("ada", "one", 300_000)?;
+        let (mut socket, response) = connect(Some(first.clone())).await?;
+        assert_eq!(
+            response.headers()["sec-websocket-protocol"],
+            "durable-actors"
+        );
+        socket
+            .send(UpstreamMessage::Text(
+                r#"{"$call":1,"method":"ping","args":[]}"#.into(),
+            ))
+            .await?;
+        let reply: serde_json::Value =
+            serde_json::from_str(socket.next().await.unwrap()?.to_text()?)?;
+        assert_eq!(
+            reply,
+            serde_json::json!({"$call": 1, "outcome": {"type": "completed", "result": "ping"}})
+        );
+        let renewed = session("ada", "one", 200_000)?;
+        socket
+            .send(UpstreamMessage::Text(
+                serde_json::json!({"$auth": renewed}).to_string().into(),
+            ))
+            .await?;
+        let reply: serde_json::Value =
+            serde_json::from_str(socket.next().await.unwrap()?.to_text()?)?;
+        assert!(reply["$auth"]["expiresAtMs"].as_i64().unwrap() <= now + 200_000);
+        socket
+            .send(UpstreamMessage::Text(
+                r#" {"method":"ping", "$call":"b"}"#.into(),
+            ))
+            .await?;
+        socket.next().await.unwrap()?;
+        assert_eq!(*backend.tokens.lock().unwrap(), vec![first, renewed]);
+        let other_user = session("bob", "one", 300_000)?;
+        socket
+            .send(UpstreamMessage::Text(
+                serde_json::json!({"$auth": other_user}).to_string().into(),
+            ))
+            .await?;
+        assert!(matches!(
+            socket.next().await.transpose()?,
+            Some(UpstreamMessage::Close(Some(frame))) if u16::from(frame.code) == 4003
+        ));
+        let (mut demoted, _) = connect(Some(session("ada", "one", 300_000)?)).await?;
+        demoted
+            .send(UpstreamMessage::Text(
+                serde_json::json!({"$auth": session_as("viewer", "ada", "one", 300_000)?})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        assert!(matches!(
+            demoted.next().await.transpose()?,
+            Some(UpstreamMessage::Close(Some(frame))) if u16::from(frame.code) == 4102
+        ));
+        let (mut expiring, _) = connect(Some(session("ada", "one", 1_500)?)).await?;
+        assert!(matches!(
+            expiring.next().await.transpose()?,
+            Some(UpstreamMessage::Close(Some(frame))) if u16::from(frame.code) == 4101
+        ));
+        anyhow::Ok(())
+    })
+    .await;
+    gateway.connections.stop.cancel();
+    result??;
+    Ok(())
+}
+
+#[derive(Default)]
+struct CallBackend {
+    tokens: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl SocketBackend for CallBackend {
+    fn dispatcher(&self, _: Arc<SocketGateway>, _: u64) -> Arc<dyn SocketDispatcher> {
+        Arc::new(CallDispatcher(self.tokens.clone()))
+    }
+}
+
+struct CallDispatcher(Arc<std::sync::Mutex<Vec<String>>>);
+
+#[async_trait::async_trait]
+impl SocketDispatcher for CallDispatcher {
+    fn ensure_authority(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn dispatch(
+        &self,
+        _: &crate::sockets::browser::SocketAdmission,
+        _: crate::actor::ActorSocketInvocation,
+    ) -> Result<Vec<crate::actor::ActorSocketEffect>> {
+        Ok(vec![])
+    }
+
+    async fn invoke(
+        &self,
+        _: &crate::sockets::browser::SocketAdmission,
+        token: &str,
+        invocation: crate::actor::ActorInvocation,
+    ) -> serde_json::Value {
+        self.0.lock().unwrap().push(token.to_owned());
+        serde_json::json!({"type": "completed", "result": invocation.method})
+    }
+}
+
+#[tokio::test]
+async fn revoking_closes_only_older_sessions_of_the_subject_even_while_busy() -> Result<()> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let issuer = super::super::service::tests::test_issuer()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64;
+    let issued = issuer.issue_session(
+        "test".into(),
+        "ada".into(),
+        now + 300_000,
+        Default::default(),
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let hub = super::super::socket_bus::MemorySocketHub::default();
+    let gateway = test_gateway(&issuer, format!("http://{address}"), &hub)?;
+    let router = gateway.clone().router(Arc::new(BusyBackend));
+    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, router).await
+    }));
+    let mut request = format!("ws://{address}/v1/socket?project=test&actorName=Room&actorId=one")
+        .into_client_request()?;
+    let protocols = format!("durable-actors, {}", issued.token);
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", protocols.parse()?);
+    let actor = crate::actor::ActorKey {
+        project_id: "test".into(),
+        actor_name: "Room".into(),
+        actor_id: "one".into(),
+    };
+    let issued_at_ms = now / 1000 * 1000;
+    let bus = gateway.connections.bus.clone();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
+        socket.send(UpstreamMessage::Text("busy".into())).await?;
+        bus.close_sessions(&actor, Some("bob"), now + 60_000)
+            .await?;
+        bus.close_sessions(&actor, Some("ada"), issued_at_ms)
+            .await?;
+        socket.send(UpstreamMessage::Ping("open".into())).await?;
+        assert_eq!(
+            socket.next().await.transpose()?,
+            Some(UpstreamMessage::Pong("open".into()))
+        );
+        bus.close_sessions(&actor, None, issued_at_ms + 1).await?;
+        assert!(matches!(
+            socket.next().await.transpose()?,
+            Some(UpstreamMessage::Close(Some(frame))) if u16::from(frame.code) == 4004
+        ));
+        anyhow::Ok(())
+    })
+    .await;
+    gateway.connections.stop.cancel();
+    result??;
+    Ok(())
+}
+
+/// Accepts connects and never finishes handling a message.
+struct BusyBackend;
+
+impl SocketBackend for BusyBackend {
+    fn dispatcher(&self, _: Arc<SocketGateway>, _: u64) -> Arc<dyn SocketDispatcher> {
+        Arc::new(BusyBackend)
+    }
+}
+
+#[async_trait::async_trait]
+impl SocketDispatcher for BusyBackend {
+    fn ensure_authority(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn dispatch(
+        &self,
+        _: &crate::sockets::browser::SocketAdmission,
+        invocation: crate::actor::ActorSocketInvocation,
+    ) -> Result<Vec<crate::actor::ActorSocketEffect>> {
+        if let crate::actor::ActorSocketEvent::Message { .. } = invocation.event {
+            std::future::pending::<()>().await;
+        }
+        Ok(vec![])
     }
 }

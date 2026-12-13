@@ -15,6 +15,15 @@ impl SparePool {
     }
 }
 
+#[derive(Default)]
+struct RecordedClaims(std::sync::Mutex<Vec<SandboxClaim>>);
+
+impl PlatformEvents<SandboxClaim> for RecordedClaims {
+    fn record(&self, claim: SandboxClaim) {
+        self.0.lock().unwrap().push(claim);
+    }
+}
+
 fn pool(database: PostgresDatabase) -> Arc<SparePool> {
     SparePool::new(
         database,
@@ -38,6 +47,7 @@ async fn platform_spares_follow_current_images_while_custom_spares_remain_pinned
                 typescript: "im-b".into(),
                 python: "im-python".into(),
             }),
+            Arc::new(crate::platform_events::NoPlatformEvents),
         );
         let registry = LocalAdminRegistry::default();
         let platform: HostLaunchSpec = serde_json::from_value(serde_json::json!({
@@ -119,6 +129,52 @@ async fn custom_resources_cannot_claim_default_sized_spares() -> Result<()> {
 }
 
 #[tokio::test]
+async fn misses_say_why_no_spare_was_claimed() -> Result<()> {
+    with_postgres(async |fixture| {
+        let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
+        let packaged: HostLaunchSpec = serde_json::from_value(serde_json::json!({
+            "projectId":"default","organizationId":"org-test","imageRef":"im-runtime","codeSnapshot":crate::sandbox::testing::code_artifact(1),"workingDirectory":"/customer","secretRefs":[]
+        }))?;
+        let unpackaged: HostLaunchSpec = serde_json::from_value(serde_json::json!({
+            "projectId":"default","organizationId":"org-test","imageRef":"im-runtime","workingDirectory":"/customer","secretRefs":[]
+        }))?;
+        let larger = ResourceLimits {cpu_millis:2000, cpu_limit_millis:None, memory_mib:4096, memory_limit_mib:Some(4096)};
+        assert_eq!(pool.miss(&unpackaged, &ResourceLimits::default()), SpareMiss::NoSnapshot);
+        assert_eq!(pool.miss(&packaged, &larger), SpareMiss::NoTier);
+        assert!(pool.claim(&packaged, "region", "host", &ResourceLimits::default(), None, None).await?.is_none());
+        assert_eq!(pool.miss(&packaged, &ResourceLimits::default()), SpareMiss::Exhausted);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn pool_status_counts_unexpired_spares_by_status() -> Result<()> {
+    with_postgres(async |fixture| {
+        let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
+        let key = pool.key("im-runtime", "region", &ResourceLimits::default());
+        let spare = |name: String| SpareHandle {
+            node: String::new(),
+            name,
+            resource_id: "sb-test".into(),
+            route: "https://host.test".into(),
+            canonical_region: "region".into(),
+            control_route: String::new(),
+            control_token: String::new(),
+        };
+        let live = reserve(&pool.store, &key, 3).await?.unwrap();
+        let expired = reserve(&pool.store, &key, 3).await?.unwrap();
+        reserve(&pool.store, &key, 3).await?.unwrap();
+        pool.store.publish(&key, &spare(live), 600).await?;
+        pool.store.publish(&key, &spare(expired), 0).await?;
+        let counts = pool.store.counts().await?;
+        assert_eq!(counts[&(key.clone(), "ready".to_owned())], 1);
+        assert_eq!(counts[&(key, "starting".to_owned())], 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn only_live_claims_can_become_routable() -> Result<()> {
     with_postgres(async |fixture| {
         let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
@@ -152,6 +208,98 @@ async fn only_live_claims_can_become_routable() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_claim_is_extended_while_its_assignment_is_in_flight() -> Result<()> {
+    with_postgres(async |fixture| {
+        let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
+        pool.reserve_host("session", "host", "revision", None)
+            .await?;
+        let database = &pool.store.0;
+        database
+            .execute(
+                "UPDATE durable_actors_spares SET expires_at = clock_timestamp() + interval '5 seconds'",
+                &[],
+            )
+            .await?;
+
+        let assignment = tokio::time::sleep(Duration::from_millis(200));
+        pool.extending_claim("host", Duration::from_millis(20), assignment)
+            .await;
+
+        let left = database
+            .query_opt(
+                "SELECT extract(epoch FROM expires_at - clock_timestamp())::float8 FROM durable_actors_spares WHERE host_id = 'host' AND status = 'claimed'",
+                &[],
+            )
+            .await?
+            .context("the claim must remain")?
+            .get::<_, f64>(0);
+        assert!(left > 60.0, "{left}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_host_is_awaited_only_while_its_claim_is_live() -> Result<()> {
+    with_postgres(async |fixture| {
+        let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
+        pool.reserve_host("session", "host", "revision", None)
+            .await?;
+        let waited = tokio::time::timeout(MAX_READY_POLL_INTERVAL * 3, pool.wait_ready("host"));
+        assert!(waited.await.is_err());
+
+        pool.store
+            .0
+            .execute(
+                "UPDATE durable_actors_spares SET expires_at = clock_timestamp()",
+                &[],
+            )
+            .await?;
+        let abandoned = pool.wait_ready("host").await.unwrap_err();
+        assert!(abandoned.is::<crate::sandbox::HostNotReady>());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn deferred_hosts_keep_serving_until_their_retirement_is_due() -> Result<()> {
+    with_postgres(async |fixture| {
+        let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
+        let actor = ActorKey {
+            project_id: "project".into(),
+            actor_name: "Counter".into(),
+            actor_id: "one".into(),
+        };
+        let spare = |session: &str| SpareHandle {
+            node: String::new(),
+            control_route: String::new(),
+            control_token: String::new(),
+            name: format!("do-actor-{session}"),
+            resource_id: format!("sb-{session}"),
+            route: "https://spare.test".into(),
+            canonical_region: "region".into(),
+        };
+        pool.reserve_host("old", "old-host", "v1", Some(&actor))
+            .await?;
+        pool.remember("old-host", "v1", &spare("old")).await?;
+        pool.retire_config_after("v1", Duration::from_secs(60))
+            .await?;
+        pool.reserve_host("late", "late-host", "v1", Some(&actor))
+            .await?;
+        assert!(pool.store.retiring().await?.is_empty());
+        assert!(pool.retirement_deferred("old-host").await?);
+        assert!(!pool.retirement_deferred("late-host").await?);
+
+        pool.retire_config("v2", "project").await?;
+        assert_eq!(pool.store.retiring().await?, vec![spare("old")]);
+        assert!(!pool.retirement_deferred("old-host").await?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn expired_claims_and_outdated_runtime_spares_cannot_be_reused() -> Result<()> {
     with_postgres(async |fixture| {
            let pool = pool(PostgresDatabase::connect(&fixture.url).await?);
@@ -160,7 +308,7 @@ async fn expired_claims_and_outdated_runtime_spares_cannot_be_reused() -> Result
            pool.store.0.execute("UPDATE durable_actors_spares SET expires_at = clock_timestamp() - interval '1 second'", &[]).await?;
            let spare = SpareHandle { node: String::new(),
 control_route: String::new(),
-control_token: String::new(), name: "do-actor-expired".into(), resource_id: "sb-expired".into(), route: "https://spare.test".into(), canonical_region: "region".into() };
+control_token: String::new(), name: "do-actor-expired".into(), resource_id: "sb-expired".into(), route: "https://spare.test".into(), canonical_region: "region".into()};
            assert!(pool.remember("host", "revision", &spare).await.is_err());
            let old = reserve(&pool.store, "old-runtime", 1).await?.unwrap();
            pool.store.publish("old-runtime", &SpareHandle { name: old.clone(), ..spare.clone() }, 600).await?;
@@ -205,7 +353,7 @@ async fn concurrent_pool_claims_are_exclusive_and_never_return_assigned_sandboxe
                             name: name.clone(),
                             resource_id: format!("sb-{name}"),
                             route: "https://spare.test".into(),
-                            canonical_region: "region-a".into()
+                            canonical_region: "region-a".into(),
                         },
                         600
                     )
@@ -282,7 +430,14 @@ async fn claims_record_the_actor_each_sandbox_was_claimed_for() -> Result<()> {
     use claims::{ClaimedActors, PoolClaims};
     with_postgres(async |fixture| {
         let database = PostgresDatabase::connect(&fixture.url).await?;
-        let pool = pool(database.clone());
+        let recorded = Arc::new(RecordedClaims::default());
+        let pool = SparePool::with_runtime_images(
+            database.clone(),
+            Arc::new(crate::sandbox::testing::UnusedSandboxProvider),
+            config(1),
+            None,
+            recorded.clone(),
+        );
         let claims = PoolClaims(database);
         let actor = ActorKey {
             project_id: "project".into(),
@@ -318,9 +473,15 @@ async fn claims_record_the_actor_each_sandbox_was_claimed_for() -> Result<()> {
         // A failed assignment's kill is looked up while its sandbox waits to be retired.
         pool.failed("host-warm").await?;
         assert_eq!(claims.actor_of(&warm.name).await?, Some(actor.clone()));
-        assert_eq!(claims.actor_of("do-actor-cold").await?, Some(actor));
+        assert_eq!(claims.actor_of("do-actor-cold").await?, Some(actor.clone()));
         assert_eq!(claims.actor_of(&unnamed.name).await?, None);
         assert_eq!(claims.actor_of("unknown").await?, None);
+        pool.record_claim(&actor, "do-actor-cold", &ResourceLimits::default(), 1_000);
+        let recorded = recorded.0.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].sandbox_id, "do-actor-cold");
+        assert_eq!(recorded[0].actor, actor);
+        assert_eq!(recorded[0].at_ms, 1_000);
         Ok(())
     })
     .await

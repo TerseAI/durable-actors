@@ -1,8 +1,8 @@
 use super::recovery;
 use super::{Bucket, replace};
+use crate::payload::Payload;
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -144,37 +144,53 @@ impl SnapshotStoreConfig {
     }
 }
 
+/// The base a restore starts from, in a store that keeps bases.
+pub(crate) enum Bases {
+    /// The newest, or this one when the caller already listed it.
+    Newest(Option<super::SqliteBase>),
+    /// The newest below this version, after a restore from that base failed.
+    Below(u64),
+}
+
 #[async_trait]
 pub(crate) trait SnapshotStore: Send + Sync {
-    async fn get(&self, object: &str) -> Result<Option<Bytes>>;
-    async fn prefetch_checkpoint(
+    async fn get(&self, object: &str) -> Result<Option<Payload>>;
+    /// Resolves `snapshot`'s SQLite history. A store with bases starts from the one `bases` picks,
+    /// falling back to older ones and then history alone, and may download it to `download`.
+    async fn restore_sqlite(
         &self,
-        _source: &crate::storage::SnapshotRef,
-    ) -> Result<Option<recovery::PrefetchedCheckpoint>> {
-        Ok(None)
+        snapshot: crate::storage::VerifiedSnapshot,
+        _bases: Bases,
+        _download: Option<&std::path::Path>,
+    ) -> Result<recovery::RestoredSqlite> {
+        let resolved =
+            recovery::resolve(&mut recovery::StoredHistory(self), snapshot, None).await?;
+        Ok(recovery::RestoredSqlite {
+            sqlite: resolved.sqlite,
+            progress: resolved.progress,
+            base: resolved.base,
+        })
     }
-    async fn restore_prefetched(
+    /// Records the progress of a restore the node made for this host, as if the host had made it.
+    async fn restored_elsewhere(
         &self,
-        object: &str,
-        bytes: Bytes,
-        checkpoint: Option<recovery::PrefetchedCheckpoint>,
-    ) -> Result<crate::state_log::SqliteSnapshot> {
-        Ok(recovery::resolve(
-            &mut recovery::StoredHistory(self),
-            object,
-            bytes,
-            checkpoint,
-        )
-        .await?
-        .sqlite)
-    }
-    async fn list(&self, prefix: &str) -> Result<Vec<String>>;
-    async fn latest(&self, prefix: &str) -> Result<Option<(String, Bytes)>>;
-    async fn put(&self, object: &str, bytes: Bytes) -> Result<()>;
-    async fn start(&self, _stream: &crate::storage::StateStream) -> Result<()> {
+        _snapshot: &crate::storage::VerifiedSnapshot,
+        _progress: recovery::CheckpointProgress,
+        _base: Option<super::BaseName>,
+    ) -> Result<()> {
         Ok(())
     }
-    async fn recover(&self, prefix: &str) -> Result<Option<(String, Bytes)>> {
+    async fn list(&self, prefix: &str) -> Result<Vec<String>>;
+    async fn latest(&self, prefix: &str) -> Result<Option<(String, Payload)>>;
+    async fn put(&self, object: &str, bytes: Payload) -> Result<()>;
+    async fn start(
+        &self,
+        _stream: &crate::storage::StateStream,
+        _resume: Option<(&crate::storage::SnapshotRef, recovery::CheckpointProgress)>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn recover(&self, prefix: &str) -> Result<Option<(String, Payload)>> {
         let latest = self.latest(prefix).await?;
         if let Some((object, bytes)) = &latest {
             self.put(object, bytes.clone()).await?;
@@ -185,8 +201,8 @@ pub(crate) trait SnapshotStore: Send + Sync {
         &self,
         _stream: &crate::storage::StateStream,
         _deadline: tokio::time::Instant,
-    ) -> Result<()> {
-        Ok(())
+    ) -> Result<Option<recovery::CheckpointProgress>> {
+        Ok(None)
     }
 }
 
@@ -194,19 +210,15 @@ pub(crate) struct BucketSnapshots(pub Arc<dyn Bucket>);
 
 #[async_trait]
 impl SnapshotStore for BucketSnapshots {
-    async fn get(&self, object: &str) -> Result<Option<Bytes>> {
-        Ok(self
-            .0
-            .get(object)
-            .await?
-            .map(|object| Bytes::from(object.bytes)))
+    async fn get(&self, object: &str) -> Result<Option<Payload>> {
+        Ok(self.0.get(object).await?.map(|object| object.bytes))
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         self.0.list(prefix).await
     }
 
-    async fn latest(&self, prefix: &str) -> Result<Option<(String, Bytes)>> {
+    async fn latest(&self, prefix: &str) -> Result<Option<(String, Payload)>> {
         let newest = self
             .list(prefix)
             .await?
@@ -220,7 +232,7 @@ impl SnapshotStore for BucketSnapshots {
         }
     }
 
-    async fn put(&self, object: &str, bytes: Bytes) -> Result<()> {
+    async fn put(&self, object: &str, bytes: Payload) -> Result<()> {
         ensure!(
             replace(self.0.as_ref(), object, None, bytes).await?,
             "conflicting immutable snapshot"

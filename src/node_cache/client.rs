@@ -1,26 +1,44 @@
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::{TryStreamExt, stream::BoxStream};
 use reqwest::header::AUTHORIZATION;
-use tokio::io::AsyncWriteExt;
 
-use crate::control_plane::HostAuthorization;
+use super::{
+    restores::{SlotPrepare, SlotRestore, SlotRestored, SlotStorage},
+    slots::{SlotCheckout, SlotFile, SlotPark},
+};
+use crate::{control_plane::HostAuthorization, storage::SnapshotRef};
 
 // With no cache pod on the node the Service drops packets instead of refusing them, so only a
 // short connect timeout keeps installs from stalling.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// A restore answers only when the database is ready, in silence until then: minutes for the
+/// largest database, at the rates a sandbox's network and disk are held to.
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long one request waits for the node to copy a checked-out database; the host asks again.
+const COPY_TIMEOUT: Duration = Duration::from_secs(120);
+/// Heads up to this size go with the restore request, so the node need not read them again. As
+/// base64 they stay under the 2 MiB the node accepts in a request.
+const SENT_HEAD_BYTES: usize = 1 << 20;
 /// Activation reads code, the database and the snapshot at once, and a read that finds no idle
 /// connection pays for a new one inside gVisor.
 const WARM_CONNECTIONS: usize = 4;
+/// The spare's private directory on the node SSD; the node cache moves `db` in and out of it.
+const SLOT_MOUNT: &str = "/slot";
 
 /// Built and connected while a spare waits: building the client alone costs ~15 ms in gVisor, so
 /// assignment only attaches the host token.
 #[derive(Clone)]
 pub(crate) struct NodeCacheConnection {
     http: reqwest::Client,
+    /// For restores, which answer after a silence that each request bounds itself.
+    unhurried: reqwest::Client,
     url: reqwest::Url,
 }
 
@@ -46,6 +64,9 @@ impl NodeCacheConnection {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .read_timeout(READ_TIMEOUT)
                 .pool_idle_timeout(None)
+                .build()?,
+            unhurried: reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
                 .build()?,
             url: reqwest::Url::parse(url).context("node cache URL is invalid")?,
         })
@@ -73,7 +94,9 @@ impl NodeCacheConnection {
             return;
         };
         futures_util::future::join_all(
-            (0..WARM_CONNECTIONS).map(|_| self.http.get(url.clone()).send()),
+            (0..WARM_CONNECTIONS)
+                .map(|_| self.http.get(url.clone()).send())
+                .chain([self.unhurried.get(url.clone()).send()]),
         )
         .await;
     }
@@ -98,36 +121,135 @@ impl NodeCacheClient {
             .await
     }
 
-    /// The actor database saved at the snapshot with this digest, once the cache has answered
-    /// but before its body has arrived.
-    pub(crate) async fn database(&self, digest: &str) -> Result<Option<DatabaseDownload>> {
-        Ok(self
-            .read(&format!("sqlite/{digest}"))
-            .await?
-            .map(DatabaseDownload))
+    /// Where this host keeps its database when it has a slot: the directory the local runtime
+    /// names, or a GKE spare's `/slot` volume.
+    pub(crate) fn slot_database(&self) -> Option<PathBuf> {
+        let slot = std::env::var_os("DURABLE_ACTORS_SQLITE_SLOT_DIR")
+            .map_or_else(|| PathBuf::from(SLOT_MOUNT), PathBuf::from);
+        slot.is_dir().then(|| slot.join("db"))
     }
 
-    pub(crate) async fn store_database(&self, digest: &str, path: &Path) -> Result<()> {
-        self.write(&format!("sqlite/{digest}"), file_body(path).await?)
-            .await
-    }
-
-    pub(crate) async fn snapshot(&self, digest: &str) -> Result<Option<Bytes>> {
-        let Some(chunks) = self.read(&format!("snapshot/{digest}")).await? else {
-            return Ok(None);
-        };
-        let bytes = chunks
-            .try_fold(BytesMut::new(), |mut bytes, chunk| async move {
-                bytes.extend_from_slice(&chunk);
-                Ok(bytes)
-            })
+    /// Whether this node holds the actor's database closed at the snapshot with this digest.
+    pub(crate) async fn is_parked(&self, digest: &str) -> Result<bool> {
+        let response = self
+            .connection
+            .http
+            .get(
+                self.connection
+                    .url
+                    .join(&format!("sqlite/parked/{digest}"))?,
+            )
+            .header(AUTHORIZATION, self.authorization.header()?)
+            .send()
             .await?;
-        Ok(Some(bytes.freeze()))
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        response.error_for_status()?;
+        Ok(true)
     }
 
-    pub(crate) async fn store_snapshot(&self, digest: &str, bytes: Bytes) -> Result<()> {
-        self.write(&format!("snapshot/{digest}"), bytes.into())
-            .await
+    /// Moves the actor's database closed at `snapshot` into this host's slot, or leaves the slot
+    /// an empty directory when the node has no such database.
+    pub(crate) async fn check_out_slot(
+        &self,
+        snapshot: Option<&SnapshotRef>,
+    ) -> Result<Option<SlotFile>> {
+        let request = SlotCheckout {
+            snapshot: snapshot.cloned(),
+            hold_checkpoints: true,
+        };
+        self.slot_call("checkout", &request).await
+    }
+
+    /// Returns once the node has finished copying the database this host checked out.
+    pub(crate) async fn wait_for_copy(&self) -> Result<()> {
+        self.connection
+            .unhurried
+            .post(self.connection.url.join("slot/copied")?)
+            .header(AUTHORIZATION, self.authorization.header()?)
+            .timeout(COPY_TIMEOUT)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Hands the closed database in this host's slot to the node, recorded at `snapshot`, whose
+    /// SQLite transaction is `txid`.
+    /// Parks the closed database; with `base`, the node also uploads it as the actor's base.
+    pub(crate) async fn park_slot(
+        &self,
+        snapshot: &SnapshotRef,
+        txid: u64,
+        base: bool,
+    ) -> Result<SlotFile> {
+        let request = SlotPark {
+            snapshot: snapshot.clone(),
+            txid,
+            base,
+        };
+        self.slot_call("park", &request).await
+    }
+
+    /// Asks the node to start downloading the actor's newest base into this host's slot.
+    pub(crate) async fn prepare_slot(&self, storage: SlotStorage) -> Result<()> {
+        self.connection
+            .http
+            .post(self.connection.url.join("slot/prepare")?)
+            .header(AUTHORIZATION, self.authorization.header()?)
+            .json(&SlotPrepare { storage })
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Has the node write the actor's database at `head` into this host's slot.
+    pub(crate) async fn restore_slot(
+        &self,
+        storage: SlotStorage,
+        head: &crate::storage::VerifiedSnapshot,
+    ) -> Result<SlotRestored> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let head_bytes = (head.bytes.len() <= SENT_HEAD_BYTES)
+            .then(|| head.bytes.to_bytes().map(|bytes| STANDARD.encode(bytes)))
+            .transpose()?;
+        let response = self
+            .connection
+            .unhurried
+            .post(self.connection.url.join("slot/restore")?)
+            .header(AUTHORIZATION, self.authorization.header()?)
+            .timeout(RESTORE_TIMEOUT)
+            .json(&SlotRestore {
+                storage,
+                head: head.reference.clone(),
+                head_bytes,
+            })
+            .send()
+            .await?;
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            anyhow::bail!("node restore failed: {}", response.text().await?);
+        }
+        Ok(response.error_for_status()?.json().await?)
+    }
+
+    async fn slot_call<T: serde::de::DeserializeOwned>(
+        &self,
+        action: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<T> {
+        Ok(self
+            .connection
+            .http
+            .post(self.connection.url.join(&format!("slot/{action}"))?)
+            .header(AUTHORIZATION, self.authorization.header()?)
+            .json(body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
     }
 
     async fn read(&self, entry: &str) -> Result<Option<BoxStream<'static, Result<Bytes>>>> {
@@ -163,18 +285,4 @@ async fn file_body(path: &Path) -> Result<reqwest::Body> {
     Ok(reqwest::Body::wrap_stream(
         tokio_util::io::ReaderStream::with_capacity(file, super::FILE_CHUNK_BYTES),
     ))
-}
-
-pub(crate) struct DatabaseDownload(BoxStream<'static, Result<Bytes>>);
-
-impl DatabaseDownload {
-    pub(crate) async fn receive(mut self) -> Result<tempfile::NamedTempFile> {
-        let output = tempfile::NamedTempFile::new()?;
-        let mut file = tokio::fs::File::from_std(output.reopen()?);
-        while let Some(chunk) = self.0.try_next().await? {
-            file.write_all(&chunk).await?;
-        }
-        file.flush().await?;
-        Ok(output)
-    }
 }

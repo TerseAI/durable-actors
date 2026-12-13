@@ -62,6 +62,15 @@ def test_sleep_hook_is_not_published_as_an_rpc():
     assert [method["name"] for method in methods] == ["ping"]
 
 
+def test_alarm_hooks_take_at_most_one_argument():
+    class Reminder(Actor):
+        def on_alarm(self, alarm: object, extra: object) -> None:
+            pass
+
+    with pytest.raises(ValueError, match="at most one argument"):
+        describe_actor(Reminder)
+
+
 def test_mutable_defaults_are_per_actor():
     left, right = Chat(), Chat()
     left.messages.append(Message(text="hello", role="user"))

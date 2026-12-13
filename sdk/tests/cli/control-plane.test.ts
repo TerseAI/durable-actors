@@ -160,10 +160,10 @@ test("request history uses bounded filters with server-side credentials", async 
 for (const [method, path] of [
     ["getMetrics", "metrics"],
     ["listQueueWaits", "queue-waits"],
+    ["getResources", "resources"],
     ["listWebSockets", "websockets"],
     ["listEventHistory", "events/history"],
-    ["getState", "state"],
-    ["listStateHistory", "state/history"]
+    ["queryData", "data/query"]
 ] as const) {
     test(`${path} reads use typed routes and server-side credentials`, async () => {
         const client = new ControlPlaneClient(connection, async (url, options) => {

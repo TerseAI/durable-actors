@@ -1,7 +1,9 @@
 use super::*;
 use crate::bucket::{GcsBucket, SnapshotStoreConfig, gcs::GcsClients};
+use futures_util::TryStreamExt;
 use google_cloud_storage::{
     appendable_object_writer::AppendableObjectWriter, model_ext::ReadRange,
+    object_descriptor::ObjectDescriptor,
 };
 
 impl RapidSnapshots {
@@ -42,6 +44,7 @@ impl RapidSnapshots {
     pub(crate) fn gcs(
         config: &SnapshotStoreConfig,
         clients: GcsClients,
+        manifests: Arc<dyn ManifestStore>,
         stop: CancellationToken,
         actor: Option<&crate::actor::ActorKey>,
     ) -> Result<Self> {
@@ -72,10 +75,10 @@ impl RapidSnapshots {
         let store = Self::new(
             archive,
             snapshots,
+            manifests,
             zones,
             *placement,
             *archive_batch,
-            Arc::new(crate::litestream::compaction::RustCompactor),
             stop,
         )?;
         if let Some(actor) = actor {
@@ -88,6 +91,121 @@ impl RapidSnapshots {
 struct GcsZone {
     bucket: String,
     clients: GcsClients,
+}
+
+type OpenedRead = (
+    Option<AppendableObjectWriter>,
+    Option<i64>,
+    Option<ObjectDescriptor>,
+);
+
+impl GcsZone {
+    /// Fences the writer when asked, then opens the persisted bytes; `None` when nothing persisted.
+    async fn open_read(&self, replica: &Replica, fence: bool) -> Result<OpenedRead> {
+        let mut writer = if fence {
+            Some(
+                self.clients
+                    .storage
+                    .reopen_appendable_object(&self.bucket, &replica.object, replica.generation)
+                    .send()
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let persisted = match &mut writer {
+            Some(writer) => Some(writer.flush().await?),
+            None => None,
+        };
+        if persisted == Some(0) {
+            return Ok((writer, persisted, None));
+        }
+        let descriptor = self
+            .clients
+            .storage
+            .open_object(&self.bucket, &replica.object)
+            .set_generation(replica.generation)
+            .send()
+            .await?;
+        Ok((writer, persisted, Some(descriptor)))
+    }
+}
+
+impl GcsZone {
+    /// A large segment downloads as ranges, each on its own descriptor: ranges on one descriptor
+    /// share a stream, which carried ~90 MB/s.
+    async fn download_segment(
+        &self,
+        replica: &Replica,
+        descriptor: ObjectDescriptor,
+        size: u64,
+    ) -> Result<Payload> {
+        if size < PARALLEL_SEGMENT_BYTES {
+            return download(&descriptor, 0, size).await;
+        }
+        let file = Arc::new(
+            tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+                let file = tempfile::tempfile()?;
+                file.set_len(size)?;
+                Ok(file)
+            })
+            .await??,
+        );
+        let part = size.div_ceil(SEGMENT_PARTS);
+        let mut ranges = Vec::new();
+        for (index, offset) in (0..size).step_by(part as usize).enumerate() {
+            let length = part.min(size - offset);
+            let (file, descriptor) = (file.clone(), descriptor.clone());
+            let (storage, bucket, replica) = (
+                self.clients.storage.clone(),
+                self.bucket.clone(),
+                replica.clone(),
+            );
+            ranges.push(AbortOnDropHandle::new(tokio::spawn(async move {
+                let descriptor = match index {
+                    0 => descriptor,
+                    _ => {
+                        storage
+                            .open_object(&bucket, &replica.object)
+                            .set_generation(replica.generation)
+                            .send()
+                            .await?
+                    }
+                };
+                let response = descriptor
+                    .read_range(ReadRange::segment(offset, length))
+                    .await;
+                crate::bucket::gcs::write_part(file, offset, length, response, false).await
+            })));
+        }
+        for range in ranges {
+            range.await??;
+        }
+        Ok(Payload::from_file(file, usize::try_from(size)?))
+    }
+}
+
+/// Segments at least this large download as parallel ranges.
+const PARALLEL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+/// Parallel segment downloads at once in this process, however many restores run: each holds
+/// `SEGMENT_PARTS` write buffers, so this bounds the node's memory.
+static PARALLEL_SEGMENTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+const SEGMENT_PARTS: u64 = 8;
+
+async fn download(descriptor: &ObjectDescriptor, start: u64, length: u64) -> Result<Payload> {
+    let mut reader = descriptor
+        .read_range(ReadRange::segment(start, length))
+        .await;
+    let mut download = crate::payload::Download::new();
+    let mut received = 0u64;
+    while let Some(chunk) = reader.next().await {
+        let chunk = chunk?;
+        received += chunk.len() as u64;
+        ensure!(received <= length, "Rapid range exceeded requested length");
+        download = download.append(chunk).await?;
+    }
+    ensure!(received == length, "incomplete Rapid range");
+    download.finish().await
 }
 struct GcsWriter(AppendableObjectWriter);
 
@@ -113,59 +231,36 @@ impl LogZone for GcsZone {
         Ok((replica, Box::new(GcsWriter(writer))))
     }
 
-    async fn read(&self, replica: &Replica, fence: bool) -> Result<Bytes> {
+    async fn read(&self, replica: &Replica, fence: bool) -> Result<Payload> {
         let _transfer = self.clients.transfers.acquire().await?;
-        let mut writer = if fence {
-            Some(
-                self.clients
-                    .storage
-                    .reopen_appendable_object(&self.bucket, &replica.object, replica.generation)
-                    .send()
-                    .await?,
-            )
-        } else {
-            None
+        let (writer, persisted, descriptor) = bounded(self.open_read(replica, fence)).await?;
+        let Some(descriptor) = descriptor else {
+            return Ok(Payload::default());
         };
-        let persisted = if let Some(writer) = &mut writer {
-            Some(writer.flush().await?)
-        } else {
-            None
-        };
-        if persisted == Some(0) {
-            return Ok(Bytes::new());
-        }
-        let descriptor = self
-            .clients
-            .storage
-            .open_object(&self.bucket, &replica.object)
-            .set_generation(replica.generation)
-            .send()
-            .await?;
         let size = descriptor.object().size;
         ensure!(size >= 0, "invalid log segment size");
         if size == 0 {
-            return Ok(Bytes::new());
+            return Ok(Payload::default());
         }
-        let mut reader = descriptor
-            .read_range(ReadRange::segment(0, size as u64))
-            .await;
-        let mut download = crate::payload::Download::new();
-        let mut length = 0usize;
-        while let Some(chunk) = reader.next().await {
-            let chunk = chunk?;
-            length += chunk.len();
-            ensure!(length <= size as usize, "log read exceeded persisted size");
-            download = download.append(chunk).await?;
-        }
+        // Queued outside the transfer's deadline, which only times the download itself.
+        let _reading = match size as u64 >= PARALLEL_SEGMENT_BYTES {
+            true => Some(PARALLEL_SEGMENTS.acquire().await?),
+            false => None,
+        };
+        let bytes = bounded_transfer(
+            size as u64,
+            self.download_segment(replica, descriptor, size as u64),
+        )
+        .await?;
         ensure!(
-            length == size as usize && persisted.is_none_or(|size| size as usize == length),
+            persisted.is_none_or(|size| size as usize == bytes.len()),
             "incomplete fenced log read"
         );
         drop(writer);
-        download.finish().await
+        Ok(bytes)
     }
 
-    async fn read_range(&self, replica: &Replica, start: u64, length: u64) -> Result<Bytes> {
+    async fn read_range(&self, replica: &Replica, start: u64, length: u64) -> Result<Payload> {
         let _transfer = self.clients.transfers.acquire().await?;
         let descriptor = self
             .clients
@@ -174,19 +269,7 @@ impl LogZone for GcsZone {
             .set_generation(replica.generation)
             .send()
             .await?;
-        let mut reader = descriptor
-            .read_range(ReadRange::segment(start, length))
-            .await;
-        let mut download = crate::payload::Download::new();
-        let mut received = 0u64;
-        while let Some(chunk) = reader.next().await {
-            let chunk = chunk?;
-            received += chunk.len() as u64;
-            ensure!(received <= length, "Rapid range exceeded requested length");
-            download = download.append(chunk).await?;
-        }
-        ensure!(received == length, "incomplete Rapid range");
-        download.finish().await
+        download(&descriptor, start, length).await
     }
 
     async fn delete(&self, replica: &Replica) -> Result<()> {
@@ -214,16 +297,20 @@ impl LogZone for GcsZone {
 
 #[async_trait]
 impl LogWriter for GcsWriter {
-    async fn append_and_flush(&mut self, bytes: Bytes) -> Result<u64> {
-        self.0.append(bytes).await?;
+    async fn append_and_flush(&mut self, header: Bytes, state: Payload) -> Result<u64> {
+        self.0.append(header).await?;
+        let mut chunks = std::pin::pin!(state.chunks());
+        while let Some(chunk) = chunks.try_next().await? {
+            self.0.append(chunk).await?;
+        }
         Ok(self.0.flush().await?.try_into()?)
     }
 }
 
-/// The control plane archives abandoned logs within hours, so a week leaves ample margin.
+/// Rapid holds every change no base covers yet, so only the history sweeper deletes log objects:
+/// a lifecycle rule would delete them by age, covered or not.
 pub(crate) fn validate_retention(bucket: &google_cloud_storage::model::Bucket) -> Result<()> {
     const PREFIX: &str = "durable-actors-v3-logs-";
-    const MIN_AGE_DAYS: i32 = 7;
     if let Some(lifecycle) = &bucket.lifecycle {
         for rule in &lifecycle.rule {
             if rule
@@ -242,11 +329,8 @@ pub(crate) fn validate_retention(bucket: &google_cloud_storage::model::Bucket) -
                     .iter()
                     .any(|prefix| PREFIX.starts_with(prefix) || prefix.starts_with(PREFIX));
             ensure!(
-                !covers_logs
-                    || condition
-                        .and_then(|condition| condition.age_days)
-                        .is_some_and(|age| age >= MIN_AGE_DAYS),
-                "Rapid log objects must stay at least {MIN_AGE_DAYS} days before lifecycle deletion"
+                !covers_logs,
+                "Rapid log objects must have no lifecycle delete rule; the history sweeper deletes them"
             );
         }
     }

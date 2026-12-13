@@ -10,7 +10,7 @@ pub use self::{
     executor_connection::{
         ActorExecutor, ActorInterleavedOutcome, ActorMethodInvocation, ActorMethodOutcome,
         ActorSocketConnection, ActorSocketEffect, ActorSocketEvent, ActorSocketInvocation,
-        ActorSocketMessage, ActorSocketOutcome, ActorSocketTagMatch,
+        ActorSocketMessage, ActorSocketOutcome, ActorSocketTagMatch, InvocationCaller,
     },
     protocol::{
         ActorArgs, ActorCall, ActorExecutionResult, ActorInvocation, ActorInvocationFailure,
@@ -18,7 +18,8 @@ pub use self::{
     },
 };
 pub(crate) use executor_connection::{
-    ActorCaller, ActorExecutorConnection, ActorExecutorListener, ActorSocketPublisher, WarmExecutor,
+    ActorCaller, ActorExecutorConnection, ActorExecutorListener, ActorSocketPublisher,
+    CodeLoadFailed, WarmExecutor,
 };
 pub(crate) use logs::{ActorLogRecord, ActorLogSink, LogLevel, StdioLogSink};
 pub(crate) use socket::{ActorSocketSource, validate_socket_effects, validate_socket_metadata};

@@ -10,6 +10,8 @@ use crate::bucket::WarmStorage;
 use crate::litestream::{Litestream, Replicator};
 
 pub(super) struct WarmHost {
+    /// Held only until the executor has loaded them with the actor's code.
+    pub secrets: crate::sandbox::secrets::CustomerSecrets,
     pub operation: Option<crate::sandbox::assignment::InitialOperation>,
     pub readiness: Option<tokio::sync::oneshot::Sender<super::assignment::Readiness>>,
     pub listener: TcpListener,
@@ -89,6 +91,7 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     let result = match assigned_config(&assigned.environment, runtime) {
         Ok(config) => {
             let warm = WarmHost {
+                secrets: assigned.secrets,
                 operation: assigned.operation,
                 readiness: Some(assigned.ready),
                 listener,

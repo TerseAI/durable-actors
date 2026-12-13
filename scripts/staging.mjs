@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { createHash, randomUUID } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -18,7 +18,6 @@ export class Staging {
         this.example = path.basename(examplePath)
         this.work = path.join(root, ".durable-actors/staging", this.example)
         this.secrets = Object.fromEntries(secretKeys(environment).map(key => [key, environment[key]]))
-        this.secretName = `staging-${this.example}`
         this.context = `gke_${environment.STAGING_GCP_PROJECT}_${environment.STAGING_GKE_LOCATION}_${environment.STAGING_GKE_CLUSTER}`
     }
 
@@ -73,18 +72,7 @@ export class Staging {
         const namespace = this.env.DURABLE_ACTORS_GKE_NAMESPACE
         await this.apply([
             { apiVersion: "v1", kind: "Namespace", metadata: { name: namespace, labels: { "terse.ai/sandboxes": "true" } } },
-            { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: "sandbox", namespace }, automountServiceAccountToken: false },
-            ...(Object.keys(this.secrets).length
-                ? [
-                      {
-                          apiVersion: "v1",
-                          kind: "Secret",
-                          metadata: { name: this.secretName, namespace, labels: { "terse.ai/customer-secret": "true" } },
-                          type: "Opaque",
-                          stringData: this.secrets
-                      }
-                  ]
-                : [])
+            { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: "sandbox", namespace }, automountServiceAccountToken: false }
         ])
         const [registry, , repository] = this.env.STAGING_IMAGE_REPOSITORY.split("/")
         const location = registry.replace("-docker.pkg.dev", "")
@@ -135,7 +123,12 @@ export class Staging {
             await this.saveSetting(key, this.env[key])
         }
         await this.saveSetting("DURABLE_ACTORS_BINARY", this.env.DURABLE_ACTORS_BINARY)
-        return { organizationId: this.env.DURABLE_ACTORS_ORGANIZATION_ID, bundle: await this.uploadBundle(), contract, secretRefs: Object.keys(this.secrets).length ? [this.secretName] : [] }
+        return { organizationId: this.env.DURABLE_ACTORS_ORGANIZATION_ID, bundle: await this.uploadBundle(), contract, secretRefs: this.secretRevision() }
+    }
+
+    secretRevision() {
+        if (!Object.keys(this.secrets).length) return []
+        return [createHash("sha256").update(JSON.stringify(this.secrets)).digest("hex")]
     }
 
     async buildRuntimeImage(runtime) {
@@ -210,7 +203,7 @@ export class Staging {
     async serverOptions() {
         await mkdir(this.work, { recursive: true })
         const cwd = await mkdtemp(path.join(this.work, "server-"))
-        const env = { ...this.env, NGROK_CONFIG: path.join(cwd, "ngrok.yml") }
+        const env = { ...this.env, NGROK_CONFIG: path.join(cwd, "ngrok.yml"), ...(await this.secretStore()) }
         const upstream = `http://${this.env.DURABLE_ACTORS_CONTROL_PLANE_BIND}`
         const socketUrl = `https://${new URL(this.env.DURABLE_ACTORS_PUBLIC_URL).hostname.replaceAll(".", "-")}-socket.internal`
         const config = {
@@ -237,6 +230,15 @@ export class Staging {
         return { cwd, env }
     }
 
+    async secretStore() {
+        if (!Object.keys(this.secrets).length) return {}
+        const keyFile = path.join(this.work, "secret-key")
+        await writeFile(keyFile, randomBytes(32), { mode: 0o600, flag: "wx" }).catch(error => {
+            if (error.code !== "EEXIST") throw error
+        })
+        return { DURABLE_ACTORS_SECRET_STORE: "postgres", DURABLE_ACTORS_SECRET_KEY_FILE: keyFile }
+    }
+
     async waitForControlPlane() {
         const origin = `http://${this.env.DURABLE_ACTORS_CONTROL_PLANE_BIND}`
         for (let attempt = 0; attempt < 90; attempt++) {
@@ -252,10 +254,15 @@ export class Staging {
     }
 
     async register(deployment) {
-        await this.http(`${this.env.DURABLE_ACTORS_CONTROL_PLANE_URL}/v1/projects/${this.env.DURABLE_ACTORS_PROJECT_ID}/deployment`, {
+        if (Object.keys(this.secrets).length) await this.put("secrets", this.secrets)
+        await this.put("deployment", deployment)
+    }
+
+    put(resource, body) {
+        return this.http(`${this.env.DURABLE_ACTORS_CONTROL_PLANE_URL}/v1/projects/${this.env.DURABLE_ACTORS_PROJECT_ID}/${resource}`, {
             method: "PUT",
             headers: { Authorization: `Bearer ${this.env.DURABLE_ACTORS_SECRET}`, "Content-Type": "application/json" },
-            body: JSON.stringify(deployment)
+            body: JSON.stringify(body)
         })
     }
 

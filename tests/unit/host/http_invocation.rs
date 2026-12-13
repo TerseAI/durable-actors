@@ -48,6 +48,7 @@ fn diagnostic_logs_use_finalized_request_timing() -> Result<()> {
     tracker.admitted();
     tracker.mark(crate::request_tracking::RequestStage::StateCacheChecked);
     tracker.mark(crate::request_tracking::RequestStage::ActorExecutionCompleted);
+    tracker.rows_written(3);
     let result = Ok(ActorExecutionResult::Completed {
         result: Default::default(),
         effects: vec![],
@@ -86,6 +87,7 @@ fn diagnostic_logs_use_finalized_request_timing() -> Result<()> {
     let fields = &invocations[0]["fields"];
     assert_eq!(fields["completed_at_ms"], reply["metadata"]["durationMs"]);
     assert_eq!(fields["host_state"], reply["metadata"]["hostState"]);
+    assert_eq!(fields["rows_written"], 3);
     assert_eq!(
         fields["queue_admitted_at_ms"],
         reply["metadata"]["queueWaitMs"]
@@ -204,6 +206,7 @@ async fn delegated_permissions_are_enforced_before_retryable_admission() -> Resu
             subject: "caller".into(),
             grant_id: "session".into(),
             expires_at: i64::MAX,
+            metadata: None,
             methods: if allowed {
                 vec!["increment".into()]
             } else {
@@ -266,20 +269,27 @@ impl HttpHost {
             storage.clone(),
             Arc::new(crate::sockets::SocketRegistry::default()),
         ));
+        let endpoint = HostEndpoint {
+            id: crate::host::HostId::new("host.v3.revision-1.host-1"),
+            route: "http://host.invalid".into(),
+        };
+        let database = HostDatabase::new(
+            endpoint.clone(),
+            storage,
+            Arc::new(FakeStateTransport::default()),
+            replication().await,
+            None,
+        );
         let host = Arc::new(
-            create_host(
-                HostEndpoint {
-                    id: crate::host::HostId::new("host.v3.revision-1.host-1"),
-                    route: "http://host.invalid".into(),
-                },
+            ActorHost::new(
+                endpoint,
+                counter(),
                 Arc::new(ControlledExecutor {
                     started: started_tx,
                     release: release.clone(),
                 }),
-                storage,
-                Arc::new(FakeStateTransport::default()),
+                database.clone(),
                 sockets.clone(),
-                replication().await,
             )
             .with_traces(tracer),
         );
@@ -299,8 +309,10 @@ impl HttpHost {
             ActorTokenPurpose::Invocation,
             Duration::from_secs(60),
         )?;
+        let data = crate::host::data::ActorData::new(database);
         let service = ActorHostHttpService::new(
             host.clone(),
+            Arc::new(data),
             "00000000-0000-4000-8000-000000000001".into(),
             auth,
             sockets,

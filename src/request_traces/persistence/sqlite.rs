@@ -14,7 +14,7 @@ use crate::{
     request_traces::{
         TraceEvent, TracePage,
         events::EventQuery,
-        history::HistoryQuery,
+        history::{HistoryQuery, RequestHistogram, RequestHistogramQuery},
         logs::{ActorLog, LogHistogram, LogHistogramQuery, LogPage, LogQuery},
         metrics::{OverviewMetrics, QueueWaitQuery, QueueWaitRow, TimeRange},
         otlp::PlatformLog,
@@ -128,10 +128,21 @@ impl TraceQueries for SqliteTracePersistence {
         to_ms: u64,
         open_only: bool,
         limit: usize,
+        actor: Option<(&str, Option<&str>)>,
     ) -> Result<Vec<crate::request_traces::sockets::SocketRecord>> {
         let project_id = project_id.to_owned();
+        let actor_name = actor.map(|(name, _)| name.to_owned());
+        let actor_id = actor.and_then(|(_, id)| id.map(str::to_owned));
         self.run(move |connection| {
-            platform::socket_records(connection, &project_id, to_ms, open_only, limit)
+            platform::socket_records(
+                connection,
+                &project_id,
+                to_ms,
+                open_only,
+                limit,
+                actor_name.as_deref(),
+                actor_id.as_deref(),
+            )
         })
         .await
     }
@@ -165,6 +176,17 @@ impl TraceQueries for SqliteTracePersistence {
         let project_id = project_id.to_owned();
         let query = query.clone();
         self.run(move |connection| history::query(connection, &project_id, &query))
+            .await
+    }
+
+    async fn request_histogram(
+        &self,
+        project_id: &str,
+        query: &RequestHistogramQuery,
+    ) -> Result<RequestHistogram> {
+        let project_id = project_id.to_owned();
+        let query = query.clone();
+        self.run(move |connection| history::histogram(connection, &project_id, &query))
             .await
     }
 

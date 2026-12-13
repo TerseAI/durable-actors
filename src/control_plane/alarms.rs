@@ -7,7 +7,6 @@ use std::{
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use backon::{ExponentialBuilder, Retryable};
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::{sync::Semaphore, task::JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -18,18 +17,19 @@ use super::ControlPlaneService;
 
 pub(super) const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const MAX_IN_FLIGHT: usize = 100;
-pub(super) const MAX_ATTEMPTS: usize = 3;
-pub(super) const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
-pub(super) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const MAX_RETRIES: u32 = 6;
+pub(super) const FIRST_RETRY_DELAY: Duration = Duration::from_secs(2);
+pub(super) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 // A live delivery must finish before its claim expires, or another poll delivers it concurrently.
-pub(super) const QUEUED_TIMEOUT: Duration = Duration::from_secs(300);
+pub(super) const QUEUED_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 pub(super) const ALARM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-pub(super) const ALARM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ClaimedAlarm {
     pub actor: ActorKey,
     pub revision: u64,
+    /// Failed attempts of this revision so far.
+    pub retry_count: u32,
 }
 
 #[async_trait]
@@ -43,6 +43,8 @@ pub(super) trait AlarmStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<ClaimedAlarm>>;
     async fn finish(&self, alarm: &ClaimedAlarm) -> Result<()>;
+    /// Releases the claim and makes the alarm due again at `at_ms`, unless the actor replaced it.
+    async fn retry(&self, alarm: &ClaimedAlarm, at_ms: i64) -> Result<()>;
 }
 
 #[async_trait]
@@ -58,7 +60,7 @@ pub(super) fn start(
 ) {
     let client = reqwest::Client::builder()
         .connect_timeout(ALARM_CONNECT_TIMEOUT)
-        .timeout(ALARM_REQUEST_TIMEOUT)
+        .timeout(ATTEMPT_TIMEOUT)
         .build()
         .expect("alarm invocation HTTP client");
     let delivery = Arc::new(InvocationDelivery { service, client });
@@ -107,8 +109,7 @@ async fn claim(store: &dyn AlarmStore, limit: usize) -> Vec<ClaimedAlarm> {
 }
 
 async fn claim_due(store: &dyn AlarmStore, limit: usize) -> Result<Vec<ClaimedAlarm>> {
-    let now_ms =
-        i64::try_from(crate::clock::SystemClock.now_ms()?).context("alarm clock overflow")?;
+    let now_ms = now_ms()?;
     let queued_timeout_ms = i64::try_from(QUEUED_TIMEOUT.as_millis())?;
     store
         .claim_due(now_ms, now_ms.saturating_sub(queued_timeout_ms), limit)
@@ -117,33 +118,37 @@ async fn claim_due(store: &dyn AlarmStore, limit: usize) -> Result<Vec<ClaimedAl
 
 async fn deliver(store: &dyn AlarmStore, delivery: &dyn AlarmDelivery, alarm: &ClaimedAlarm) {
     let actor = alarm.actor.storage_key();
-    if let Err(error) = attempt_with_retries(delivery, alarm).await {
-        if error.is::<super::access::AccessDisabled>() {
-            return;
+    let settled = match attempt(delivery, alarm).await {
+        Ok(()) => store.finish(alarm).await,
+        Err(error) if error.is::<super::access::AccessDisabled>() => return,
+        Err(error) if alarm.retry_count < MAX_RETRIES => {
+            tracing::warn!(error = %format!("{error:#}"), %actor, retry_count = alarm.retry_count, "alarm attempt failed; retrying");
+            retry(store, alarm).await
         }
-        tracing::warn!(error = %format!("{error:#}"), %actor, "alarm abandoned after retries");
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), %actor, "alarm abandoned after retries");
+            store.finish(alarm).await
+        }
+    };
+    if let Err(error) = settled {
+        tracing::warn!(error = %format!("{error:#}"), %actor, "could not settle alarm");
     }
-    if let Err(error) = store.finish(alarm).await {
-        tracing::warn!(error = %format!("{error:#}"), %actor, "could not finish alarm");
-    }
-}
-
-async fn attempt_with_retries(delivery: &dyn AlarmDelivery, alarm: &ClaimedAlarm) -> Result<()> {
-    (|| attempt(delivery, alarm))
-        .retry(
-            ExponentialBuilder::default()
-                .with_min_delay(MIN_RETRY_DELAY)
-                .with_max_times(MAX_ATTEMPTS - 1)
-                .with_jitter(),
-        )
-        .when(|error| !error.is::<super::access::AccessDisabled>())
-        .await
 }
 
 async fn attempt(delivery: &dyn AlarmDelivery, alarm: &ClaimedAlarm) -> Result<()> {
     tokio::time::timeout(ATTEMPT_TIMEOUT, delivery.attempt(alarm))
         .await
         .context("alarm attempt timed out")?
+}
+
+async fn retry(store: &dyn AlarmStore, alarm: &ClaimedAlarm) -> Result<()> {
+    let delay = FIRST_RETRY_DELAY * 2_u32.pow(alarm.retry_count);
+    let delay_ms = i64::try_from(delay.as_millis())?;
+    store.retry(alarm, now_ms()? + delay_ms).await
+}
+
+fn now_ms() -> Result<i64> {
+    i64::try_from(crate::clock::SystemClock.now_ms()?).context("alarm clock overflow")
 }
 
 struct InvocationDelivery {
@@ -192,7 +197,8 @@ impl AlarmStore for PostgresAlarmStore {
                  ON CONFLICT (project_id, actor_name, actor_id) DO UPDATE SET
                     revision = durable_actors_alarm.revision + 1,
                     timestamp_ms = EXCLUDED.timestamp_ms,
-                    queued_at_ms = NULL",
+                    queued_at_ms = NULL,
+                    retry_count = 0",
                 &[
                     &actor.project_id,
                     &actor.actor_name,
@@ -234,7 +240,7 @@ impl AlarmStore for PostgresAlarmStore {
                    AND alarm.actor_name = due.actor_name
                    AND alarm.actor_id = due.actor_id
                  RETURNING alarm.project_id, alarm.actor_name, alarm.actor_id,
-                           alarm.revision",
+                           alarm.revision, alarm.retry_count",
             )
             .await?;
         client
@@ -243,6 +249,7 @@ impl AlarmStore for PostgresAlarmStore {
             .into_iter()
             .map(|row| {
                 let revision: i64 = row.get("revision");
+                let retry_count: i32 = row.get("retry_count");
                 Ok(ClaimedAlarm {
                     actor: ActorKey {
                         project_id: row.get("project_id"),
@@ -250,6 +257,8 @@ impl AlarmStore for PostgresAlarmStore {
                         actor_id: row.get("actor_id"),
                     },
                     revision: u64::try_from(revision).context("negative alarm revision")?,
+                    retry_count: u32::try_from(retry_count)
+                        .context("negative alarm retry count")?,
                 })
             })
             .collect()
@@ -273,6 +282,26 @@ impl AlarmStore for PostgresAlarmStore {
             .await?;
         Ok(())
     }
+
+    async fn retry(&self, alarm: &ClaimedAlarm, at_ms: i64) -> Result<()> {
+        let revision = i64::try_from(alarm.revision).context("alarm revision overflow")?;
+        self.database
+            .execute(
+                "UPDATE durable_actors_alarm
+                 SET timestamp_ms = $5, queued_at_ms = NULL, retry_count = retry_count + 1
+                 WHERE project_id = $1 AND actor_name = $2 AND actor_id = $3
+                   AND revision = $4",
+                &[
+                    &alarm.actor.project_id,
+                    &alarm.actor.actor_name,
+                    &alarm.actor.actor_id,
+                    &revision,
+                    &at_ms,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 pub(super) struct SqliteAlarmStore(Arc<Mutex<Connection>>);
@@ -286,10 +315,12 @@ impl SqliteAlarmStore {
                 "CREATE TABLE IF NOT EXISTS alarms (
                     project_id TEXT NOT NULL, actor_name TEXT NOT NULL, actor_id TEXT NOT NULL,
                     revision INTEGER NOT NULL, timestamp_ms INTEGER, queued_at_ms INTEGER,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (project_id, actor_name, actor_id)
                 );
                 UPDATE alarms SET queued_at_ms = NULL;",
             )?;
+            add_retry_count(&connection)?;
             anyhow::Ok(connection)
         })
         .await??;
@@ -303,6 +334,21 @@ impl SqliteAlarmStore {
         let connection = self.0.clone();
         tokio::task::spawn_blocking(move || operation(&connection.lock().unwrap())).await?
     }
+}
+
+/// Data directories written before alarm retries lack the column.
+fn add_retry_count(connection: &Connection) -> Result<()> {
+    let present: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('alarms') WHERE name = 'retry_count')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !present {
+        connection.execute_batch(
+            "ALTER TABLE alarms ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -332,7 +378,8 @@ impl AlarmStore for SqliteAlarmStore {
                  ON CONFLICT (project_id, actor_name, actor_id) DO UPDATE SET
                     revision = revision + 1,
                     timestamp_ms = excluded.timestamp_ms,
-                    queued_at_ms = NULL",
+                    queued_at_ms = NULL,
+                    retry_count = 0",
                 params![
                     actor.project_id,
                     actor.actor_name,
@@ -363,7 +410,7 @@ impl AlarmStore for SqliteAlarmStore {
                         ORDER BY timestamp_ms
                         LIMIT ?3
                      )
-                     RETURNING project_id, actor_name, actor_id, revision",
+                     RETURNING project_id, actor_name, actor_id, revision, retry_count",
                 )?
                 .query_map(params![now_ms, expired_before_ms, limit], |row| {
                     Ok((
@@ -373,13 +420,15 @@ impl AlarmStore for SqliteAlarmStore {
                             actor_id: row.get(2)?,
                         },
                         row.get::<_, i64>(3)?,
+                        row.get::<_, u32>(4)?,
                     ))
                 })?
                 .map(|row| {
-                    let (actor, revision) = row?;
+                    let (actor, revision, retry_count) = row?;
                     Ok(ClaimedAlarm {
                         actor,
                         revision: u64::try_from(revision).context("negative alarm revision")?,
+                        retry_count,
                     })
                 })
                 .collect()
@@ -401,6 +450,28 @@ impl AlarmStore for SqliteAlarmStore {
         })
         .await
     }
+
+    async fn retry(&self, alarm: &ClaimedAlarm, at_ms: i64) -> Result<()> {
+        let revision = i64::try_from(alarm.revision).context("alarm revision overflow")?;
+        let actor = alarm.actor.clone();
+        self.run(move |connection| {
+            connection.execute(
+                "UPDATE alarms
+                 SET timestamp_ms = ?5, queued_at_ms = NULL, retry_count = retry_count + 1
+                 WHERE project_id = ?1 AND actor_name = ?2 AND actor_id = ?3
+                   AND revision = ?4",
+                params![
+                    actor.project_id,
+                    actor.actor_name,
+                    actor.actor_id,
+                    revision,
+                    at_ms
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 #[derive(Default)]
@@ -412,6 +483,7 @@ struct MemoryAlarm {
     revision: u64,
     timestamp_ms: Option<i64>,
     queued_at_ms: Option<i64>,
+    retry_count: u32,
 }
 
 #[async_trait]
@@ -440,6 +512,7 @@ impl AlarmStore for MemoryAlarmStore {
                 revision,
                 timestamp_ms,
                 queued_at_ms: None,
+                retry_count: 0,
             },
         );
         Ok(())
@@ -472,6 +545,7 @@ impl AlarmStore for MemoryAlarmStore {
                 ClaimedAlarm {
                     actor,
                     revision: alarm.revision,
+                    retry_count: alarm.retry_count,
                 }
             })
             .collect())
@@ -483,6 +557,17 @@ impl AlarmStore for MemoryAlarmStore {
         {
             current.timestamp_ms = None;
             current.queued_at_ms = None;
+        }
+        Ok(())
+    }
+
+    async fn retry(&self, alarm: &ClaimedAlarm, at_ms: i64) -> Result<()> {
+        if let Some(current) = self.alarms.lock().unwrap().get_mut(&alarm.actor)
+            && current.revision == alarm.revision
+        {
+            current.timestamp_ms = Some(at_ms);
+            current.queued_at_ms = None;
+            current.retry_count += 1;
         }
         Ok(())
     }

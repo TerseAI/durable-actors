@@ -1,12 +1,18 @@
 use super::{DatabaseRestore, Replicator};
+use crate::{bucket::SqliteBase, payload::Payload};
 use anyhow::{Context, Result, ensure};
-use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use rusqlite::config::DbConfig;
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
+
+/// How long closing waits for an unconfirmed base copy, inside the host's park budget. Past it the
+/// database stays unparked and its file untouched.
+const COPY_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LtxFile {
@@ -15,22 +21,34 @@ pub struct LtxFile {
     pub last: u64,
     /// Raw LTX bytes; JSON state, written before binary snapshots, carries them as base64.
     #[serde(with = "base64_data")]
-    pub data: Bytes,
+    pub data: Payload,
 }
 
 mod base64_data {
+    use crate::payload::Payload;
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use bytes::Bytes;
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use serde::{Deserializer, Serializer, de, ser::Error};
+    use std::fmt;
 
-    pub fn serialize<S: Serializer>(data: &Bytes, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&STANDARD.encode(data))
+    pub fn serialize<S: Serializer>(data: &Payload, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(data.to_bytes().map_err(S::Error::custom)?))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
-        let text = crate::payload::Text::deserialize(deserializer)?;
-        crate::payload::copy(base64::read::DecoderReader::new(text.as_ref(), &STANDARD))
-            .map_err(D::Error::custom)
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Payload, D::Error> {
+        deserializer.deserialize_str(Base64)
+    }
+
+    struct Base64;
+
+    impl de::Visitor<'_> for Base64 {
+        type Value = Payload;
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("base64 text")
+        }
+        fn visit_str<E: de::Error>(self, text: &str) -> Result<Payload, E> {
+            crate::payload::copy(base64::read::DecoderReader::new(text.as_bytes(), &STANDARD))
+                .map_err(E::custom)
+        }
     }
 }
 
@@ -44,7 +62,7 @@ impl LtxFile {
         ensure!(self.level != 9 || self.first == 1, "invalid LTX snapshot");
         // Only the header magic is checked: snapshots are validated on every encode and decode,
         // and a full LTX decode here made each of those another pass over the database.
-        ensure!(self.data.starts_with(b"LTX1"), "malformed LTX file");
+        ensure!(self.data.starts_with(b"LTX1")?, "malformed LTX file");
         Ok(())
     }
 
@@ -59,89 +77,143 @@ impl LtxFile {
 
 pub(crate) struct SqliteCapture {
     replication: Arc<dyn Replicator>,
-    directory: Option<tempfile::TempDir>,
+    directory: Option<CaptureDirectory>,
+    registered: bool,
     txid: u64,
     published: u64,
+    hold: Option<CheckpointHold>,
+}
+
+/// Where the database lives: a temporary directory, or a node slot whose `db` directory outlives
+/// the host. The local replica only stages LTX files, so it always stays in temporary storage.
+pub(crate) enum CaptureDirectory {
+    Temporary(tempfile::TempDir),
+    Slot {
+        database: PathBuf,
+        scratch: tempfile::TempDir,
+    },
+}
+
+impl CaptureDirectory {
+    pub(crate) fn temporary() -> Result<Self> {
+        Ok(Self::Temporary(tempfile::tempdir()?))
+    }
+
+    pub(crate) fn slot(database: PathBuf) -> Result<Self> {
+        Ok(Self::Slot {
+            database,
+            scratch: tempfile::tempdir()?,
+        })
+    }
+
+    pub(crate) fn database(&self) -> &Path {
+        match self {
+            Self::Temporary(directory) => directory.path(),
+            Self::Slot { database, .. } => database,
+        }
+    }
+
+    fn replica(&self) -> PathBuf {
+        match self {
+            Self::Temporary(directory) => directory.path().join("replica"),
+            Self::Slot { scratch, .. } => scratch.path().join("replica"),
+        }
+    }
 }
 
 impl SqliteCapture {
     /// `full_snapshots` is how often Litestream adds a full copy to the captured history, for
     /// stores without checkpoints of their own.
     pub(crate) async fn new(
+        directory: CaptureDirectory,
         replication: Arc<dyn Replicator>,
         full_snapshots: Option<Duration>,
     ) -> Result<Self> {
-        Self::open(replication, tempfile::tempdir()?, full_snapshots, None).await
+        Self::open(replication, directory, full_snapshots, None, None).await
     }
 
     /// With `resume`, capture continues the restored history, so the next commit is a delta at
     /// `txid + 1`; otherwise it starts a new history whose first commit holds every page.
     pub(crate) async fn restore(
+        directory: CaptureDirectory,
         replication: Arc<dyn Replicator>,
-        files: &[LtxFile],
+        files: Vec<LtxFile>,
         txid: u64,
         full_snapshots: Option<Duration>,
         resume: bool,
     ) -> Result<Self> {
-        let directory = tempfile::tempdir()?;
-        restore_database(replication.as_ref(), directory.path(), files, txid).await?;
+        restore_database(
+            replication.as_ref(),
+            directory.database(),
+            None,
+            files,
+            txid,
+        )
+        .await?;
         Self::open(
             replication,
             directory,
             full_snapshots,
             resume.then_some(txid),
+            None,
         )
         .await
     }
 
-    pub(crate) async fn adopt(
+    /// Opens a database already in `directory` that was closed at `txid`. Given `copied`, nothing
+    /// is checkpointed into the file until it resolves.
+    pub(crate) async fn reopen(
+        directory: CaptureDirectory,
         replication: Arc<dyn Replicator>,
-        database: tempfile::NamedTempFile,
         txid: u64,
         full_snapshots: Option<Duration>,
         resume: bool,
+        copied: Option<BoxFuture<'static, ()>>,
     ) -> Result<Self> {
-        let directory = tempfile::tempdir()?;
-        database.persist(directory.path().join("actor.sqlite"))?;
         Self::open(
             replication,
             directory,
             full_snapshots,
             resume.then_some(txid),
+            copied,
         )
         .await
     }
 
-    /// A page-for-page copy of the committed database, or `None` when it is larger than
-    /// `max_bytes`. A resumed capture appends page deltas to the history the copy was saved at,
-    /// so unlike `VACUUM INTO` the copy keeps every page where that history put it.
-    pub(crate) async fn export(&self, max_bytes: u64) -> Result<Option<tempfile::NamedTempFile>> {
-        let source = self.path();
+    /// Stops capture and leaves the committed database alone in its directory, synced, with its
+    /// WAL folded in, so another host can reopen it. A temporary directory lasts as long as the
+    /// returned value.
+    pub(crate) async fn close(mut self) -> Result<CaptureDirectory> {
+        if let Some(CheckpointHold(released)) = self.hold.take() {
+            let _ = tokio::time::timeout(COPY_WAIT, released)
+                .await
+                .context("the node never confirmed its base copy")?;
+        }
+        let path = self.path();
+        self.registered = false;
+        self.replication.unregister(&path).await?;
+        let directory = self.directory.take().context("live SQLite directory")?;
         tokio::task::spawn_blocking(move || {
-            let source_wal = wal_path(&source);
-            if file_size(&source)? + file_size(&source_wal)? > max_bytes {
-                return Ok(None);
-            }
-            let output = tempfile::NamedTempFile::new()?;
-            std::fs::copy(&source, output.path())?;
-            if file_size(&source_wal)? > 0 {
-                std::fs::copy(&source_wal, wal_path(output.path()))?;
-            }
-            fold_wal(output.path())?;
-            Ok(Some(output))
+            fold_wal(&path)?;
+            std::fs::File::open(&path)?.sync_all()?;
+            std::fs::File::open(directory.database())?.sync_all()?;
+            anyhow::Ok(directory)
         })
         .await?
     }
 
+    pub(crate) fn in_slot(&self) -> bool {
+        matches!(self.directory, Some(CaptureDirectory::Slot { .. }))
+    }
+
     pub(crate) fn path(&self) -> PathBuf {
-        self.directory
-            .as_ref()
-            .expect("live SQLite directory")
-            .path()
-            .join("actor.sqlite")
+        self.live_directory().database().join("actor.sqlite")
     }
     fn replica(&self) -> PathBuf {
-        self.path().with_file_name("replica")
+        self.live_directory().replica()
+    }
+    fn live_directory(&self) -> &CaptureDirectory {
+        self.directory.as_ref().expect("live SQLite directory")
     }
     pub(crate) fn txid(&self) -> u64 {
         self.txid
@@ -149,7 +221,7 @@ impl SqliteCapture {
 
     pub(crate) async fn capture(&mut self, txid: u64) -> Result<Vec<LtxFile>> {
         ensure!(txid >= self.txid, "SQLite transaction went backwards");
-        let files = collect_ltx_files(&self.path(), self.published, txid).await?;
+        let files = collect_ltx_files(&self.replica(), self.published, txid).await?;
         // The captured files travel in this commit's snapshot, so the local copies are spent.
         if let Err(error) = self.prune(txid).await {
             tracing::warn!(error = %format!("{error:#}"), "local LTX cleanup deferred");
@@ -180,16 +252,22 @@ impl SqliteCapture {
     // that only reads never pays for it.
     async fn open(
         replication: Arc<dyn Replicator>,
-        directory: tempfile::TempDir,
+        directory: CaptureDirectory,
         full_snapshots: Option<Duration>,
         resume_at: Option<u64>,
+        copied: Option<BoxFuture<'static, ()>>,
     ) -> Result<Self> {
         let mut capture = Self {
             replication,
             directory: Some(directory),
+            registered: false,
             txid: 0,
             published: 0,
+            hold: None,
         };
+        if let Some(copied) = copied {
+            capture.hold = Some(CheckpointHold::start(capture.path(), copied).await?);
+        }
         let path = capture.path();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let db = rusqlite::Connection::open(path)?;
@@ -206,6 +284,7 @@ impl SqliteCapture {
                 resume_at,
             )
             .await?;
+        capture.registered = true;
         capture.txid = position;
         capture.published = position;
         Ok(capture)
@@ -214,15 +293,44 @@ impl SqliteCapture {
 
 impl Drop for SqliteCapture {
     fn drop(&mut self) {
+        let Some(directory) = self.directory.take() else {
+            return;
+        };
+        if !self.registered {
+            return;
+        }
         let replication = self.replication.clone();
-        let path = self.path();
-        let directory = self.directory.take();
+        let path = directory.database().join("actor.sqlite");
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 let _ = replication.unregister(&path).await;
                 drop(directory);
             });
         }
+    }
+}
+
+/// A read begun while the WAL is empty, before anything writes: every checkpoint waits for it, so
+/// the file stays as it was until `released` resolves. It may outlive the capture, so closing it
+/// never checkpoints or deletes the WAL, whose path may name another database by then.
+struct CheckpointHold(tokio::task::JoinHandle<()>);
+
+impl CheckpointHold {
+    async fn start(path: PathBuf, released: BoxFuture<'static, ()>) -> Result<Self> {
+        let reader = tokio::task::spawn_blocking(move || -> Result<rusqlite::Connection> {
+            let reader = rusqlite::Connection::open(path)?;
+            reader.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+            reader.execute_batch("BEGIN")?;
+            reader.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+                row.get::<_, i64>(0)
+            })?;
+            Ok(reader)
+        })
+        .await??;
+        Ok(Self(tokio::spawn(async move {
+            released.await;
+            let _ = tokio::task::spawn_blocking(move || drop(reader)).await;
+        })))
     }
 }
 
@@ -253,18 +361,18 @@ fn file_size(path: &Path) -> Result<u64> {
 }
 
 pub(crate) async fn collect_ltx_files(
-    path: &Path,
+    replica: &Path,
     after: u64,
     through: u64,
 ) -> Result<Vec<LtxFile>> {
-    let checkpoint = read_ltx_files(path, after, 9, through)
+    let checkpoint = read_ltx_files(replica, after, 9, through)
         .await?
         .into_iter()
         .filter(|file| file.last > after)
         .max_by_key(|file| file.last);
     let mut next = checkpoint.as_ref().map_or(after + 1, |file| file.last + 1);
     let mut files = checkpoint.into_iter().collect::<Vec<_>>();
-    for file in read_ltx_files(path, after, 0, through).await? {
+    for file in read_ltx_files(replica, after, 0, through).await? {
         if file.last < next {
             continue;
         }
@@ -287,11 +395,13 @@ pub(crate) async fn collect_ltx_files(
     Ok(files)
 }
 
-async fn read_ltx_files(path: &Path, after: u64, level: u8, through: u64) -> Result<Vec<LtxFile>> {
-    let directory = path
-        .with_file_name("replica")
-        .join("ltx")
-        .join(level.to_string());
+async fn read_ltx_files(
+    replica: &Path,
+    after: u64,
+    level: u8,
+    through: u64,
+) -> Result<Vec<LtxFile>> {
+    let directory = replica.join("ltx").join(level.to_string());
     let mut entries = match tokio::fs::read_dir(directory).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -341,13 +451,15 @@ fn range(name: &str) -> Option<(u64, u64)> {
     (first > 0 && first <= last).then_some((first, last))
 }
 
+#[cfg(test)]
 pub(crate) async fn restored_fields(
+    directory: tempfile::TempDir,
     restore: &dyn DatabaseRestore,
+    base: Option<&SqliteBase>,
     files: &[LtxFile],
     txid: u64,
 ) -> Result<serde_json::Value> {
-    let directory = tempfile::tempdir()?;
-    restore_database(restore, directory.path(), files, txid).await?;
+    restore_database(restore, directory.path(), base, files.to_vec(), txid).await?;
     tokio::task::spawn_blocking(move || {
         let db = rusqlite::Connection::open(directory.path().join("actor.sqlite"))?;
         read_fields(&db)
@@ -355,17 +467,64 @@ pub(crate) async fn restored_fields(
     .await?
 }
 
-async fn restore_database(
+pub(crate) async fn restore_database(
     restore: &dyn DatabaseRestore,
     directory: &Path,
-    files: &[LtxFile],
+    base: Option<&SqliteBase>,
+    files: Vec<LtxFile>,
     txid: u64,
 ) -> Result<()> {
-    restore
-        .restore(files, &directory.join("actor.sqlite"), txid)
-        .await
+    let path = directory.join("actor.sqlite");
+    match base {
+        Some(base) => restore_onto_base(base, files, restoring(directory), &path, txid).await,
+        None => restore.restore(files, &path, txid).await,
+    }
 }
 
+/// Where a restore builds the database in `directory` before moving it into place.
+pub(crate) fn restoring(directory: &Path) -> PathBuf {
+    directory.join("actor.restoring")
+}
+
+/// Downloads `base` to `partial`, unless the history read already did, applies `files` to it
+/// and moves it to `path`.
+async fn restore_onto_base(
+    base: &SqliteBase,
+    files: Vec<LtxFile>,
+    partial: PathBuf,
+    path: &Path,
+    txid: u64,
+) -> Result<()> {
+    ensure!(!path.exists(), "restore output already exists");
+    let started = std::time::Instant::now();
+    if base.downloaded.as_deref() != Some(partial.as_path()) {
+        if tokio::fs::try_exists(&partial).await? {
+            tokio::fs::remove_file(&partial).await?;
+        }
+        base.download_to(&partial).await?;
+    }
+    let download_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let (path, base_txid) = (path.to_owned(), base.name.txid);
+    let applied = tokio::task::spawn_blocking(move || {
+        let applied = super::apply::apply(&partial, Some(base_txid), files, txid)?;
+        std::fs::rename(&partial, &path)?;
+        anyhow::Ok(applied)
+    })
+    .await??;
+    tracing::info!(
+        event = "sqlite_base_restored",
+        base = %base.key,
+        base_bytes = base.name.bytes,
+        files = applied.files,
+        pages = applied.pages,
+        page_bytes = applied.bytes,
+        download_ms,
+        apply_ms = started.elapsed().as_secs_f64() * 1000.0 - download_ms
+    );
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn read_fields(db: &rusqlite::Connection) -> Result<serde_json::Value> {
     let mut statement = db.prepare("SELECT name, value FROM __terse_fields ORDER BY name")?;
     let rows = statement.query_map([], |row| {

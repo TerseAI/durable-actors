@@ -6,10 +6,11 @@ use async_trait::async_trait;
 use super::{
     TracePage,
     events::EventQuery,
-    history::HistoryQuery,
+    history::{HistoryQuery, RequestHistogram, RequestHistogramQuery},
     logs::{LogHistogram, LogHistogramQuery, LogPage, LogQuery},
     metrics::{OverviewMetrics, QueueWaitQuery, QueueWaitRow, TimeRange},
     otlp::PlatformLog,
+    resources::{ResourceQuery, ResourceUsage},
     sockets::SocketRecord,
 };
 
@@ -21,6 +22,11 @@ pub(crate) mod sqlite;
 #[async_trait]
 pub(crate) trait TraceQueries: Send + Sync {
     async fn history(&self, project_id: &str, query: &HistoryQuery) -> Result<TracePage>;
+    async fn request_histogram(
+        &self,
+        project_id: &str,
+        query: &RequestHistogramQuery,
+    ) -> Result<RequestHistogram>;
     async fn logs(&self, project_id: &str, query: &LogQuery) -> Result<LogPage>;
     async fn log_histogram(
         &self,
@@ -41,6 +47,7 @@ pub(crate) trait TraceQueries: Send + Sync {
         to_ms: u64,
         open_only: bool,
         limit: usize,
+        actor: Option<(&str, Option<&str>)>,
     ) -> Result<Vec<SocketRecord>>;
     /// Each gateway's latest heartbeat for the project.
     async fn gateway_heartbeats(&self, project_id: &str) -> Result<HashMap<String, u64>>;
@@ -53,6 +60,10 @@ pub(crate) trait TraceQueries: Send + Sync {
     ) -> Result<Vec<PlatformLog>>;
     /// The public actor contract of the project's latest deployment.
     async fn deployed_contract(&self, project_id: &str) -> Result<Option<serde_json::Value>>;
+    /// Only the analytics store holds sandbox usage.
+    async fn resources(&self, _project_id: &str, _query: &ResourceQuery) -> Result<ResourceUsage> {
+        Ok(ResourceUsage::default())
+    }
 }
 
 /// Answers every telemetry query with nothing, for deployments without an analytics backend.
@@ -66,6 +77,14 @@ impl TraceQueries for NoTraceQueries {
             records: Vec::new(),
             next_cursor: None,
         })
+    }
+
+    async fn request_histogram(
+        &self,
+        _: &str,
+        query: &RequestHistogramQuery,
+    ) -> Result<RequestHistogram> {
+        Ok(RequestHistogram::empty(query))
     }
 
     async fn logs(&self, _: &str, _: &LogQuery) -> Result<LogPage> {
@@ -90,6 +109,7 @@ impl TraceQueries for NoTraceQueries {
         _: u64,
         _: bool,
         _: usize,
+        _: Option<(&str, Option<&str>)>,
     ) -> Result<Vec<SocketRecord>> {
         Ok(Vec::new())
     }

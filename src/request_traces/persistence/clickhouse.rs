@@ -10,14 +10,16 @@ use super::TraceQueries;
 use crate::request_traces::{
     TracePage,
     events::EventQuery,
-    history::HistoryQuery,
+    history::{HistoryQuery, RequestHistogram, RequestHistogramQuery},
     logs::{LogHistogram, LogHistogramQuery, LogPage, LogQuery},
     metrics::{OverviewMetrics, QueueWaitQuery, QueueWaitRow, TimeRange},
     otlp::PlatformLog,
+    resources::{ResourceQuery, ResourceUsage},
 };
 
 mod lifecycle;
 mod queries;
+mod resources;
 mod schema;
 
 #[derive(Clone)]
@@ -70,6 +72,14 @@ impl TraceQueries for ClickHouseTracePersistence {
         self.read_history(project, query).await
     }
 
+    async fn request_histogram(
+        &self,
+        project: &str,
+        query: &RequestHistogramQuery,
+    ) -> Result<RequestHistogram> {
+        self.read_request_histogram(project, query).await
+    }
+
     async fn logs(&self, project: &str, query: &LogQuery) -> Result<LogPage> {
         self.read_logs(project, query).await
     }
@@ -100,8 +110,9 @@ impl TraceQueries for ClickHouseTracePersistence {
         to_ms: u64,
         open_only: bool,
         limit: usize,
+        actor: Option<(&str, Option<&str>)>,
     ) -> Result<Vec<crate::request_traces::sockets::SocketRecord>> {
-        self.read_socket_records(project, to_ms, open_only, limit)
+        self.read_socket_records(project, to_ms, open_only, limit, actor)
             .await
     }
 
@@ -122,6 +133,10 @@ impl TraceQueries for ClickHouseTracePersistence {
 
     async fn deployed_contract(&self, project_id: &str) -> Result<Option<serde_json::Value>> {
         self.read_deployed_contract(project_id).await
+    }
+
+    async fn resources(&self, project: &str, query: &ResourceQuery) -> Result<ResourceUsage> {
+        self.read_resources(project, query).await
     }
 }
 

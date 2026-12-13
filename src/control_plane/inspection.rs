@@ -23,14 +23,17 @@ pub(super) fn router(inspector: ActorInspector, admin: AdminService) -> Router {
 
 pub(super) fn local_router(inspector: ActorInspector) -> Router {
     Router::new()
-        .route("/v1/projects/{project_id}/observe/state", get(actor_state))
-        .route(
-            "/v1/projects/{project_id}/observe/state/history",
-            get(state_history),
-        )
         .route(
             "/v1/projects/{project_id}/observe/actors",
             get(actor_inventory),
+        )
+        .route(
+            "/v1/projects/{project_id}/observe/actor-types",
+            get(actor_types_page),
+        )
+        .route(
+            "/v1/projects/{project_id}/observe/instances",
+            get(instance_page),
         )
         .route(
             "/v1/projects/{project_id}/observe/residency",
@@ -57,8 +60,16 @@ pub(super) fn local_router(inspector: ActorInspector) -> Router {
             get(queue_waits),
         )
         .route(
+            "/v1/projects/{project_id}/observe/resources",
+            get(resource_usage),
+        )
+        .route(
             "/v1/projects/{project_id}/observe/websockets",
             get(websocket_history),
+        )
+        .route(
+            "/v1/projects/{project_id}/observe/requests/histogram",
+            get(request_histogram),
         )
         .route("/v1/projects/{project_id}/observe/logs", get(log_history))
         .route(
@@ -76,19 +87,14 @@ struct InspectionApi {
 #[derive(Clone)]
 pub(super) struct ActorInspector {
     traces: crate::request_traces::TraceStore,
-    state: Arc<dyn crate::bucket::ActorStateReader>,
     inventory: Arc<dyn crate::placement::ActorInventoryReader>,
 }
 
 impl ActorInspector {
-    pub(super) fn new(
-        inventory: Arc<dyn crate::placement::ActorInventoryReader>,
-        state: Arc<dyn crate::bucket::ActorStateReader>,
-    ) -> Self {
+    pub(super) fn new(inventory: Arc<dyn crate::placement::ActorInventoryReader>) -> Self {
         Self {
             traces: crate::request_traces::TraceStore::default(),
             inventory,
-            state,
         }
     }
 
@@ -108,6 +114,74 @@ async fn actor_inventory(
         .map_err(|_| ApiError::unavailable("Actor inventory timed out"))?
         .map_err(ApiError::internal)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(inventory)).into_response())
+}
+
+async fn actor_types_page(
+    State(state): State<InspectionApi>,
+    path: Path<ProjectPath>,
+    query: Result<Query<crate::placement::ActorTypesQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let project = project_id(path)?;
+    let Query(query) = query.map_err(ApiError::bad_request)?;
+    if !(1..=100).contains(&query.limit) {
+        return Err(ApiError::bad_request("limit must be between 1 and 100"));
+    }
+    let page = tokio::time::timeout(Duration::from_secs(25), async {
+        let deployed = match state.inspector.traces.deployed_contract(&project).await? {
+            Some(contract) => super::contracts::actor_methods(&contract)?
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect(),
+            None => Vec::new(),
+        };
+        state
+            .inspector
+            .inventory
+            .actor_types_page(&project, &query, &deployed)
+            .await
+    })
+    .await
+    .map_err(|_| ApiError::unavailable("Actor inventory timed out"))?
+    .map_err(ApiError::internal)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
+}
+
+async fn instance_page(
+    State(state): State<InspectionApi>,
+    path: Path<ProjectPath>,
+    query: Result<Query<crate::placement::InstancePageQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let project = project_id(path)?;
+    let Query(mut query) = query.map_err(ApiError::bad_request)?;
+    crate::actor::ActorKey {
+        project_id: project.clone(),
+        actor_name: query.actor_name.clone(),
+        actor_id: query.actor_id.clone().unwrap_or_else(|| "actor".into()),
+    }
+    .validate()
+    .map_err(ApiError::bad_request)?;
+    query.search = query.search.trim().to_owned();
+    if !(1..=100).contains(&query.limit) || query.search.len() > 256 {
+        return Err(ApiError::bad_request(
+            "limit must be between 1 and 100 and search at most 256 bytes",
+        ));
+    }
+    let (mut page, contract) = tokio::time::timeout(Duration::from_secs(25), async {
+        tokio::try_join!(
+            state.inspector.inventory.instance_page(&project, &query),
+            state.inspector.traces.deployed_contract(&project),
+        )
+    })
+    .await
+    .map_err(|_| ApiError::unavailable("Actor inventory timed out"))?
+    .map_err(ApiError::internal)?;
+    if let Some(contract) = contract {
+        page.methods = super::contracts::actor_methods(&contract)
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .find_map(|(name, methods)| (name == query.actor_name).then_some(methods));
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
 }
 
 async fn read_inventory(
@@ -261,6 +335,22 @@ async fn queue_waits(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
 }
 
+async fn resource_usage(
+    State(state): State<InspectionApi>,
+    path: Path<ProjectPath>,
+    query: Result<Query<crate::request_traces::resources::ResourceQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let project = path.0.project_id;
+    let Query(query) = query.map_err(ApiError::bad_request)?;
+    let result = state
+        .inspector
+        .traces
+        .resources(&project, &query)
+        .await
+        .map_err(trace_query_error)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
+}
+
 async fn websocket_history(
     State(state): State<InspectionApi>,
     path: Path<ProjectPath>,
@@ -332,88 +422,17 @@ async fn log_histogram(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(histogram)).into_response())
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StateQuery {
-    actor_name: String,
-    actor_id: String,
-    version: Option<u64>,
-    before: Option<u64>,
-    limit: Option<usize>,
-}
-
-impl StateQuery {
-    fn actor(&self, project_id: String) -> Result<crate::actor::ActorKey, ApiError> {
-        let actor = crate::actor::ActorKey {
-            project_id,
-            actor_name: self.actor_name.clone(),
-            actor_id: self.actor_id.clone(),
-        };
-        actor.validate().map_err(ApiError::bad_request)?;
-        if self.version == Some(0)
-            || self.before == Some(0)
-            || self.limit.is_some_and(|n| n == 0 || n > 100)
-        {
-            return Err(ApiError::bad_request(
-                "invalid state version or history limit",
-            ));
-        }
-        Ok(actor)
-    }
-}
-
-async fn actor_state(
-    State(api): State<InspectionApi>,
+async fn request_histogram(
+    State(state): State<InspectionApi>,
     path: Path<ProjectPath>,
-    query: Result<Query<StateQuery>, QueryRejection>,
+    query: Result<Query<crate::request_traces::history::RequestHistogramQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Query(query) = query.map_err(ApiError::bad_request)?;
-    let actor = query.actor(project_id(path)?)?;
-    let snapshot = tokio::time::timeout(
-        Duration::from_secs(25),
-        api.inspector.state.inspect_state(&actor, query.version),
-    )
-    .await
-    .map_err(|_| ApiError::unavailable("State inspection timed out"))?
-    .map_err(ApiError::internal)?;
-    let contract = api
+    let histogram = state
         .inspector
         .traces
-        .deployed_contract(&actor.project_id)
+        .request_histogram(&path.0.project_id, &query)
         .await
-        .map_err(ApiError::internal)?;
-    let schema = contract
-        .as_ref()
-        .and_then(|contract| contract["actors"].as_array())
-        .and_then(|actors| {
-            actors
-                .iter()
-                .find(|item| item["actorName"] == actor.actor_name)
-        })
-        .and_then(|actor| actor.get("socket"))
-        .and_then(|socket| socket.get("schema"));
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "snapshot": snapshot, "schema": schema })),
-    )
-        .into_response())
-}
-
-async fn state_history(
-    State(api): State<InspectionApi>,
-    path: Path<ProjectPath>,
-    query: Result<Query<StateQuery>, QueryRejection>,
-) -> Result<Response, ApiError> {
-    let Query(query) = query.map_err(ApiError::bad_request)?;
-    let actor = query.actor(project_id(path)?)?;
-    let page = tokio::time::timeout(
-        Duration::from_secs(25),
-        api.inspector
-            .state
-            .state_history(&actor, query.before, query.limit.unwrap_or(25)),
-    )
-    .await
-    .map_err(|_| ApiError::unavailable("State history timed out"))?
-    .map_err(ApiError::internal)?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
+        .map_err(trace_query_error)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(histogram)).into_response())
 }

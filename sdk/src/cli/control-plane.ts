@@ -51,24 +51,28 @@ class ControlPlaneClient {
         )
     }
 
-    getState(query: URLSearchParams, signal?: AbortSignal): Promise<unknown> {
-        return this.requestJson("GET", `${this.projectPath()}/observe/state?${query}`, undefined, 30_000, signal)
+    queryData(query: URLSearchParams, signal?: AbortSignal): Promise<unknown> {
+        return this.requestJson("GET", `${this.projectPath()}/observe/data/query?${query}`, undefined, 120_000, signal)
     }
 
-    listStateHistory(query: URLSearchParams, signal?: AbortSignal): Promise<unknown> {
-        return this.requestJson(
-            "GET",
-            `${this.projectPath()}/observe/state/history?${query}`,
-            undefined,
-            30_000,
-            signal
-        )
+    exportData(body: unknown, signal?: AbortSignal): Promise<unknown> {
+        return this.requestJson("POST", `${this.projectPath()}/observe/data/export`, body, 600_000, signal)
     }
 
     listRequests(query: URLSearchParams, signal?: AbortSignal): Promise<unknown> {
         return this.requestJson(
             "GET",
             `${this.projectPath()}/observe/requests${query.size ? `?${query}` : ""}`,
+            undefined,
+            30_000,
+            signal
+        )
+    }
+
+    getRequestHistogram(query: URLSearchParams, signal?: AbortSignal): Promise<unknown> {
+        return this.requestJson(
+            "GET",
+            `${this.projectPath()}/observe/requests/histogram?${query}`,
             undefined,
             30_000,
             signal
@@ -83,6 +87,10 @@ class ControlPlaneClient {
             30_000,
             signal
         )
+    }
+
+    getResources(query: URLSearchParams, signal?: AbortSignal): Promise<unknown> {
+        return this.requestJson("GET", `${this.projectPath()}/observe/resources?${query}`, undefined, 30_000, signal)
     }
 
     listQueueWaits(query: URLSearchParams, signal?: AbortSignal): Promise<unknown> {
@@ -143,7 +151,7 @@ class ControlPlaneClient {
     }
 
     private async requestJson(
-        method: "GET" | "PUT",
+        method: "GET" | "PUT" | "POST",
         pathname: string,
         body?: unknown,
         timeoutMs = 30_000,

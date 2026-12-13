@@ -53,7 +53,7 @@ async fn outbound(receiver: &mut SocketReceiver) -> Result<OutboundMessage> {
 
 async fn received(receiver: &mut SocketReceiver) -> Result<String> {
     match outbound(receiver).await? {
-        OutboundMessage::Message(ActorSocketMessage::Text { data }) => Ok(data),
+        OutboundMessage::Text(data) => Ok(String::from_utf8(data.to_vec())?),
         _ => anyhow::bail!("unexpected outbound message"),
     }
 }

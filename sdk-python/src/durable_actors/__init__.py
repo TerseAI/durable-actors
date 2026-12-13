@@ -2,6 +2,7 @@
 
 from .actor import Actor as Actor
 from .actor import interleave as interleave
+from .actor_base import ActorCaller as ActorCaller
 from .async_actor import AsyncActor as AsyncActor
 from .async_client import AsyncActorTransport as AsyncActorTransport
 from .async_client import AsyncClient as AsyncClient
@@ -17,6 +18,7 @@ from .compute import compute as compute
 from .connection import StateSnapshot as StateSnapshot
 from .connection import StateUpdate as StateUpdate
 from .database import ActorAlarm as ActorAlarm
+from .database import ActorAlarmInfo as ActorAlarmInfo
 from .database import ActorDatabase as ActorDatabase
 from .database import AsyncActorAlarm as AsyncActorAlarm
 from .database import AsyncActorDatabase as AsyncActorDatabase

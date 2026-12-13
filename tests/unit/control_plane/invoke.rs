@@ -29,9 +29,12 @@ async fn assignment_returns_invocation_outcomes_without_a_second_host_request() 
         let fixture = Fixture::start(vec![(StatusCode::OK, outcome.clone())]).await?;
         fixture.host.assign_operation.store(true, Ordering::SeqCst);
         let expiry = (super::super::super::auth::unix_seconds()? + 30) * 1000;
-        let session = fixture
-            .admin
-            .issue_session("default".into(), "subject".into(), expiry)?;
+        let session = fixture.admin.issue_session(
+            "default".into(),
+            "subject".into(),
+            expiry,
+            Default::default(),
+        )?;
         let reply: Value = fixture
             .call(
                 &session.token,
@@ -139,6 +142,80 @@ async fn combined_invocation_resolves_and_dispatches_with_a_scoped_host_token() 
 }
 
 #[tokio::test]
+async fn unserved_home_regions_fall_back_to_the_served_region() -> Result<()> {
+    let fixture = Fixture::start_with_routes(
+        vec![(StatusCode::OK, json!({"type":"completed", "result":null}))],
+        false,
+        None,
+        Some("north-america-west"),
+    )
+    .await?;
+    let grant: Value = fixture
+        .post(
+            "find-websocket",
+            "api-key",
+            json!({"metadata":{}, "homeRegion":"north-america-south"}),
+        )
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(grant["homeRegion"], "north-america-west");
+    let actor = ActorKey {
+        project_id: "default".into(),
+        actor_name: "ChatRoom".into(),
+        actor_id: "one".into(),
+    };
+    let issued_before_the_fix = fixture.admin.issue_socket(
+        super::super::super::socket_ticket::SocketGrant {
+            actor: actor.clone(),
+            region: "north-america-south".into(),
+            home_region: Some("north-america-south".into()),
+            metadata: json!({}),
+        },
+        &fixture.origin,
+    )?;
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(issued_before_the_fix["websocketUrl"].as_str().unwrap())
+            .await?;
+    assert_eq!(
+        next_message(&mut socket).await?,
+        Message::Text("ready".into())
+    );
+    let response = fixture
+        .call(
+            "api-key",
+            json!({"requestId":"r", "method":"sendMessage", "args":[], "homeRegion":"north-america-south"}),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(fixture.host.calls.load(Ordering::SeqCst), 1);
+    let owner = fixture
+        .placements
+        .ownerships
+        .get_owner(&actor.storage_key())
+        .await?;
+    assert_eq!(owner.unwrap().home_region, "north-america-west");
+    Ok(())
+}
+
+#[tokio::test]
+async fn invocations_without_a_request_id_get_one() -> Result<()> {
+    let fixture = Fixture::start(vec![(
+        StatusCode::OK,
+        json!({"type":"completed", "result":null}),
+    )])
+    .await?;
+    let response = fixture
+        .call("api-key", json!({"method":"sendMessage", "args":["hello"]}))
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let requests = fixture.host.requests.lock().unwrap();
+    assert!(uuid::Uuid::parse_str(requests[0].1["requestId"].as_str().unwrap()).is_ok());
+    Ok(())
+}
+
+#[tokio::test]
 async fn large_completed_replies_pass_through_with_their_length() -> Result<()> {
     let host_reply = json!({"type":"completed", "result":{"rows":"x".repeat(2 * crate::payload::ARRIVING_BYTES)}});
     let host_length = serde_json::to_vec(&host_reply)?.len();
@@ -204,9 +281,12 @@ async fn combined_invocation_authenticates_and_validates_requests() -> Result<()
     }
     assert_eq!(fixture.host.calls.load(Ordering::SeqCst), 0);
     let expiry = (super::super::super::auth::unix_seconds()? + 30) * 1000;
-    let session = fixture
-        .admin
-        .issue_session("default".into(), "subject".into(), expiry)?;
+    let session = fixture.admin.issue_session(
+        "default".into(),
+        "subject".into(),
+        expiry,
+        Default::default(),
+    )?;
     let response = fixture.call(&session.token, request).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let requests = fixture.host.requests.lock().unwrap();
@@ -215,6 +295,82 @@ async fn combined_invocation_authenticates_and_validates_requests() -> Result<()
         .authenticate_authorization(&requests[0].0)?;
     let grant = principal.invocation.unwrap().grant.unwrap();
     assert_eq!(grant.subject, "subject");
+    Ok(())
+}
+
+#[tokio::test]
+async fn invoke_bodies_over_the_configured_limit_are_rejected() -> Result<()> {
+    let fixture = Fixture::start(vec![(
+        StatusCode::OK,
+        json!({"type":"completed", "result":7}),
+    )])
+    .await?;
+    let mut service = fixture.service.clone();
+    service.max_invoke_bytes = 1024;
+    let hub = super::super::super::socket_bus::MemorySocketHub::default();
+    let (origin, server, _) =
+        serve_replica(&service, &fixture.admin, &test_issuer()?, &hub).await?;
+    let call = |data: String| {
+        post_actor(
+            &origin,
+            "invoke",
+            "api-key",
+            json!({"requestId":"r", "method":"sendMessage", "args":[data]}),
+        )
+    };
+    let rejected = call("x".repeat(2048)).await?;
+    assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(fixture.host.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(call("x".into()).await?.status(), StatusCode::OK);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn actor_calls_over_the_configured_limit_fail_without_dispatch() -> Result<()> {
+    let fixture = Fixture::start(vec![]).await?;
+    let mut service = fixture.service.clone();
+    service.max_invoke_bytes = 1024;
+    let invocation = crate::actor::ActorInvocation {
+        request_id: "r".into(),
+        actor: ActorKey {
+            project_id: "default".into(),
+            actor_name: "ChatRoom".into(),
+            actor_id: "one".into(),
+        },
+        method: "sendMessage".into(),
+        args: vec![json!("x".repeat(2048))].into(),
+    };
+    let outcome = super::super::super::invocation::invoke_from_host(&service, &invocation).await;
+    assert_eq!(outcome["code"], "payload_too_large");
+    assert_eq!(fixture.host.calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_messages_are_not_capped_by_the_invoke_limit() -> Result<()> {
+    use crate::grpc::proto::{
+        ControlPlaneRequest, actor_control_plane_service_client::ActorControlPlaneServiceClient,
+    };
+    let fixture = Fixture::start(vec![]).await?;
+    let mut service = fixture.service.clone();
+    service.max_invoke_bytes = 1024;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service.into_internal_service())
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let status = ActorControlPlaneServiceClient::connect(url)
+        .await?
+        .execute(ControlPlaneRequest {
+            command_json: vec![b' '; 8192],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    server.abort();
     Ok(())
 }
 
@@ -457,7 +613,7 @@ async fn backend_socket_effects_reach_clients_connected_to_another_replica() -> 
 struct Fixture {
     service: ControlPlaneService,
     gateway: ControlPlaneService,
-    placements: Arc<LocalObjectPlacementStore>,
+    placements: TestOwnership,
     origin: String,
     replica: String,
     admin: AdminService,
@@ -475,13 +631,14 @@ impl Fixture {
         replies: Vec<(StatusCode, Value)>,
         existing: bool,
     ) -> Result<Self> {
-        Self::start_with_routes(replies, existing, None).await
+        Self::start_with_routes(replies, existing, None, None).await
     }
 
     async fn start_with_routes(
         replies: Vec<(StatusCode, Value)>,
         existing: bool,
         route_store: Option<Arc<dyn crate::control_plane::routes::RouteStore>>,
+        region: Option<&str>,
     ) -> Result<Self> {
         let host = Arc::new(HostFixture {
             assign_operation: false.into(),
@@ -544,7 +701,7 @@ impl Fixture {
                 Some(&contract),
             )
             .await?;
-        let placements = Arc::new(LocalObjectPlacementStore::default());
+        let placements = TestOwnership::default();
         if existing {
             let spec = registry.launch_spec("default").await?.unwrap();
             let actor = ActorKey {
@@ -565,7 +722,7 @@ impl Fixture {
             )?;
         }
         let mut service = ControlPlaneService::new(
-            placements.clone(),
+            placements.ownerships.clone(),
             auth,
             registry,
             issuer.clone(),
@@ -578,6 +735,7 @@ impl Fixture {
         if let Some(route_store) = route_store {
             service.routes = route_store;
         }
+        service.region = region.map(Into::into);
         let hub = super::super::super::socket_bus::MemorySocketHub::default();
         let (origin, server, gateway) = serve_replica(&service, &admin, &issuer, &hub).await?;
         let (replica, replica_server, _) = serve_replica(&service, &admin, &issuer, &hub).await?;
@@ -763,7 +921,7 @@ async fn host_socket_event(
 struct InvocationProvisioner {
     host: Arc<HostFixture>,
     route: String,
-    placements: Arc<LocalObjectPlacementStore>,
+    placements: TestOwnership,
 }
 #[async_trait]
 impl HostProvisioner for InvocationProvisioner {
@@ -780,25 +938,16 @@ impl HostProvisioner for InvocationProvisioner {
     }
     async fn ensure_actor_host(
         &self,
-        spec: &HostLaunchSpec,
-        region: &str,
-        actor: &ActorKey,
-        _: bool,
-        _: Option<&crate::bucket::OwnershipHint>,
+        _spec: &HostLaunchSpec,
+        _region: &str,
+        _actor: &ActorKey,
+        claim: &crate::ownership::ActorClaim,
+        _node: Option<&str>,
         operation: Option<&crate::sandbox::assignment::InitialOperation>,
     ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
         tokio::time::sleep(Duration::from_millis(25)).await;
-        let lease = HostLease {
-            route: self.route.clone(),
-            session_id: uuid::Uuid::new_v4().to_string(),
-            ..test_lease(&HostId::new(format!(
-                "host.v3.{}.fixture",
-                spec.host_config_key()
-            )))
-        };
-        let owner_epoch = self
-            .placements
-            .set_owner(&actor.storage_key(), lease.clone(), region)?;
+        let lease = self.placements.adopt(claim, &self.route).await?;
+        let owner_epoch = claim.record.epoch;
         let initial_reply = if self.host.assign_operation.load(Ordering::SeqCst) {
             use crate::sandbox::assignment::InitialRequest;
             let operation = operation.context("missing initial operation")?;

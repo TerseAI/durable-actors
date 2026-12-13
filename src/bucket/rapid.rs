@@ -1,5 +1,8 @@
-use super::{Bucket, SnapshotStore, replace};
-use crate::storage::StateStream;
+use super::{Bucket, SnapshotStore, recovery::CheckpointProgress, replace};
+use crate::{
+    payload::Payload,
+    storage::{SnapshotRef, StateStream},
+};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -9,26 +12,33 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 mod archive;
+pub(crate) mod base;
 mod checkpoint;
 mod frame;
 mod gcs;
 mod index;
+pub(crate) mod manifests;
 mod prepared;
 mod reader;
 mod segment;
 mod standard;
+pub(crate) mod sweep;
 mod writer;
 
-use frame::Record;
+use frame::{Frame, Record};
+use manifests::{EpochListing, ManifestStore};
 use prepared::Prepared;
 use segment::Segment;
 use tokio_util::task::AbortOnDropHandle;
 use writer::Session;
 
 const ROTATION_INTERVAL: Duration = Duration::from_secs(60);
-/// Keeps every Rapid object a session writes far younger than the 7-day lifecycle rule.
-const IDLE_SEGMENT_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
+/// Archived batches or log segments a restore downloads at once; their bodies spool to
+/// temporary files.
+const PREFETCH_BATCHES: usize = 64;
 pub(crate) const RAPID_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
+/// The slowest transfer rate a bounded operation is allowed before it counts as stuck.
+const MIN_TRANSFER_BYTES_PER_SECOND: f64 = 32.0 * 1024.0 * 1024.0;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Replica {
@@ -39,15 +49,15 @@ struct Replica {
 
 #[async_trait]
 trait LogWriter: Send {
-    async fn append_and_flush(&mut self, bytes: Bytes) -> Result<u64>;
+    async fn append_and_flush(&mut self, header: Bytes, state: Payload) -> Result<u64>;
 }
 
 #[async_trait]
 trait LogZone: Send + Sync {
     fn bucket(&self) -> &str;
     async fn open(&self, object: &str) -> Result<(Replica, Box<dyn LogWriter>)>;
-    async fn read(&self, replica: &Replica, fence: bool) -> Result<Bytes>;
-    async fn read_range(&self, replica: &Replica, start: u64, length: u64) -> Result<Bytes>;
+    async fn read(&self, replica: &Replica, fence: bool) -> Result<Payload>;
+    async fn read_range(&self, replica: &Replica, start: u64, length: u64) -> Result<Payload>;
     async fn delete(&self, replica: &Replica) -> Result<()>;
 }
 
@@ -59,17 +69,17 @@ pub(crate) struct RapidSnapshots {
 struct LogStorage {
     archive: Arc<dyn Bucket>,
     snapshots: Arc<dyn SnapshotStore>,
+    manifests: Arc<dyn ManifestStore>,
     zones: Vec<Arc<dyn LogZone>>,
     placement: super::RapidPlacement,
     prepared: std::sync::Mutex<Option<Prepared>>,
     batch: super::ArchiveBatchConfig,
     live: std::sync::Mutex<BTreeMap<u64, index::LiveRecord>>,
-    compactor: Arc<dyn crate::litestream::compaction::LtxCompactor>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+pub(crate) struct Manifest {
     format: u32,
     id: String,
     stream: StateStream,
@@ -95,10 +105,10 @@ impl RapidSnapshots {
     fn new(
         archive: Arc<dyn Bucket>,
         snapshots: Arc<dyn SnapshotStore>,
+        manifests: Arc<dyn ManifestStore>,
         zones: Vec<Arc<dyn LogZone>>,
         placement: super::RapidPlacement,
         batch: super::ArchiveBatchConfig,
-        compactor: Arc<dyn crate::litestream::compaction::LtxCompactor>,
         stop: CancellationToken,
     ) -> Result<Self> {
         ensure!(
@@ -112,12 +122,12 @@ impl RapidSnapshots {
         let storage = Arc::new(LogStorage {
             archive,
             snapshots,
+            manifests,
             zones,
             placement,
             prepared: std::sync::Mutex::new(None),
             batch,
             live: std::sync::Mutex::new(BTreeMap::new()),
-            compactor,
         });
         let session = Arc::new(Mutex::new(None));
         writer::start_rotation(storage.clone(), Arc::downgrade(&session), stop);
@@ -127,7 +137,7 @@ impl RapidSnapshots {
 
 #[async_trait]
 impl SnapshotStore for RapidSnapshots {
-    async fn get(&self, object: &str) -> Result<Option<Bytes>> {
+    async fn get(&self, object: &str) -> Result<Option<Payload>> {
         if let Some(bytes) = self
             .session
             .lock()
@@ -158,36 +168,25 @@ impl SnapshotStore for RapidSnapshots {
         let records = self.storage.records(&format!("{prefix}/"), false).await?;
         Ok(records.get(object).cloned())
     }
-    async fn prefetch_checkpoint(
+    async fn restore_sqlite(
         &self,
-        source: &crate::storage::SnapshotRef,
-    ) -> Result<Option<super::recovery::PrefetchedCheckpoint>> {
-        let bytes = self
-            .storage
-            .snapshots
-            .get(&format!("{}.checkpoint", source.object))
-            .await?;
-        Ok(Some(super::recovery::PrefetchedCheckpoint {
-            source: source.clone(),
-            bytes,
-        }))
-    }
-    async fn restore_prefetched(
-        &self,
-        object: &str,
-        bytes: Bytes,
-        checkpoint: Option<super::recovery::PrefetchedCheckpoint>,
-    ) -> Result<crate::state_log::SqliteSnapshot> {
+        snapshot: crate::storage::VerifiedSnapshot,
+        bases: super::Bases,
+        download: Option<&std::path::Path>,
+    ) -> Result<super::recovery::RestoredSqlite> {
         let restored = self
             .storage
-            .restore(object, bytes.clone(), checkpoint)
+            .restore(snapshot.clone(), bases, download)
             .await?;
         if let Some(session) = self.session.lock().await.as_mut() {
-            session
-                .restored(self.storage.clone(), object, bytes, &restored)
-                .await?;
+            let base = restored.base.as_ref().map(|base| base.name);
+            session.restored(&snapshot, restored.progress, base).await?;
         }
-        Ok(restored.sqlite)
+        Ok(super::recovery::RestoredSqlite {
+            sqlite: restored.sqlite,
+            progress: restored.progress,
+            base: restored.base,
+        })
     }
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         let mut keys: std::collections::BTreeSet<_> = self
@@ -201,10 +200,21 @@ impl SnapshotStore for RapidSnapshots {
         keys.extend(self.storage.records(prefix, false).await?.into_keys());
         Ok(keys.into_iter().collect())
     }
-    async fn latest(&self, prefix: &str) -> Result<Option<(String, Bytes)>> {
+    async fn latest(&self, prefix: &str) -> Result<Option<(String, Payload)>> {
         self.storage.latest(prefix, false).await
     }
-    async fn put(&self, object: &str, bytes: Bytes) -> Result<()> {
+    async fn restored_elsewhere(
+        &self,
+        snapshot: &crate::storage::VerifiedSnapshot,
+        progress: CheckpointProgress,
+        base: Option<base::BaseName>,
+    ) -> Result<()> {
+        if let Some(session) = self.session.lock().await.as_mut() {
+            session.restored(snapshot, progress, base).await?;
+        }
+        Ok(())
+    }
+    async fn put(&self, object: &str, bytes: Payload) -> Result<()> {
         let mut session = self.session.lock().await;
         session
             .as_mut()
@@ -212,25 +222,20 @@ impl SnapshotStore for RapidSnapshots {
             .put(self.storage.clone(), object, bytes)
             .await
     }
-    async fn start(&self, stream: &StateStream) -> Result<()> {
+    async fn start(
+        &self,
+        stream: &StateStream,
+        resume: Option<(&SnapshotRef, CheckpointProgress)>,
+    ) -> Result<()> {
         let mut session = self.session.lock().await;
         ensure!(session.is_none(), "log stream is already activated");
-        *session = Some(Session::open(self.storage.clone(), stream.clone())?);
+        *session = Some(Session::open(self.storage.clone(), stream.clone(), resume)?);
         Ok(())
     }
-    async fn recover(&self, prefix: &str) -> Result<Option<(String, Bytes)>> {
-        for key in self.storage.archive.list(&object_name(prefix)?).await? {
-            if !key.ends_with(".manifest") {
-                continue;
-            }
-            let bytes = self
-                .storage
-                .archive
-                .get(&key)
-                .await?
-                .context("manifest disappeared")?;
-            let manifest: Manifest = serde_json::from_slice(&bytes.bytes)?;
-            manifest.validate(&key, prefix, &self.storage.zones)?;
+    async fn recover(&self, prefix: &str) -> Result<Option<(String, Payload)>> {
+        let listing = self.storage.epoch_listing(prefix).await?;
+        for (key, manifest) in listing.segments()? {
+            let manifest = self.storage.manifest(&key, manifest, prefix).await?;
             self.storage.recover_segment(&manifest).await?;
         }
         let latest = self.storage.latest(prefix, false).await?;
@@ -239,17 +244,28 @@ impl SnapshotStore for RapidSnapshots {
         }
         Ok(latest)
     }
-    async fn finish(&self, stream: &StateStream, deadline: tokio::time::Instant) -> Result<()> {
+    async fn finish(
+        &self,
+        stream: &StateStream,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<CheckpointProgress>> {
         let mut session = self.session.lock().await;
         let active = session.as_mut().context("log stream is not activated")?;
         ensure!(active.stream == *stream, "cannot finish another log stream");
-        active.finish(self.storage.clone(), deadline).await?;
+        let progress = active.finish(self.storage.clone(), deadline).await?;
         *session = None;
-        Ok(())
+        Ok(Some(progress))
     }
 }
 
 impl Manifest {
+    /// Whether the host session `session` of `actor` wrote this manifest.
+    pub(crate) fn written_by(&self, actor: &crate::actor::ActorKey, session: &str) -> bool {
+        self.stream.session == session && self.actor().is_ok_and(|owner| owner == *actor)
+    }
+    fn actor(&self) -> Result<crate::actor::ActorKey> {
+        crate::storage_paths::actor_from_snapshot(&self.stream.object(self.first_version))
+    }
     fn key(&self) -> Result<String> {
         Ok(format!(
             "{}log~{}.manifest",
@@ -261,8 +277,7 @@ impl Manifest {
         Ok(self.key()?.replace(".manifest", &format!(".{kind}")))
     }
     fn object(&self) -> Result<String> {
-        let actor =
-            crate::storage_paths::actor_from_snapshot(&self.stream.object(self.first_version))?;
+        let actor = self.actor()?;
         Ok(format!(
             "{}{}.segment",
             object_name(&crate::storage_paths::snapshots(&actor)?)?.replacen(
@@ -323,9 +338,20 @@ impl LogStorage {
 }
 
 async fn bounded<T>(operation: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    tokio::time::timeout(RAPID_OPERATION_TIMEOUT, operation)
+    bounded_transfer(0, operation).await
+}
+
+async fn bounded_transfer<T>(
+    bytes: u64,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(transfer_timeout(RAPID_OPERATION_TIMEOUT, bytes), operation)
         .await
         .context("log operation timed out")?
+}
+
+pub(crate) fn transfer_timeout(base: Duration, bytes: u64) -> Duration {
+    base + Duration::from_secs_f64(bytes as f64 / MIN_TRANSFER_BYTES_PER_SECOND)
 }
 
 #[cfg(test)]

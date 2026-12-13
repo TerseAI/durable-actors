@@ -53,6 +53,34 @@ test("attaches with the actors that its artifact exports", { timeout: 5_000 }, a
     }
 })
 
+test("waits for the host to attach past the startup timeout", { timeout: 5_000 }, async () => {
+    const root = await mkdtemp("/tmp/actor-slow-attach-")
+    const server = createServer(socket => {
+        createInterface({ input: socket }).once("line", () => {
+            setTimeout(() => {
+                socket.write(`${JSON.stringify({ type: "attached", protocol: 34, actor: actorIdentity() })}\n`)
+                socket.end()
+            }, 1_500)
+        })
+    })
+    server.listen(`${root}/executor.sock`)
+    await once(server, "listening")
+    const session = new ActorSession(
+        parseHostSettings({
+            DURABLE_ACTORS_EXECUTOR_SOCKET: `${root}/executor.sock`,
+            DURABLE_ACTORS_ENTRYPOINT: await actorBundle(),
+            DURABLE_ACTORS_HOST_STARTUP_MS: "1000"
+        })
+    )
+    try {
+        await session.start()
+        await session.waitUntilDisconnected()
+    } finally {
+        server.close()
+        await rm(root, { recursive: true, force: true })
+    }
+})
+
 test("a stalled actor import times out and closes the actor", { timeout: 5_000 }, async () => {
     let closed = 0
     const session = new ActorSession(

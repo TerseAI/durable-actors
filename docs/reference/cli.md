@@ -16,9 +16,10 @@ durable-actors [options] [command]
 | Command    | Description                                                     |
 | ---------- | --------------------------------------------------------------- |
 | `init`     | Create a sample actor project                                   |
+| `data`     | Read and export an instance's SQLite database                   |
 | `dev`      | Run local actors and reload code changes                        |
 | `generate` | Generate actor clients from the running server or a source file |
-| `inspect`  | Print actor inventory and the latest persisted state            |
+| `inspect`  | Print actor inventory and an instance's state                   |
 | `observe`  | Open the local observability UI                                 |
 | `start`    | Start the production control plane server                       |
 
@@ -65,6 +66,8 @@ Optional `.env` overrides:
 | `DURABLE_ACTORS_PROJECT`    | Current directory                  | Actor project directory                    |
 | `DURABLE_ACTORS_ENTRYPOINT` | Auto-detected | Actor source file, relative to the project; discovers `actors.ts` or `actors.py` in `src/` or the project root |
 | `DURABLE_ACTORS_PYTHON`     | Project `.venv`                    | Python interpreter                         |
+| `DURABLE_ACTORS_LISTEN_ADDRESS` | `127.0.0.1` | Listening IP address; beyond loopback requires `DURABLE_ACTORS_SECRET` |
+| `DURABLE_ACTORS_PUBLIC_URL` | The listening origin | Origin clients reach the server at |
 
 Python projects use the interpreter running the CLI. The `DURABLE_ACTORS_PYTHON` override applies to the Bun CLI and native runtime.
 
@@ -111,15 +114,16 @@ durable-actors generate src/actors.py --language python
 
 ## durable-actors inspect
 
-Print actor inventory and the latest persisted state. It uses the same connection settings as `generate`. Without a selector, inspect lists every actor instance and its status. With `ActorName/actorId`, it prints that instance's status and latest persisted state as JSON.
+Print actor inventory and an instance's state. It uses the same connection settings as `generate`. Without arguments, inspect lists every actor instance and its status. With an actor class and instance ID, it wakes that instance and prints its status and state fields as JSON.
 
 ```sh
-durable-actors inspect [ActorName/actorId] [--json] [--control-plane-url <url>]
+durable-actors inspect [<class> <id>] [--json] [--control-plane-url <url>]
 ```
 
-| Argument            | Required | Description                                              |
-| ------------------- | -------- | -------------------------------------------------------- |
-| `ActorName/actorId` | No       | Actor class and instance identity, separated by a slash |
+| Argument  | Required       | Description                    |
+| --------- | -------------- | ------------------------------ |
+| `<class>` | With `<id>`    | Actor class, such as `Counter` |
+| `<id>`    | With `<class>` | Instance ID, such as `lobby`   |
 
 | Flag                        | Description                                                         |
 | --------------------------- | ------------------------------------------------------------------- |
@@ -130,8 +134,29 @@ When the control plane has not finished gathering socket metadata, inspect print
 
 ```sh
 durable-actors inspect
-durable-actors inspect Counter/one
-durable-actors inspect Counter/one --json
+durable-actors inspect Counter one
+durable-actors inspect Counter one --json
+```
+
+## durable-actors data
+
+Read and export an instance's SQLite database. It uses the same connection settings as `generate`. Both commands wake the instance and run on its host.
+
+```sh
+durable-actors data query <class> <id> <sql> [--json]
+durable-actors data export <class> <id> [-o <file>]
+```
+
+| Command  | Description                                                                        |
+| -------- | ---------------------------------------------------------------------------------- |
+| `query`  | Run one read-only SQL statement on the live database and print up to 1,000 rows    |
+| `export` | Download the live database as a SQLite file, `ActorName-actorId.sqlite` by default |
+
+State fields are rows of the `__terse_fields` table.
+
+```sh
+durable-actors data query Library demo "SELECT * FROM books"
+durable-actors data export Library demo
 ```
 
 ## durable-actors observe

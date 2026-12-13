@@ -26,6 +26,7 @@ fn direct_capability_is_bound_to_the_actor_host_session_and_epoch() {
             owner_epoch: 3,
             grant: None,
         }),
+        slot: None,
     };
 
     assert!(validate_host_request(&principal, &host_id, "another-session", &actor, 3).is_err());
@@ -65,6 +66,7 @@ fn delegated_tickets_only_allow_published_rpc_methods() {
         subject: "credential-1".into(),
         grant_id: "grant-1".into(),
         expires_at: i64::MAX,
+        metadata: None,
         methods: vec!["increment".into()],
     };
     assert!(authorize_grant(Some(&grant), Some("increment")).is_ok());

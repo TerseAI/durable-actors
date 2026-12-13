@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     control_plane::{ActorTokenPurpose, admin::LocalAdminRegistry},
-    placement::testing::LocalObjectPlacementStore,
+    ownership::testing::TestOwnership,
     sandbox::ActorHostHandle,
 };
 use std::sync::Mutex;
@@ -52,7 +52,12 @@ async fn persisted_deployments_cold_start_on_the_current_runtime_without_redeplo
             actor_id: "one".into(),
         };
         let saved = registry.launch_spec("default").await?.unwrap();
-        let request = provisioner.request(&saved, "north-america-west", &actor)?;
+        let request = provisioner.request(
+            &saved,
+            "north-america-west",
+            &actor,
+            &crate::ownership::testing::new_claim(&actor, &saved.host_config_key()),
+        )?;
         assert_eq!(request.image_ref, current);
         assert_eq!(request.code_snapshot, deployed.code_snapshot);
         assert_eq!(request.host_config_key, identity);
@@ -65,7 +70,12 @@ async fn persisted_deployments_cold_start_on_the_current_runtime_without_redeplo
         let custom = registry.launch_spec("default").await?.unwrap();
         assert_eq!(
             provisioner
-                .request(&custom, "north-america-west", &actor)?
+                .request(
+                    &custom,
+                    "north-america-west",
+                    &actor,
+                    &crate::ownership::testing::new_claim(&actor, &custom.host_config_key()),
+                )?
                 .image_ref,
             deployed.image_ref
         );
@@ -262,7 +272,7 @@ async fn deployments_are_published_when_committed_and_republished_on_startup() -
     let service = service.with_deployment_events(recorded.clone());
     let contract = super::super::contracts::PublicActorContract::new(contract())?;
     service
-        .deploy_source(&admin, &source(), Some(&contract))
+        .deploy_source(&admin, &source(), Some(&contract), Default::default())
         .await?;
     service.republish_deployments().await?;
     assert!(service.delete_deployment(&admin, "default").await?);
@@ -305,7 +315,7 @@ async fn compiled_artifact_selects_the_language_image() -> Result<()> {
         source.actor_entrypoint = Some(entrypoint.into());
         source.code_snapshot = Some(bundle.encode()?);
         service
-            .deploy_source(&admin, &source, Some(&contract))
+            .deploy_source(&admin, &source, Some(&contract), Default::default())
             .await?;
         let active = admin.current_deployment("default").await?.unwrap();
         assert_eq!(active.image_ref, image);
@@ -320,7 +330,7 @@ async fn bundle_registration_validates_immutable_artifacts_before_retiring_hosts
     let source = source();
     let contract = super::super::contracts::PublicActorContract::new(contract())?;
     service
-        .deploy_source(&admin, &source, Some(&contract))
+        .deploy_source(&admin, &source, Some(&contract), Default::default())
         .await?;
     let active = admin.current_deployment("default").await?;
     for mutation in ["bucket", "object", "generation", "sha256", "path"] {
@@ -338,7 +348,7 @@ async fn bundle_registration_validates_immutable_artifacts_before_retiring_hosts
             invalid.code_snapshot = Some(snapshot);
             assert!(
                 service
-                    .deploy_source(&admin, &invalid, Some(&contract))
+                    .deploy_source(&admin, &invalid, Some(&contract), Default::default())
                     .await
                     .is_err()
             );
@@ -386,11 +396,16 @@ async fn bundle_contracts_are_scoped_to_the_project() -> Result<()> {
     second.project_id = "team-b".into();
     let contract = super::super::contracts::PublicActorContract::new(contract())?;
     service
-        .deploy_source(&admin, &first, Some(&contract))
+        .deploy_source(&admin, &first, Some(&contract), Default::default())
         .await?;
-    assert!(service.deploy_source(&admin, &second, None).await.is_err());
+    assert!(
+        service
+            .deploy_source(&admin, &second, None, Default::default())
+            .await
+            .is_err()
+    );
     service
-        .deploy_source(&admin, &second, Some(&contract))
+        .deploy_source(&admin, &second, Some(&contract), Default::default())
         .await?;
     service.delete_deployment(&admin, "default").await?;
     assert!(admin.current_deployment("team-b").await?.is_some());
@@ -440,7 +455,7 @@ fn fixture_with_idle_timeout(
         )?)),
     );
     let service = ControlPlaneService::new(
-        Arc::new(LocalObjectPlacementStore::default()),
+        TestOwnership::default().ownerships,
         auth,
         registry,
         issuer,

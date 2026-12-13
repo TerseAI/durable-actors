@@ -14,8 +14,6 @@ const metricsClient = {
         classes: []
     }),
     listQueueWaits: async () => [],
-    getState: async () => ({ snapshot: null, schema: null }),
-    listStateHistory: async () => ({ records: [], retention: null, nextBefore: null }),
     listWebSockets: async () => []
 }
 
@@ -347,8 +345,7 @@ for (const [method, path] of [
     ["listWebSockets", "websockets"],
     ["listResidency", "residency"],
     ["listEventHistory", "events/history"],
-    ["getState", "state"],
-    ["listStateHistory", "state/history"]
+    ["queryData", "data/query"]
 ] as const) {
     test(`observer proxies ${path} filters with origin and method checks`, async t => {
         let signal: AbortSignal | undefined

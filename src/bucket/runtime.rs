@@ -1,30 +1,25 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use bytes::Bytes;
-use serde::{Deserialize, Serialize};
 
 use crate::{
     actor::ActorKey,
-    actor_state::ActorStorageKey,
     host::HostId,
     host_leases::HostLease,
-    placement::{ObjectPlacement, ObjectPlacementStore},
-    storage::{SnapshotReader, SnapshotRef, StateStream, WritePlan, snapshot_object_name},
+    ownership::{Ownership, apply_snapshot},
+    payload::Payload,
+    placement::ObjectPlacement,
+    storage::{SnapshotReader, SnapshotRef, VerifiedSnapshot, WritePlan, snapshot_position},
 };
 
-use super::{Bucket, replace};
+use super::Bucket;
 
-mod abandoned;
 mod activation;
 pub(crate) use activation::CachedBase;
-mod history;
-pub(crate) use history::ActorStateReader;
 mod session;
 
 #[cfg(test)]
@@ -37,60 +32,16 @@ pub struct RuntimeStorage {
 }
 
 pub struct RuntimeStorageReader {
-    restore: Arc<dyn crate::litestream::DatabaseRestore>,
-    clock: Arc<dyn crate::clock::Clock>,
-    authority: Arc<dyn Bucket>,
+    pub(crate) clock: Arc<dyn crate::clock::Clock>,
     snapshots: Arc<dyn super::SnapshotStore>,
     pub(crate) persistence: super::SnapshotStoreConfig,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Ownership {
-    persistence: super::SnapshotStoreConfig,
-    #[serde(default)]
-    sealed: bool,
-    lease: HostLease,
-    mutation: String,
-    actor: ActorKey,
-    epoch: u64,
-    region: String,
-    base: Option<SnapshotRef>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct OwnershipHint {
-    generation: i64,
-    record: Ownership,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    node: Option<String>,
-}
-
-impl OwnershipHint {
-    pub(crate) fn sealed_base(&self) -> Option<&SnapshotRef> {
-        self.record.base.as_ref().filter(|_| self.record.sealed)
-    }
-
-    pub(crate) fn sealed(&self) -> bool {
-        self.record.sealed
-    }
-
-    pub(crate) fn placement(&self) -> ObjectPlacement {
-        self.record.placement()
-    }
-
-    pub(crate) fn node(&self) -> Option<&str> {
-        self.node.as_deref()
-    }
-
-    pub(crate) fn on_node(self, node: Option<String>) -> Self {
-        Self { node, ..self }
-    }
-}
-
 pub struct LoadedActor {
     pub placement: ObjectPlacement,
-    pub state: Option<Bytes>,
-    pub(crate) checkpoint: Option<super::recovery::PrefetchedCheckpoint>,
+    pub state: Option<VerifiedSnapshot>,
+    /// The head's reference, also when `state` was not loaded.
+    pub head: Option<SnapshotRef>,
 }
 
 #[derive(Default)]
@@ -100,50 +51,10 @@ struct UploadedSnapshots {
     latest: Option<SnapshotRef>,
 }
 
-pub(crate) struct SessionCheckpoint {
-    snapshot: Option<SnapshotRef>,
-}
-
-struct LoadedSnapshot {
-    reference: SnapshotRef,
-    bytes: Bytes,
-}
-
-impl Ownership {
-    fn placement(&self) -> ObjectPlacement {
-        let mut placement = ObjectPlacement {
-            lease: self.lease.clone(),
-            object: self.actor.storage_key(),
-            owner: self.lease.id.clone(),
-            owner_epoch: self.epoch,
-            home_region: self.region.clone(),
-            state_version: 0,
-            state_object: None,
-            last_request_id: None,
-        };
-        apply_snapshot(&mut placement, self.base.as_ref());
-        placement
-    }
-
-    fn stream(&self) -> Result<StateStream> {
-        let name = snapshot_object_name(&self.actor, 1, &format!("{:032x}", self.epoch))?;
-        Ok(StateStream {
-            session: self.lease.session_id.clone(),
-            prefix: name.strip_suffix("1.json").unwrap().into(),
-            owner_epoch: self.epoch,
-            base_version: self.base.as_ref().map_or(0, |base| base.state_version),
-        })
-    }
-}
-
 impl RuntimeStorage {
     pub fn new(authority: Arc<dyn Bucket>, clock: Arc<dyn crate::clock::Clock>) -> Result<Self> {
         Ok(Self {
-            reader: RuntimeStorageReader::new(
-                authority,
-                clock,
-                Arc::new(crate::litestream::EmbeddedRestore),
-            )?,
+            reader: RuntimeStorageReader::new(authority, clock)?,
             owned: Mutex::new(HashMap::new()),
             uploaded: Mutex::new(HashMap::new()),
         })
@@ -167,36 +78,35 @@ impl std::ops::Deref for RuntimeStorage {
 }
 
 impl RuntimeStorageReader {
-    pub(crate) async fn read_sqlite(
+    pub(crate) async fn restored_elsewhere(
         &self,
-        object: &str,
-        bytes: Bytes,
-    ) -> Result<crate::state_log::SqliteSnapshot> {
-        self.read_sqlite_prefetched(object, bytes, None).await
+        snapshot: &VerifiedSnapshot,
+        progress: super::recovery::CheckpointProgress,
+        base: Option<super::BaseName>,
+    ) -> Result<()> {
+        self.snapshots
+            .restored_elsewhere(snapshot, progress, base)
+            .await
     }
 
-    pub(crate) async fn read_sqlite_prefetched(
+    pub(crate) async fn read_sqlite(
         &self,
-        object: &str,
-        bytes: Bytes,
-        checkpoint: Option<super::recovery::PrefetchedCheckpoint>,
-    ) -> Result<crate::state_log::SqliteSnapshot> {
+        snapshot: VerifiedSnapshot,
+        download: Option<&std::path::Path>,
+    ) -> Result<super::recovery::RestoredSqlite> {
         self.snapshots
-            .restore_prefetched(object, bytes, checkpoint)
+            .restore_sqlite(snapshot, super::Bases::Newest(None), download)
             .await
     }
 
     pub(crate) fn new(
         authority: Arc<dyn Bucket>,
         clock: Arc<dyn crate::clock::Clock>,
-        restore: Arc<dyn crate::litestream::DatabaseRestore>,
     ) -> Result<Self> {
         Ok(Self {
-            restore,
             clock,
-            snapshots: Arc::new(super::BucketSnapshots(authority.clone())),
+            snapshots: Arc::new(super::BucketSnapshots(authority)),
             persistence: super::SnapshotStoreConfig::Local,
-            authority,
         })
     }
 
@@ -213,34 +123,8 @@ impl RuntimeStorageReader {
 }
 
 #[async_trait]
-impl ObjectPlacementStore for RuntimeStorageReader {
-    async fn get_owner_with_hint(
-        &self,
-        object: &ActorStorageKey,
-    ) -> Result<(Option<ObjectPlacement>, Option<OwnershipHint>)> {
-        Ok(match self.load(object).await? {
-            Some((generation, record)) => (
-                Some(record.placement()),
-                Some(OwnershipHint {
-                    generation,
-                    record,
-                    node: None,
-                }),
-            ),
-            None => (None, None),
-        })
-    }
-    async fn get(&self, object: &ActorStorageKey) -> Result<Option<ObjectPlacement>> {
-        match self.load(object).await? {
-            Some((_, record)) => Ok(Some(self.current_placement(&record).await?)),
-            None => Ok(None),
-        }
-    }
-}
-
-#[async_trait]
 impl SnapshotReader for RuntimeStorageReader {
-    async fn read_snapshot(&self, _region: &str, object: &str) -> Result<Bytes> {
+    async fn read_snapshot(&self, _region: &str, object: &str) -> Result<Payload> {
         self.read_persisted(object)
             .await?
             .context("snapshot unavailable")
@@ -254,17 +138,8 @@ impl RuntimeStorage {
         lease: &HostLease,
         region: &str,
     ) -> Result<LoadedActor> {
-        let (_, record) = self
-            .load(&actor.storage_key())
-            .await?
-            .context("actor has no ownership")?;
-        ensure!(
-            record.actor == *actor
-                && record.region == region
-                && record.lease.id == lease.id
-                && record.lease.session_id == lease.session_id,
-            "actor ownership changed"
-        );
+        let record = self.owned_record(actor, lease)?;
+        ensure!(record.region == region, "actor ownership changed");
         self.load_actor(record).await
     }
 
@@ -274,25 +149,21 @@ impl RuntimeStorage {
         lease: &HostLease,
         epoch: u64,
     ) -> Result<LoadedActor> {
-        let record = self.owned_actor(actor, lease, epoch).await?;
+        let record = self.owned_record(actor, lease)?;
+        ensure!(record.epoch == epoch, "actor ownership changed");
         self.load_actor(record).await
     }
 
-    async fn owned_actor(
-        &self,
-        actor: &ActorKey,
-        lease: &HostLease,
-        epoch: u64,
-    ) -> Result<Ownership> {
-        let (_, record) = self
-            .load(&actor.storage_key())
-            .await?
-            .context("actor has no ownership")?;
+    fn owned_record(&self, actor: &ActorKey, lease: &HostLease) -> Result<Ownership> {
+        let record = self
+            .owned
+            .lock()
+            .unwrap()
+            .get(actor.storage_key().as_str())
+            .cloned()
+            .context("actor is not locally activated")?;
         ensure!(
-            record.actor == *actor
-                && record.lease.id == lease.id
-                && record.lease.session_id == lease.session_id
-                && record.epoch == epoch,
+            record.lease.id == lease.id && record.lease.session_id == lease.session_id,
             "actor ownership changed"
         );
         Ok(record)
@@ -305,37 +176,32 @@ impl RuntimeStorage {
         epoch: u64,
         version: u64,
     ) -> Result<WritePlan> {
-        let record = self
-            .owned
-            .lock()
-            .unwrap()
-            .get(actor.storage_key().as_str())
-            .cloned()
-            .context("actor is not locally activated")?;
-        ensure!(
-            record.lease.id == lease.id
-                && record.lease.session_id == lease.session_id
-                && record.epoch == epoch,
-            "actor ownership changed"
-        );
+        let record = self.owned_record(actor, lease)?;
+        ensure!(record.epoch == epoch, "actor ownership changed");
         self.write_plan(&record, version)
     }
 
     async fn load_actor(&self, record: Ownership) -> Result<LoadedActor> {
         let snapshot = self.latest(&record, None).await?;
-        Ok(self.remember(record, snapshot))
+        Ok(self.remember(record, snapshot, None))
     }
 
-    fn remember(&self, record: Ownership, snapshot: Option<LoadedSnapshot>) -> LoadedActor {
+    fn remember(
+        &self,
+        record: Ownership,
+        snapshot: Option<VerifiedSnapshot>,
+        head: Option<SnapshotRef>,
+    ) -> LoadedActor {
         let mut placement = record.placement();
-        apply_snapshot(&mut placement, snapshot.as_ref().map(|s| &s.reference));
-        if let Some(snapshot) = &snapshot {
+        let head = snapshot.as_ref().map(|s| s.reference.clone()).or(head);
+        apply_snapshot(&mut placement, head.as_ref());
+        if let Some(head) = &head {
             self.uploaded
                 .lock()
                 .unwrap()
                 .entry(record.lease.session_id.clone())
                 .or_default()
-                .latest = Some(snapshot.reference.clone());
+                .latest = Some(head.clone());
         }
         self.owned
             .lock()
@@ -343,8 +209,8 @@ impl RuntimeStorage {
             .insert(record.actor.storage_key().as_str().into(), record);
         LoadedActor {
             placement,
-            state: snapshot.map(|s| s.bytes),
-            checkpoint: None,
+            state: snapshot,
+            head,
         }
     }
 
@@ -363,13 +229,13 @@ impl RuntimeStorageReader {
     async fn latest(
         &self,
         record: &Ownership,
-        known: Option<LoadedSnapshot>,
-    ) -> Result<Option<LoadedSnapshot>> {
+        known: Option<VerifiedSnapshot>,
+    ) -> Result<Option<VerifiedSnapshot>> {
         let latest = self
             .snapshots
             .latest(&record.stream()?.prefix)
             .await?
-            .map(|(key, bytes)| decode_snapshot(key, bytes))
+            .map(|(key, bytes)| VerifiedSnapshot::named(key, bytes))
             .transpose()?;
         self.load_latest(record, latest.or(known)).await
     }
@@ -377,8 +243,8 @@ impl RuntimeStorageReader {
     async fn load_latest(
         &self,
         record: &Ownership,
-        mut loaded: Option<LoadedSnapshot>,
-    ) -> Result<Option<LoadedSnapshot>> {
+        mut loaded: Option<VerifiedSnapshot>,
+    ) -> Result<Option<VerifiedSnapshot>> {
         let mut candidate = record.base.clone();
         advance(&mut candidate, loaded.as_ref().map(|s| s.reference.clone()))?;
         if let Some(snapshot) = candidate
@@ -388,24 +254,31 @@ impl RuntimeStorageReader {
                 .read_persisted(&snapshot.object)
                 .await?
                 .context("acknowledged snapshot is unavailable")?;
-            snapshot.verify(&bytes)?;
-            loaded = Some(LoadedSnapshot {
-                reference: snapshot,
-                bytes,
-            });
+            loaded = Some(VerifiedSnapshot::matching(snapshot, bytes)?);
         }
         Ok(loaded)
     }
 
-    async fn persist(&self, object: &str, bytes: bytes::Bytes) -> Result<()> {
-        self.snapshots.put(object, bytes.into()).await
+    async fn persist(&self, object: &str, bytes: Payload) -> Result<()> {
+        self.snapshots.put(object, bytes).await
     }
 
-    async fn read_persisted(&self, object: &str) -> Result<Option<Bytes>> {
+    async fn read_persisted(&self, object: &str) -> Result<Option<Payload>> {
         self.snapshots.get(object).await
     }
 
-    async fn current_placement(&self, record: &Ownership) -> Result<ObjectPlacement> {
+    /// The newest state a session that was never sealed wrote, which recovering also keeps.
+    pub(crate) async fn recover_session(&self, record: &Ownership) -> Result<Option<SnapshotRef>> {
+        Ok(self
+            .snapshots
+            .recover(&record.stream()?.prefix)
+            .await?
+            .map(|(object, bytes)| VerifiedSnapshot::named(object, bytes))
+            .transpose()?
+            .map(|snapshot| snapshot.reference))
+    }
+
+    pub(crate) async fn current_placement(&self, record: &Ownership) -> Result<ObjectPlacement> {
         let mut placement = record.placement();
         apply_snapshot(
             &mut placement,
@@ -416,55 +289,19 @@ impl RuntimeStorageReader {
         );
         Ok(placement)
     }
-
-    async fn load(&self, object: &ActorStorageKey) -> Result<Option<(i64, Ownership)>> {
-        self.authority
-            .get(&ownership_key(object)?)
-            .await?
-            .map(|value| {
-                let record: Ownership = serde_json::from_slice(&value.bytes)?;
-                ensure!(
-                    record.persistence.same_backend(&self.persistence),
-                    "actor persistence backend changed; an explicit state migration is required"
-                );
-                Ok((value.generation, record))
-            })
-            .transpose()
-    }
 }
 
-#[async_trait]
-impl ObjectPlacementStore for RuntimeStorage {
-    async fn get_owner_with_hint(
-        &self,
-        object: &ActorStorageKey,
-    ) -> Result<(Option<ObjectPlacement>, Option<OwnershipHint>)> {
-        self.reader.get_owner_with_hint(object).await
-    }
-    async fn get(&self, object: &ActorStorageKey) -> Result<Option<ObjectPlacement>> {
-        self.reader.get(object).await
-    }
-}
 #[async_trait]
 impl SnapshotReader for RuntimeStorage {
-    async fn read_snapshot(&self, region: &str, object: &str) -> Result<Bytes> {
+    async fn read_snapshot(&self, region: &str, object: &str) -> Result<Payload> {
         self.reader.read_snapshot(region, object).await
     }
 }
 
-fn ownership_key(object: &ActorStorageKey) -> Result<String> {
-    crate::storage_paths::owner(object)
-}
-
-fn apply_snapshot(placement: &mut ObjectPlacement, snapshot: Option<&SnapshotRef>) {
-    if let Some(snapshot) = snapshot {
-        placement.state_version = snapshot.state_version;
-        placement.state_object = Some(snapshot.object.clone());
-        placement.last_request_id = Some(snapshot.request_id.clone());
-    }
-}
-
-fn advance(current: &mut Option<SnapshotRef>, candidate: Option<SnapshotRef>) -> Result<()> {
+pub(crate) fn advance(
+    current: &mut Option<SnapshotRef>,
+    candidate: Option<SnapshotRef>,
+) -> Result<()> {
     if let Some(candidate) = candidate {
         if let Some(current) = current.as_ref() {
             ensure!(
@@ -482,31 +319,12 @@ fn advance(current: &mut Option<SnapshotRef>, candidate: Option<SnapshotRef>) ->
     Ok(())
 }
 
-fn snapshot_position(object: &str) -> Option<(u64, u64)> {
-    let mut parts = object.rsplit('/');
-    let version = parts.next()?.strip_suffix(".json")?.parse().ok()?;
-    let epoch = u64::from_str_radix(parts.next()?, 16).ok()?;
-    Some((epoch, version))
-}
-
-fn decode_snapshot(object: String, bytes: bytes::Bytes) -> Result<LoadedSnapshot> {
-    let snapshot = crate::state_log::StateSnapshot::decode(&bytes)?;
-    ensure!(
-        snapshot_position(&object) == Some((snapshot.owner_epoch, snapshot.state_version)),
-        "snapshot identity does not match its object"
-    );
-    Ok(LoadedSnapshot {
-        reference: SnapshotRef::new(object, &snapshot, &bytes),
-        bytes: bytes.into(),
-    })
-}
-
 #[async_trait]
 impl crate::state_transport::SnapshotWriter for RuntimeStorage {
     async fn write_snapshot(
         &self,
         plan: &WritePlan,
-        bytes: bytes::Bytes,
+        bytes: Payload,
     ) -> Result<crate::state_transport::StateWrite> {
         self.ensure_write_owner(plan)?;
         let stream = &plan.stream;

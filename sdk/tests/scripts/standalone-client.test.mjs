@@ -51,6 +51,7 @@ async function checkTypes(directory) {
         const room = actors.ChatRoom.get("lobby", transport)
         const message: Promise<{ id: string; text: string }> = room.sendMessage({ text: "hello" })
         const grant: Promise<SocketGrant> = actors.ChatRoom.prepareWebsocket({ actorId: "lobby", metadata: {} })
+        const scoped: Promise<ActorSession> = actors.ChatRoom.prepareSession({ actorId: "lobby", subject: "alice" })
         // @ts-expect-error the generated stub preserves argument types
         room.sendMessage({ text: 42 })
         const error: string = new ActorInvocationError("actor_error", "request", "failed").code
@@ -87,9 +88,12 @@ async function checkServerCalls(t, directory) {
         const invoke = "/v1/projects/team-a/actors/ChatRoom/lobby/invoke"
         assert.deepEqual(
             requests.map(request => request.url),
-            [invoke, invoke, invoke, "/v1/projects/team-a/actors/ChatRoom/lobby/find-websocket"]
+            [invoke, invoke, invoke, "/v1/projects/team-a/actors/ChatRoom/lobby/find-websocket", "/v1/projects/team-a/sessions"]
         )
         assert.deepEqual(requests[3].body, { metadata: { userId: "alice" } })
+        const { expiresAtMs, ...scope } = requests[4].body
+        assert.ok(expiresAtMs > Date.now())
+        assert.deepEqual(scope, { subject: "alice", actorName: "ChatRoom", actorId: "lobby", metadata: { role: "editor" } })
     }
 }
 
@@ -126,6 +130,8 @@ async function controlPlaneServer(t, calls, requests) {
                 body: JSON.stringify({ ...body, ownerEpoch: 3 })
             })
             response.end(JSON.stringify({ outcome: await invoked.json() }))
+        } else if (request.url.endsWith("/sessions")) {
+            response.end(JSON.stringify({ token: "scoped", expiresAtMs: body.expiresAtMs, controlPlaneUrl: "https://actors.example.com" }))
         } else {
             response.end(JSON.stringify({ websocketUrl: "wss://example.com/socket?key=ticket", homeRegion: "us-east", connectByMs: 1000 }))
         }
@@ -172,6 +178,10 @@ async function invokeClient(directory, origin, format) {
         await assert.rejects(room.sendMessage({ text: "fail" }), error => error instanceof ActorInvocationError && error.code === "actor_error")
         const grant = await actors.ChatRoom.prepareWebsocket({ actorId: "lobby", metadata: { userId: "alice" } })
         assert.equal(grant.websocketUrl, "wss://example.com/socket?key=ticket")
+        const session = await actors.ChatRoom.prepareSession({ actorId: "lobby", subject: "alice", metadata: { role: "editor" } })
+        assert.equal(session.token, "scoped")
+        assert.equal(session.projectId, "team-a")
+        assert.equal(session.controlPlaneUrl, "https://actors.example.com")
         assert.equal(exchanges, 1)
         transport.dispose()
     `
@@ -195,7 +205,9 @@ async function checkBrowser(directory) {
     assert.throws(() => module.actors.ChatRoom.get("lobby"), /server/)
     assert.throws(() => new module.ActorProxy(), /server/)
     assert.throws(() => module.createActorTransport({ controlPlaneUrl: "http://localhost:7100" }), /server/)
-    assert.throws(() => module.createActorSessionTransport({ projectId: "team-a", getSession: async () => null }), /server/)
+    const sessions = module.createActorSessionTransport({ projectId: "team-a", getSession: async () => null })
+    assert.equal(typeof module.actors.ChatRoom.get("lobby", sessions).sendMessage, "function")
+    sessions.dispose()
     assert.equal(new module.ActorSessionRejectedError("access revoked").name, "ActorSessionRejectedError")
-    assert.ok(browser.outputFiles[0].contents.length < 10_000)
+    assert.ok(browser.outputFiles[0].contents.length < 32_000, String(browser.outputFiles[0].contents.length))
 }

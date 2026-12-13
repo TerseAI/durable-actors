@@ -25,7 +25,7 @@ export class HttpActorClient {
 
     constructor(options?: DurableActorsClientOptions, dependencies: HttpActorClientDependencies = {}) {
         this.environment = dependencies.environment ?? runtimeEnvironment()
-        this.fetchRequest = dependencies.fetch ?? globalThis.fetch
+        this.fetchRequest = dependencies.fetch ?? ((input, init) => globalThis.fetch(input, init))
         this.requestId = dependencies.requestId ?? (() => globalThis.crypto.randomUUID())
         this.monotonicNow = dependencies.monotonicNow ?? (() => performance.now())
         this.telemetry = dependencies.telemetry ?? (() => {})
@@ -121,13 +121,13 @@ export class HttpActorClient {
     }
 
     private throwResponseFailure(response: Response, document: unknown, requestId: string): never {
-        if (response.status === 401 || response.status === 403)
+        const failure = isRecord(document) ? document.error : undefined
+        if (response.status === 401 || (response.status === 403 && !isRecord(failure)))
             throw new ActorInvocationError(
                 "unauthenticated",
                 requestId,
                 "the durable-actors application credential was rejected"
             )
-        const failure = isRecord(document) ? document.error : undefined
         if (
             !isRecord(failure) ||
             typeof failure.code !== "string" ||

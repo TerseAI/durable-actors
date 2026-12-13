@@ -46,6 +46,15 @@ pub struct ActorMethodInvocation {
     pub method: String,
     #[serde(skip)]
     pub args: ActorArgs,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<InvocationCaller>,
+}
+
+/// Who a session-scoped call runs for: its session's subject and metadata.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct InvocationCaller {
+    pub subject: String,
+    pub metadata: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -328,10 +337,11 @@ pub(crate) struct WarmExecutor {
 }
 
 impl WarmExecutor {
+    /// Takes the secrets by value: the host's copy ends once the executor has them.
     pub(crate) async fn load(
         mut self,
         entrypoint: &str,
-        environment: &HashMap<String, String>,
+        environment: crate::sandbox::secrets::CustomerSecrets,
     ) -> Result<ActorExecutorConnection> {
         let mut bytes = serde_json::to_vec(&serde_json::json!({
             "type": "load", "entrypoint": entrypoint, "environment": environment
@@ -419,6 +429,9 @@ async fn attach_executor(
             );
             actor_names
         }
+        Some(ActorExecutorClientMessage::LoadFailed { message }) => {
+            return Err(CodeLoadFailed(message).into());
+        }
         _ => anyhow::bail!("customer executor must attach after loading code"),
     };
     let scopes = Arc::new(DatabaseScopes::default());
@@ -430,6 +443,18 @@ async fn attach_executor(
         channels: tokio::spawn(channels.serve(scopes)),
     })
 }
+
+/// The customer's code did not load, for the reason its executor gave.
+#[derive(Debug)]
+pub(crate) struct CodeLoadFailed(pub String);
+
+impl std::fmt::Display for CodeLoadFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "the actor's code did not load: {}", self.0)
+    }
+}
+
+impl std::error::Error for CodeLoadFailed {}
 
 pub(crate) struct ActorExecutorConnection {
     executor: Arc<JsActorExecutor>,
@@ -764,7 +789,7 @@ impl ExecutorDriver {
                         ActorExecutorClientMessage::GetConnections { message_id, query } => self.load_connections(message_id, query)?,
                         ActorExecutorClientMessage::ActorCall { call_id, call } => self.call_actor(call_id, call),
                         ActorExecutorClientMessage::Log { message_id, level, message } => self.log(message_id, level, message),
-                        ActorExecutorClientMessage::Warm { .. } | ActorExecutorClientMessage::Attach { .. } => anyhow::bail!("customer actor executor attached more than once"),
+                        ActorExecutorClientMessage::Warm { .. } | ActorExecutorClientMessage::Attach { .. } | ActorExecutorClientMessage::LoadFailed { .. } => anyhow::bail!("customer actor executor attached more than once"),
                     }
                 }
                 called = self.actor_calls.join_next(), if !self.actor_calls.is_empty() => {
@@ -1249,6 +1274,9 @@ enum ActorExecutorClientMessage {
     Attach {
         protocol: u32,
         actor_names: Vec<String>,
+    },
+    LoadFailed {
+        message: String,
     },
     Reply {
         message_id: u64,

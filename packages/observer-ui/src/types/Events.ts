@@ -14,6 +14,27 @@ export interface InstanceChange {
     staleAtMs: number | null
     lastActiveAtMs: number | null
     waiting: WaitingOperation[] | null
+    /** The SQLite database size, sampled at most every 10 seconds; null when not yet read. */
+    databaseBytes: number | null
+}
+
+/** An instance that started or stopped; instance changes carry its state, this marks the moment. */
+export interface ActorLifecycle {
+    actorName: string
+    actorId: string
+    atMs: number
+    kind: "started" | "stopped"
+    /** How long a stopped instance had been live, when its start is known. */
+    liveForMs?: number
+}
+
+/** One sample of the CPU and memory of the sandbox an instance runs in. */
+export interface ActorUsage {
+    actorName: string
+    actorId: string
+    atMs: number
+    cpuCores: number | null
+    memoryBytes: number | null
 }
 
 export interface ConnectionOpened {
@@ -59,8 +80,10 @@ export type ObserveEvent =
     | { type: "gatewayAlive"; item: GatewayAlive }
     | { type: "deployment"; item: Deployment }
     | { type: "kill"; item: ActorKill }
+    | { type: "usage"; item: ActorUsage }
+    | { type: "lifecycle"; item: ActorLifecycle }
 
-export const observeEventTypes: ObserveEvent["type"][] = ["request", "log", "instance", "connectionOpened", "connectionClosed", "gatewayAlive", "deployment", "kill"]
+export const observeEventTypes: ObserveEvent["type"][] = ["request", "log", "instance", "connectionOpened", "connectionClosed", "gatewayAlive", "deployment", "kill", "usage", "lifecycle"]
 
 /** An event `observe/events/history` keeps: one that happens once. The other types have their own views. */
 export type RecordedEvent = Extract<ObserveEvent, { type: "kill" }>

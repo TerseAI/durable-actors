@@ -207,6 +207,7 @@ fn delegated_tickets_have_restricted_scope_and_cannot_outlive_authorization() ->
         subject: "credential-fingerprint".into(),
         grant_id: "grant-id".into(),
         expires_at: now + 20,
+        metadata: None,
         methods: vec!["increment".into()],
     };
     let issue = |grant| {
@@ -250,7 +251,12 @@ fn sessions_are_runtime_signed_and_never_extend_the_authorization_deadline() -> 
     let issuer = socket_issuer()?;
     let now = unix_millis()?;
     for deadline in [now + 25_000, now + 300_000, now + 600_000] {
-        let issued = issuer.issue_session("project".into(), "credential".into(), deadline)?;
+        let issued = issuer.issue_session(
+            "project".into(),
+            "credential".into(),
+            deadline,
+            Default::default(),
+        )?;
         assert!(issued.expires_at_ms <= deadline.min(unix_millis()? + 300_000));
         assert!(issued.expires_at_ms >= deadline.min(now + 300_000) - 1000);
         let authorization = format!("Bearer {}", issued.token);
@@ -286,7 +292,12 @@ fn sessions_are_runtime_signed_and_never_extend_the_authorization_deadline() -> 
     }
     assert!(
         issuer
-            .issue_session("project".into(), "credential".into(), now)
+            .issue_session(
+                "project".into(),
+                "credential".into(),
+                now,
+                Default::default()
+            )
             .is_err()
     );
     Ok(())
@@ -297,7 +308,12 @@ fn sessions_respect_a_shorter_configured_jwt_lifetime() -> Result<()> {
     let mut issuer = socket_issuer()?;
     issuer.max_lifetime = Duration::from_secs(30);
     let now = unix_millis()?;
-    let issued = issuer.issue_session("project".into(), "credential".into(), now + 300_000)?;
+    let issued = issuer.issue_session(
+        "project".into(),
+        "credential".into(),
+        now + 300_000,
+        Default::default(),
+    )?;
     assert!(issued.expires_at_ms <= unix_millis()? + 30_000);
     assert!(issued.expires_at_ms >= now + 29_000);
     issuer
@@ -313,6 +329,7 @@ fn session_verification_rejects_invalid_claims_and_tampering() -> Result<()> {
         "project".into(),
         "credential".into(),
         unix_millis()? + 60_000,
+        Default::default(),
     )?;
     let verifier = issuer.session_verifier()?;
     let session = verifier.authenticate(&format!("Bearer {}", issued.token), "project")?;

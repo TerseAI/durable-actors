@@ -6,8 +6,7 @@ use crate::{
     },
     litestream::Replicator,
     request_tracking::{RequestStage, RequestTracker},
-    state_log::SqliteSnapshot,
-    storage::WritePlan,
+    storage::{VerifiedSnapshot, WritePlan},
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -24,12 +23,16 @@ use tokio_util::sync::CancellationToken;
 mod session;
 mod sqlite;
 use session::DatabaseSession;
+pub(super) use sqlite::ALLOWED_PRAGMAS as READ_PRAGMAS;
 
 #[async_trait]
 pub(crate) trait ActorStorage: Send + Sync {
     async fn acquire_actor(&self) -> Result<ActorActivation>;
-    async fn load_actor_state(&self, epoch: u64) -> Result<(u64, bytes::Bytes)>;
-    async fn read_sqlite(&self, bytes: &[u8]) -> Result<SqliteSnapshot>;
+    async fn load_actor_state(&self, epoch: u64) -> Result<(u64, Option<VerifiedSnapshot>)>;
+    async fn read_sqlite(
+        &self,
+        snapshot: &VerifiedSnapshot,
+    ) -> Result<crate::bucket::RestoredSqlite>;
     async fn get_alarm(&self) -> Result<Option<i64>>;
     async fn update_alarm(&self, timestamp_ms: Option<i64>) -> Result<()>;
     fn ensure_authority(&self) -> Result<()>;
@@ -46,13 +49,26 @@ pub(crate) trait ActorStorage: Send + Sync {
     /// across activations; `None` starts a new history with a full copy.
     fn resume_parent(
         &self,
-        _snapshot: &crate::state_log::StateSnapshot,
-        _bytes: &[u8],
+        _head: &crate::storage::SnapshotRef,
     ) -> Result<Option<crate::storage::SnapshotRef>> {
         Ok(None)
     }
-    fn take_saved_database(&self, _digest: &str) -> Option<tempfile::NamedTempFile> {
+    /// Whether sealing this activation found a new base due.
+    fn base_due(&self) -> bool {
+        false
+    }
+    /// What the node file service needs to restore this actor's database, for a store whose
+    /// databases the node restores.
+    fn slot_storage(&self) -> Option<crate::node_cache::SlotStorage> {
         None
+    }
+    /// Records what the node's restore found, which decides when this session's base is due.
+    async fn restored_in_slot(
+        &self,
+        _snapshot: &VerifiedSnapshot,
+        _restored: &crate::node_cache::SlotRestored,
+    ) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -60,7 +76,9 @@ pub(crate) trait ActorStorage: Send + Sync {
 pub(crate) struct ActorActivation {
     pub owner_epoch: u64,
     pub state_version: u64,
-    pub state: Option<bytes::Bytes>,
+    pub state: Option<VerifiedSnapshot>,
+    /// The head's reference; without `state`, the node holds the head's closed database.
+    pub head: Option<crate::storage::SnapshotRef>,
 }
 
 #[derive(Clone, Default)]
@@ -161,6 +179,7 @@ impl HostDatabase {
                 origin,
                 committed: AtomicU64::new(0),
                 active: AtomicBool::new(true),
+                rows_written: AtomicU64::new(0),
             }),
         })
     }
@@ -207,31 +226,40 @@ impl HostDatabase {
             .context("database service stopped during eviction")
     }
 
-    /// Best effort within `budget`: a missing entry only means the next activation rebuilds the
-    /// database from its history.
-    pub(super) async fn save_to_node_cache(&self, budget: std::time::Duration) {
+    /// Best effort within `budget`: an unparked database only means the next activation rebuilds
+    /// it from its history.
+    pub(super) async fn park(&self, budget: std::time::Duration) {
         let started = std::time::Instant::now();
-        let saved = tokio::time::timeout(budget, async {
-            let (reply, saved) = oneshot::channel();
-            self.send(Command::SaveToNodeCache { reply }).await?;
-            saved
+        let parked = tokio::time::timeout(budget, async {
+            let (reply, parked) = oneshot::channel();
+            self.send(Command::Park { reply }).await?;
+            parked
                 .await
-                .context("database service stopped while saving")?
+                .context("database service stopped while parking")?
         })
         .await
-        .context("node cache save timed out")
+        .context("parking timed out")
         .and_then(|result| result);
-        match saved {
+        match parked {
             Ok(None) => {}
-            Ok(Some(bytes)) => tracing::info!(
-                event = "actor_sqlite_saved",
-                bytes,
+            Ok(Some(file)) => tracing::info!(
+                event = "actor_sqlite_parked",
+                bytes = file.bytes,
+                device = file.device,
+                inode = file.inode,
                 duration_ms = started.elapsed().as_secs_f64() * 1000.0
             ),
             Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "node cache database save failed")
+                tracing::warn!(error = %format!("{error:#}"), "database not parked")
             }
         }
+    }
+
+    /// The open database's file, which a separate read-only connection can read.
+    pub(super) async fn path(&self) -> Result<std::path::PathBuf> {
+        let (reply, path) = oneshot::channel();
+        self.send(Command::DatabasePath { reply }).await?;
+        path.await?.context("actor database is not open")
     }
 
     async fn send(&self, command: Command) -> Result<()> {
@@ -240,6 +268,16 @@ impl HostDatabase {
             .send(command)
             .await
             .map_err(|_| anyhow::anyhow!("database service stopped"))
+    }
+}
+
+// Asked through the service queue like an actor call, so it never touches the database mid-call.
+#[async_trait]
+impl super::lifecycle::DatabaseSize for HostDatabase {
+    async fn database_bytes(&self) -> Option<u64> {
+        let (reply, size) = oneshot::channel();
+        self.send(Command::DatabaseSize { reply }).await.ok()?;
+        size.await.ok().flatten()
     }
 }
 
@@ -277,6 +315,10 @@ impl DatabaseInvocation {
 
     pub(super) fn wrote(&self) -> bool {
         self.scope.committed.load(Ordering::Acquire) > 0
+    }
+
+    pub(super) fn rows_written(&self) -> u64 {
+        self.scope.rows_written.load(Ordering::Relaxed)
     }
 
     /// `result` is `None` when it passes on as it arrives, which only a call that wrote nothing
@@ -330,6 +372,7 @@ struct InvocationScope {
     origin: CommitOrigin,
     committed: AtomicU64,
     active: AtomicBool,
+    rows_written: AtomicU64,
 }
 
 #[derive(Default)]
@@ -352,8 +395,12 @@ enum DatabaseReply {
     Executed {
         result: DatabaseResult,
         committed: Option<u64>,
+        rows_written: u64,
     },
-    Rejected(anyhow::Error),
+    Rejected {
+        error: anyhow::Error,
+        rows_written: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -389,8 +436,14 @@ enum Command {
     Reset {
         reply: oneshot::Sender<()>,
     },
-    SaveToNodeCache {
-        reply: oneshot::Sender<Result<Option<u64>>>,
+    Park {
+        reply: oneshot::Sender<Result<Option<crate::node_cache::SlotFile>>>,
+    },
+    DatabaseSize {
+        reply: oneshot::Sender<Option<u64>>,
+    },
+    DatabasePath {
+        reply: oneshot::Sender<Option<std::path::PathBuf>>,
     },
 }
 
@@ -461,8 +514,14 @@ impl DatabaseService {
                 self.session.reset();
                 let _ = reply.send(());
             }
-            Command::SaveToNodeCache { reply } => {
-                let _ = reply.send(self.session.save_to_node_cache().await);
+            Command::Park { reply } => {
+                let _ = reply.send(self.session.park().await);
+            }
+            Command::DatabaseSize { reply } => {
+                let _ = reply.send(self.session.database_bytes().await);
+            }
+            Command::DatabasePath { reply } => {
+                let _ = reply.send(self.session.database_path());
             }
         }
         true
@@ -492,7 +551,14 @@ impl DatabaseService {
             )
             .await;
         match result {
-            Ok(DatabaseReply::Executed { result, committed }) => {
+            Ok(DatabaseReply::Executed {
+                result,
+                committed,
+                rows_written,
+            }) => {
+                scope
+                    .rows_written
+                    .fetch_add(rows_written, Ordering::Relaxed);
                 if let Some(txid) = committed {
                     scope.committed.store(txid, Ordering::Release);
                 }
@@ -501,7 +567,13 @@ impl DatabaseService {
                 let _ = reply.send(Ok(result));
                 true
             }
-            Ok(DatabaseReply::Rejected(error)) => {
+            Ok(DatabaseReply::Rejected {
+                error,
+                rows_written,
+            }) => {
+                scope
+                    .rows_written
+                    .fetch_add(rows_written, Ordering::Relaxed);
                 let _ = reply.send(Err(error));
                 true
             }

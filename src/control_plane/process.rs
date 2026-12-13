@@ -1,4 +1,12 @@
-use std::{collections::BTreeMap, env, future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    env,
+    future::Future,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use tracing::{info, warn};
@@ -18,6 +26,7 @@ use crate::{
         gke::{GKE_RUNTIME_CLASS, GkeConfig, KillReporting},
         modal::ModalConfig,
         pool::claims::PoolClaims,
+        secrets::{NoSecrets, SecretResolver, SecretWriter},
     },
 };
 
@@ -25,10 +34,12 @@ use super::{ActorJwtVerifier, ControlPlaneService};
 
 pub(crate) const DEFAULT_JWT_ISSUER: &str = "durable-actors-control-plane";
 pub(crate) const DEFAULT_AUTHORITY_AUDIENCE: &str = "durable-actors-authority";
-const DEFAULT_INVOCATION_AUDIENCE: &str = "durable-actors-invoke";
+pub(super) const DEFAULT_INVOCATION_AUDIENCE: &str = "durable-actors-invoke";
 pub(crate) const DEFAULT_JWT_TTL_SECONDS: u64 = 86_400;
 /// Bump the version when the bus's messages change.
-const SOCKET_BUS_NAMESPACE: &str = "durable-actors:v1:sockets";
+pub(super) const SOCKET_BUS_NAMESPACE: &str = "durable-actors:v1:sockets";
+const SECRET_CACHE_NAMESPACE: &str = "durable-actors:v1:secrets";
+const DEFAULT_SECRET_ID: &str = "project-{project_id}";
 
 pub struct ControlPlaneProcessConfig {
     pub bind: SocketAddr,
@@ -44,7 +55,6 @@ pub struct ControlPlaneProcessConfig {
     pub invoke_api_key: Option<String>,
     pub storage: ControlPlaneStorageConfig,
     pub sandbox_provider: SandboxProviderConfig,
-    pub socket_event_sink: Option<SocketEventSinkConfig>,
     /// Where the control plane exports platform events (WebSocket connections and deployments);
     /// unset turns them off.
     pub platform_telemetry: Option<super::PlatformTelemetryConfig>,
@@ -53,11 +63,33 @@ pub struct ControlPlaneProcessConfig {
     pub events_topic: Option<String>,
     pub region: Option<String>,
     pub alarm_poll_interval: Duration,
+    pub max_invoke_bytes: usize,
     pub redis: Option<RedisConfig>,
     pub organization_limits: Option<super::OrganizationLimits>,
+    pub secrets: SecretStoreConfig,
+    /// The key that encrypts stored and cached secrets; created on first use when absent.
+    pub secret_key_file: PathBuf,
+}
+
+/// Where the control plane reads the secrets it sends to actor hosts. Each keeps them encrypted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecretStoreConfig {
+    /// A file in `directory`.
+    Sqlite {
+        directory: PathBuf,
+    },
+    GoogleSecretManager {
+        project: String,
+        /// A project's secret, with `{project_id}` standing for the project.
+        secret_id: String,
+    },
+    Postgres,
 }
 
 pub struct ControlPlaneStorageConfig {
+    pub ownership: StoreKind,
+    /// Where Rapid log manifests live.
+    pub manifests: StoreKind,
     pub postgres_url: String,
     pub postgres_max_connections: usize,
     pub trace_retention: Duration,
@@ -65,6 +97,17 @@ pub struct ControlPlaneStorageConfig {
     pub bucket: String,
     pub persistence: crate::bucket::SnapshotStoreConfig,
     pub artifact_bucket: String,
+}
+
+/// Where a kind of record lives: actor ownership, or Rapid log manifests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StoreKind {
+    #[default]
+    Bucket,
+    Postgres,
+    /// PostgreSQL, moving records over from the bucket. Every control plane must run this before
+    /// any runs `Postgres`.
+    BucketToPostgres,
 }
 
 #[derive(Default)]
@@ -111,7 +154,6 @@ pub struct SandboxProviderConfig {
     pub(super) pool: crate::sandbox::pool::PoolConfig,
     pub(super) default_resources: crate::sandbox::ResourceLimits,
     pub(crate) backend: SandboxBackend,
-    pub(crate) secret_namespace: String,
     pub(crate) public_origin: String,
     pub(super) resource_bounds: crate::sandbox::ResourceBounds,
     pub runtime: HostSandboxRuntimeConfig,
@@ -120,10 +162,6 @@ pub struct SandboxProviderConfig {
 pub(crate) enum SandboxBackend {
     Gke(GkeConfig),
     Modal(ModalConfig),
-}
-
-pub struct SocketEventSinkConfig {
-    pub url: String,
 }
 
 impl ControlPlaneProcessConfig {
@@ -192,6 +230,7 @@ async fn control_plane_routes(
         &config.storage.postgres_url,
         config.storage.postgres_max_connections,
     )?;
+    database.warm();
     let (traces, lifecycle) = telemetry_stores(&config.storage, redis.clone(), stop.clone())?;
     let retention = config
         .jwt_max_lifetime
@@ -227,21 +266,41 @@ async fn control_plane_routes(
         ));
     }
     let authority = Arc::new(GcsBucket::new(&config.storage.bucket).await?);
+    let exports = Arc::new(super::data::Exports::gcs(config.storage.bucket.clone())?);
     let registry = Arc::new(super::PostgresAdminRegistry::from_database(
         database.clone(),
     ));
-    let snapshots =
-        snapshot_store(authority.clone(), &config.storage.persistence, stop.clone()).await?;
+    let manifests = manifest_store(
+        config.storage.manifests,
+        &config.storage.persistence,
+        &database,
+        &authority,
+        &stop,
+    )?;
+    let snapshots = snapshot_store(
+        authority.clone(),
+        &config.storage.persistence,
+        manifests.clone(),
+        stop.clone(),
+    )
+    .await?;
     let storage = Arc::new(
-        RuntimeStorageReader::new(
-            authority,
-            Arc::new(crate::clock::SystemClock),
-            Arc::new(crate::litestream::EmbeddedRestore),
-        )?
-        .with_persistence(config.storage.persistence, snapshots)?,
+        RuntimeStorageReader::new(authority.clone(), Arc::new(crate::clock::SystemClock))?
+            .with_persistence(config.storage.persistence, snapshots)?,
     );
+    let ownerships = Arc::new(crate::ownership::Ownerships::new(
+        ownership_store(
+            config.storage.ownership,
+            &database,
+            authority.clone(),
+            &stop,
+        ),
+        storage.clone(),
+    ));
     if storage.persistence.rapid_settings().is_some() {
-        storage.clone().start_abandoned_recovery(stop.child_token());
+        ownerships
+            .clone()
+            .start_abandoned_recovery(stop.child_token());
     }
     let runtime_access = Arc::new(crate::bucket::access::RuntimeAccess::new(
         crate::bucket::access::BucketLocation::Gcs {
@@ -250,7 +309,6 @@ async fn control_plane_routes(
         },
         storage.persistence.clone(),
     )?);
-    let placements = storage.clone();
     let connections = crate::sandbox::connections::HostConnections::new()?;
     let socket_bus = match &redis {
         Some(redis) => super::socket_bus::RedisSocketBus::start(
@@ -271,6 +329,12 @@ async fn control_plane_routes(
     if let Some(events) = &platform_events {
         lifecycle = lifecycle.with_events(events.clone());
     }
+    let feedback: Arc<dyn PlatformEvents<crate::platform_events::feedback::Feedback>> =
+        match &platform_events {
+            Some(events) => events.clone(),
+            None => Arc::new(NoPlatformEvents),
+        };
+    let feedback = super::event_topic::published(feedback, config.events_topic.as_deref()).await?;
     let socket_gateway = super::socket_gateway::SocketGateway::start(
         socket_bus,
         config.gateway_accept_connections,
@@ -280,36 +344,43 @@ async fn control_plane_routes(
     )?;
     let public_origin = config.sandbox_provider.public_origin.clone();
     let gateway = super::gateway::Gateway::new(&issuer, public_origin.clone(), socket_gateway)?;
+    let claims: Arc<dyn PlatformEvents<crate::platform_events::sandboxes::SandboxClaim>> =
+        match &platform_events {
+            Some(events) => events.clone(),
+            None => Arc::new(NoPlatformEvents),
+        };
+    let (secrets, secret_writer) = customer_secrets(
+        &config.secrets,
+        &config.secret_key_file,
+        &database,
+        redis.as_ref(),
+    )
+    .await?;
+    // Every replica watches the same pods, so only the pool manager reports their kills.
+    let provider = sandbox_provider(&config.sandbox_provider, connections, None, secrets).await?;
     let mut provisioner = sandbox_provisioner(
         config.sandbox_provider,
+        provider,
         &issuer,
         runtime_access.clone(),
         database.clone(),
         stop.clone(),
-        connections,
-    )
-    .await?;
+        claims,
+    );
     if let Some(admission) = admission {
         provisioner = provisioner.with_actor_admission(admission.clone());
         lifecycle = lifecycle.with_observer(admission);
     }
-    let socket_events = config
-        .socket_event_sink
-        .map(|sink| {
-            super::event_sink::HttpSocketMessageEventSink::new(sink.url, config.api_key.clone())
-        })
-        .transpose()?
-        .map(|sink| Arc::new(sink) as Arc<dyn super::event_sink::SocketMessageEventSink>);
     let mut service = ControlPlaneService::new(
-        placements.clone(),
+        ownerships,
         auth,
         registry.clone(),
         issuer.clone(),
         Arc::new(provisioner),
     )
     .with_runtime_access(runtime_access)
-    .with_alarm_store(Arc::new(super::alarms::PostgresAlarmStore::new(database)))
-    .with_socket_event_sink(socket_events);
+    .with_log_manifests(manifests)
+    .with_alarm_store(Arc::new(super::alarms::PostgresAlarmStore::new(database)));
     if let Some(redis) = redis {
         service.routes = Arc::new(super::routes::RedisRoutes::new(
             redis,
@@ -319,8 +390,11 @@ async fn control_plane_routes(
     service.lifecycle = lifecycle;
     service.gateway = Some(gateway);
     service.region = config.region;
+    service.max_invoke_bytes = config.max_invoke_bytes;
     if let Some(events) = platform_events {
-        service = service.with_deployment_events(events);
+        service = service
+            .with_deployment_events(events.clone())
+            .with_session_events(events);
         republish_deployments(service.clone());
     }
     service.lifecycle.start_reconciliation(stop.clone());
@@ -333,14 +407,24 @@ async fn control_plane_routes(
     let discovery = super::discovery::router(&issuer, &public_origin)?;
     let admin = super::admin::AdminService::new(config.api_key, registry, issuer)?
         .with_invoke_api_key(config.invoke_api_key)?;
-    let inspector =
-        super::inspection::ActorInspector::new(inventory, storage.clone()).with_traces(traces);
+    let inspector = super::inspection::ActorInspector::new(inventory).with_traces(traces);
     let public_api = super::public_api::router(service.clone(), admin.clone())
         .merge(super::inspection::router(inspector, admin.clone()))
+        .merge(super::data::router(
+            service.clone(),
+            admin.clone(),
+            Some(exports),
+        ))
         .merge(discovery);
-    let public_api = public_api
-        .clone()
-        .merge(super::mcp::router(public_api, admin));
+    let public_api = match secret_writer {
+        Some(writer) => public_api.merge(super::secrets_api::router(admin.clone(), writer)),
+        None => public_api,
+    };
+    let public_api = super::request_log::logged(
+        public_api
+            .clone()
+            .merge(super::mcp::router(public_api, admin, feedback)),
+    );
     let internal_api = service.into_internal_service();
     Ok(tonic::service::Routes::from(public_api).add_service(internal_api))
 }
@@ -348,18 +432,48 @@ async fn control_plane_routes(
 async fn snapshot_store(
     authority: Arc<GcsBucket>,
     persistence: &crate::bucket::SnapshotStoreConfig,
+    manifests: Option<Arc<dyn crate::bucket::ManifestStore>>,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<Arc<dyn crate::bucket::SnapshotStore>> {
-    if persistence.rapid_settings().is_none() {
+    let Some(manifests) = manifests else {
         return Ok(Arc::new(crate::bucket::BucketSnapshots(authority)));
-    }
+    };
     crate::bucket::RapidSnapshots::validate_gcs(persistence, authority.clients()).await?;
     Ok(Arc::new(crate::bucket::RapidSnapshots::gcs(
         persistence,
         authority.clients(),
+        manifests,
         stop,
         None,
     )?))
+}
+
+/// The store of a Rapid installation's log manifests, which hosts reach through this control plane.
+fn manifest_store(
+    kind: StoreKind,
+    persistence: &crate::bucket::SnapshotStoreConfig,
+    database: &PostgresDatabase,
+    authority: &GcsBucket,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Option<Arc<dyn crate::bucket::ManifestStore>>> {
+    use crate::bucket::{ArchiveManifests, MovingManifests, PostgresManifests};
+    let Some((_, archive)) = persistence.rapid_settings() else {
+        return Ok(None);
+    };
+    let archive: Arc<dyn crate::bucket::Bucket> =
+        Arc::new(GcsBucket::with_clients(archive, authority.clients())?);
+    Ok(Some(match kind {
+        StoreKind::Bucket => Arc::new(ArchiveManifests::new(archive)),
+        StoreKind::Postgres => Arc::new(PostgresManifests::new(database.clone(), archive)),
+        StoreKind::BucketToPostgres => {
+            let moving = Arc::new(MovingManifests::new(
+                PostgresManifests::new(database.clone(), archive.clone()),
+                archive,
+            ));
+            moving.clone().start_backfill(stop.child_token());
+            moving
+        }
+    }))
 }
 
 fn telemetry_stores(
@@ -390,24 +504,24 @@ fn telemetry_stores(
     }
 }
 
-async fn sandbox_provisioner(
+fn sandbox_provisioner(
     config: SandboxProviderConfig,
+    provider: Arc<dyn crate::sandbox::SandboxProvider>,
     issuer: &super::ActorJwtIssuer,
     access: Arc<crate::bucket::access::RuntimeAccess>,
     database: PostgresDatabase,
     stop: tokio_util::sync::CancellationToken,
-    connections: crate::sandbox::connections::HostConnections,
-) -> Result<super::service::SandboxHostProvisioner> {
-    // Every replica watches the same pods, so only the pool manager reports their kills.
-    let provider = sandbox_provider(&config, connections, None).await?;
+    claims: Arc<dyn PlatformEvents<crate::platform_events::sandboxes::SandboxClaim>>,
+) -> super::service::SandboxHostProvisioner {
     let pool = crate::sandbox::pool::SparePool::with_runtime_images(
         database,
         provider.clone(),
         config.pool,
         Some(config.runtime_images.clone()),
+        claims,
     );
     pool.start(stop);
-    Ok(super::service::SandboxHostProvisioner::new(
+    super::service::SandboxHostProvisioner::new(
         provider,
         config.runtime,
         issuer.clone(),
@@ -416,17 +530,15 @@ async fn sandbox_provisioner(
     .with_runtime_access(access)
     .with_pool(pool)
     .with_default_resources(config.default_resources)
-    .with_resource_bounds(config.resource_bounds))
+    .with_resource_bounds(config.resource_bounds)
 }
 
 async fn sandbox_provider(
     config: &SandboxProviderConfig,
     connections: crate::sandbox::connections::HostConnections,
     kills: Option<KillReporting>,
+    secrets: Arc<dyn SecretResolver>,
 ) -> Result<Arc<dyn crate::sandbox::SandboxProvider>> {
-    let secrets = Arc::new(crate::sandbox::secrets::KubernetesSecrets::new(
-        config.secret_namespace.clone(),
-    ));
     Ok(Arc::new(match &config.backend {
         SandboxBackend::Gke(gke) => {
             crate::sandbox::gke::provider(gke.clone(), secrets, connections, kills).await?
@@ -446,6 +558,57 @@ async fn sandbox_provider(
     }))
 }
 
+/// What resolves a project's secrets for its hosts, and what writes them where the control plane
+/// keeps them itself.
+async fn customer_secrets(
+    config: &SecretStoreConfig,
+    key_file: &Path,
+    database: &PostgresDatabase,
+    redis: Option<&Redis>,
+) -> Result<(Arc<dyn SecretResolver>, Option<Arc<dyn SecretWriter>>)> {
+    use crate::sandbox::secrets::{
+        SecretKey, SecretStore, google, postgres::PostgresSecrets, sqlite::SqliteSecrets,
+    };
+    // Replicas of a shared store must read one key, so only SQLite's is created when absent.
+    let key = Arc::new(match config {
+        SecretStoreConfig::Sqlite { .. } => SecretKey::load_or_create(key_file).await?,
+        _ => SecretKey::from_file(key_file).await?,
+    });
+    let (store, writer): (Arc<dyn SecretStore>, Option<Arc<dyn SecretWriter>>) = match config {
+        SecretStoreConfig::Sqlite { directory } => {
+            let store = Arc::new(SqliteSecrets::open(directory, key.clone()).await?);
+            (store.clone(), Some(store))
+        }
+        SecretStoreConfig::Postgres => {
+            let store = Arc::new(PostgresSecrets::new(database.clone(), key.clone()));
+            (store.clone(), Some(store))
+        }
+        SecretStoreConfig::GoogleSecretManager { project, secret_id } => {
+            let store = Arc::new(google::GoogleSecretManager::new(
+                project.clone(),
+                secret_id.clone(),
+                Arc::new(google::SecretManagerApi::new()?),
+            ));
+            (store, None)
+        }
+    };
+    use crate::sandbox::secrets::{AdvancingWriter, CachedSecrets};
+    let cache = secret_cache(redis)?;
+    let writer = writer.map(|writer| {
+        Arc::new(AdvancingWriter::new(writer, cache.clone())) as Arc<dyn SecretWriter>
+    });
+    Ok((Arc::new(CachedSecrets::new(store, cache, key)), writer))
+}
+
+/// Resolved sets are cached in Redis, which every replica shares, or in memory without it.
+fn secret_cache(redis: Option<&Redis>) -> Result<Arc<dyn crate::sandbox::secrets::SecretCache>> {
+    use crate::sandbox::secrets::cache::{MemorySecretCache, RedisSecretCache};
+    Ok(match redis {
+        Some(redis) => Arc::new(RedisSecretCache::new(redis, SECRET_CACHE_NAMESPACE)?),
+        None => Arc::new(MemorySecretCache::default()),
+    })
+}
+
 /// Runs the one replica that fills, trims and cleans up the warm pool for every serving replica.
 pub async fn serve_pool_manager(
     config: ControlPlaneProcessConfig,
@@ -459,17 +622,21 @@ pub async fn serve_pool_manager(
         database.clone(),
     ));
     let kills = kill_reporting(&config, &database).await?;
+    // Only serving replicas assign hosts, so the pool manager resolves no secrets.
     let provider = sandbox_provider(
         &config.sandbox_provider,
         crate::sandbox::connections::HostConnections::new()?,
         kills,
+        Arc::new(NoSecrets),
     )
     .await?;
+    // Serving replicas claim sandboxes; the pool manager only fills and trims the pool.
     let pool = crate::sandbox::pool::SparePool::with_runtime_images(
-        database,
+        database.clone(),
         provider,
         config.sandbox_provider.pool,
         Some(config.sandbox_provider.runtime_images),
+        Arc::new(NoPlatformEvents),
     );
     let stale_after = (pool.config.refill_interval * 3).max(Duration::from_secs(60));
     let health = pool.clone();
@@ -491,6 +658,7 @@ pub async fn serve_pool_manager(
         .context("bind durable-actors pool manager")?;
     let stop = tokio_util::sync::CancellationToken::new();
     let housekeeping = tokio::spawn(pool.run(registry, stop.clone()));
+    let sweep = history_sweep(&config.storage, &database, stop.clone())?;
     info!(bind = %config.bind, "durable-actors pool manager is ready");
     axum::serve(listener, routes)
         .with_graceful_shutdown(shutdown)
@@ -498,7 +666,37 @@ pub async fn serve_pool_manager(
         .context("serve durable-actors pool manager health")?;
     stop.cancel();
     housekeeping.await?;
+    if let Some(sweep) = sweep {
+        sweep.await??;
+    }
     Ok(())
+}
+
+/// The history sweep of a Rapid installation, which runs beside the pool's housekeeping because
+/// both need exactly one instance.
+fn history_sweep(
+    storage: &ControlPlaneStorageConfig,
+    database: &PostgresDatabase,
+    stop: tokio_util::sync::CancellationToken,
+) -> Result<Option<tokio::task::JoinHandle<Result<()>>>> {
+    let crate::bucket::SnapshotStoreConfig::Rapid {
+        archive_bucket,
+        buckets,
+        ..
+    } = &storage.persistence
+    else {
+        return Ok(None);
+    };
+    let manifests = (storage.manifests != StoreKind::Bucket).then(|| database.clone());
+    let config =
+        crate::bucket::SweepConfig::new(archive_bucket.clone(), buckets.clone(), |name| {
+            env::var(name).ok()
+        })?;
+    Ok(Some(tokio::spawn(crate::bucket::serve_history_sweeper(
+        config,
+        manifests,
+        stop.cancelled_owned(),
+    ))))
 }
 
 /// Kills are reported only where something takes them: platform telemetry, the events topic, or
@@ -591,6 +789,8 @@ impl ControlPlaneProcessConfig {
             crate::placement::validate_region(region)?;
         }
         let storage = ControlPlaneStorageConfig {
+            ownership: store_kind(&mut get, "DURABLE_ACTORS_OWNERSHIP_STORE")?,
+            manifests: store_kind(&mut get, "DURABLE_ACTORS_MANIFEST_STORE")?,
             persistence,
             artifact_bucket,
             postgres_url: required(&mut get, "DURABLE_ACTORS_POSTGRES_URL")?,
@@ -608,8 +808,8 @@ impl ControlPlaneProcessConfig {
                 .is_some_and(|region| sandbox_provider.pool.regions.contains(region)),
             "default region has no configured sandbox placement"
         );
-        let socket_event_sink = socket_event_sink_config(&mut get)?;
         let alarm_poll_interval = alarm_poll_interval(&mut get)?;
+        let (secrets, secret_key_file) = secret_store(&mut get)?;
         Ok(Self {
             bind,
             max_socket_connections: crate::sockets::max_connections(&mut get)?,
@@ -628,15 +828,77 @@ impl ControlPlaneProcessConfig {
             invoke_api_key,
             storage,
             sandbox_provider,
-            socket_event_sink,
             platform_telemetry: platform_telemetry_config(&mut get)?,
             usage_topic: get("DURABLE_ACTORS_USAGE_TOPIC"),
             events_topic: get("DURABLE_ACTORS_EVENTS_TOPIC"),
             region,
             alarm_poll_interval,
+            max_invoke_bytes: max_invoke_bytes(&mut get)?,
             redis: redis_config(&mut get)?,
             organization_limits: super::OrganizationLimits::from_lookup(&mut get, true)?,
+            secrets,
+            secret_key_file,
         })
+    }
+}
+
+/// The store, and the key file: replicas of a shared store must read the same key, so only the
+/// single-machine SQLite store creates one.
+fn secret_store(
+    get: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<(SecretStoreConfig, PathBuf)> {
+    const KEY_FILE: &str = "DURABLE_ACTORS_SECRET_KEY_FILE";
+    let store = match get("DURABLE_ACTORS_SECRET_STORE").as_deref() {
+        None | Some("sqlite") => {
+            let directory: PathBuf = get("DURABLE_ACTORS_DATA_DIR")
+                .unwrap_or_else(|| ".durable-actors".into())
+                .into();
+            let key_file = get(KEY_FILE).map_or_else(|| directory.join("secret-key"), Into::into);
+            return Ok((SecretStoreConfig::Sqlite { directory }, key_file));
+        }
+        Some("postgres") => SecretStoreConfig::Postgres,
+        Some("google-secret-manager") => SecretStoreConfig::GoogleSecretManager {
+            project: required(get, "DURABLE_ACTORS_SECRET_STORE_GCP_PROJECT")?,
+            secret_id: get("DURABLE_ACTORS_SECRET_STORE_SECRET_ID")
+                .unwrap_or_else(|| DEFAULT_SECRET_ID.into()),
+        },
+        Some(other) => anyhow::bail!(
+            "DURABLE_ACTORS_SECRET_STORE must be sqlite, postgres, or google-secret-manager, not {other}"
+        ),
+    };
+    Ok((store, required(get, KEY_FILE)?.into()))
+}
+
+fn store_kind(get: &mut impl FnMut(&str) -> Option<String>, name: &str) -> Result<StoreKind> {
+    Ok(match get(name).as_deref() {
+        None | Some("bucket") => StoreKind::Bucket,
+        Some("postgres") => StoreKind::Postgres,
+        Some("bucket-to-postgres") => StoreKind::BucketToPostgres,
+        Some(other) => {
+            anyhow::bail!("{name} must be bucket, postgres, or bucket-to-postgres, not {other}")
+        }
+    })
+}
+
+fn ownership_store(
+    kind: StoreKind,
+    database: &PostgresDatabase,
+    authority: Arc<GcsBucket>,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Arc<dyn crate::ownership::OwnershipStore> {
+    use crate::ownership::{BucketOwnership, MovingOwnership, PostgresOwnership};
+    match kind {
+        StoreKind::Bucket => Arc::new(BucketOwnership::new(authority)),
+        StoreKind::Postgres => Arc::new(PostgresOwnership::new(database.clone())),
+        StoreKind::BucketToPostgres => {
+            let moving = Arc::new(MovingOwnership::new(
+                PostgresOwnership::new(database.clone()),
+                BucketOwnership::new(authority),
+                Arc::new(crate::clock::SystemClock),
+            ));
+            moving.clone().start_backfill(stop.child_token());
+            moving
+        }
     }
 }
 
@@ -742,7 +1004,9 @@ fn trace_retention(get: &mut impl FnMut(&str) -> Option<String>) -> Result<Durat
 }
 
 // The URL carries its password, so errors never quote it.
-fn redis_config(get: &mut impl FnMut(&str) -> Option<String>) -> Result<Option<RedisConfig>> {
+pub(super) fn redis_config(
+    get: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<Option<RedisConfig>> {
     let set = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
     let ca_cert = set(get("DURABLE_ACTORS_REDIS_CA_CERT"));
     let Some(url) = set(get("DURABLE_ACTORS_REDIS_URL")) else {
@@ -776,6 +1040,19 @@ fn alarm_poll_interval(get: &mut impl FnMut(&str) -> Option<String>) -> Result<D
     Ok(Duration::from_millis(milliseconds))
 }
 
+pub(super) fn max_invoke_bytes(get: &mut impl FnMut(&str) -> Option<String>) -> Result<usize> {
+    let bytes: usize = get("DURABLE_ACTORS_MAX_INVOKE_BYTES")
+        .map(|value| value.parse())
+        .transpose()
+        .context("DURABLE_ACTORS_MAX_INVOKE_BYTES must be an integer")?
+        .unwrap_or(super::DEFAULT_MAX_INVOKE_BYTES);
+    ensure!(
+        bytes > 0,
+        "DURABLE_ACTORS_MAX_INVOKE_BYTES must be positive"
+    );
+    Ok(bytes)
+}
+
 fn republish_deployments(service: ControlPlaneService) {
     tokio::spawn(async move {
         if let Err(error) = service.republish_deployments().await {
@@ -785,7 +1062,7 @@ fn republish_deployments(service: ControlPlaneService) {
 }
 
 // A fresh ID per process: a restarted gateway must not vouch for the connections it lost.
-fn platform_events(
+pub(super) fn platform_events(
     config: Option<&super::PlatformTelemetryConfig>,
 ) -> Result<Option<Arc<super::platform_telemetry::OtlpPlatformEvents>>> {
     config
@@ -799,7 +1076,7 @@ fn platform_events(
         .transpose()
 }
 
-fn platform_telemetry_config(
+pub(super) fn platform_telemetry_config(
     get: &mut impl FnMut(&str) -> Option<String>,
 ) -> Result<Option<super::PlatformTelemetryConfig>> {
     let Some(endpoint) = get("DURABLE_ACTORS_PLATFORM_TELEMETRY_ENDPOINT") else {
@@ -812,18 +1089,6 @@ fn platform_telemetry_config(
         endpoint: validated_http_url(&endpoint, "DURABLE_ACTORS_PLATFORM_TELEMETRY_ENDPOINT")?,
         token_file: token_file.into(),
     }))
-}
-
-fn socket_event_sink_config(
-    get: &mut impl FnMut(&str) -> Option<String>,
-) -> Result<Option<SocketEventSinkConfig>> {
-    get("DURABLE_ACTORS_SOCKET_EVENT_URL")
-        .map(|url| {
-            Ok(SocketEventSinkConfig {
-                url: validated_http_url(&url, "DURABLE_ACTORS_SOCKET_EVENT_URL")?,
-            })
-        })
-        .transpose()
 }
 
 fn sandbox_provider_config(
@@ -911,8 +1176,6 @@ fn sandbox_provider_config(
         },
         default_resources,
         backend,
-        secret_namespace: get("DURABLE_ACTORS_GKE_NAMESPACE")
-            .unwrap_or_else(|| "terse-sandboxes".into()),
         public_origin,
         resource_bounds: resource_bounds(get)?,
         runtime: HostSandboxRuntimeConfig {
@@ -949,9 +1212,21 @@ fn sandbox_backend(
                         1024,
                     )? as usize,
                     node_cache_url: node_cache_url(get)?,
+                    sqlite_slot_gib: get("DURABLE_ACTORS_GKE_SQLITE_SLOT_GIB")
+                        .map(|gib| gib.parse())
+                        .transpose()
+                        .context("DURABLE_ACTORS_GKE_SQLITE_SLOT_GIB must be an integer")?,
                     runtime_class: get("DURABLE_ACTORS_GKE_RUNTIME_CLASS")
                         .filter(|class| !class.is_empty())
                         .unwrap_or_else(|| GKE_RUNTIME_CLASS.into()),
+                    pod_annotations: get("DURABLE_ACTORS_GKE_POD_ANNOTATIONS")
+                        .filter(|annotations| !annotations.is_empty())
+                        .map(|annotations| serde_json::from_str(&annotations))
+                        .transpose()
+                        .context(
+                            "DURABLE_ACTORS_GKE_POD_ANNOTATIONS must be a JSON object of strings",
+                        )?
+                        .unwrap_or_default(),
                 }),
                 regions,
             ))
@@ -1263,13 +1538,13 @@ fn optional_number(
         .with_context(|| format!("invalid {name}"))
 }
 
-fn required(get: &mut impl FnMut(&str) -> Option<String>, name: &str) -> Result<String> {
+pub(super) fn required(get: &mut impl FnMut(&str) -> Option<String>, name: &str) -> Result<String> {
     let value = get(name).with_context(|| format!("{name} is required"))?;
     ensure!(!value.is_empty(), "{name} must not be empty");
     Ok(value)
 }
 
-fn validated_http_url(value: &str, name: &str) -> Result<String> {
+pub(super) fn validated_http_url(value: &str, name: &str) -> Result<String> {
     let url = reqwest::Url::parse(value).with_context(|| format!("{name} must be a URL"))?;
     ensure!(
         matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),

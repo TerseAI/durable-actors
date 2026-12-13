@@ -172,6 +172,77 @@ async fn rows_written_before_a_statement_fails_are_not_finished() -> Result<()> 
     Ok(())
 }
 
+async fn written(database: &SqliteDatabase, sql: &str) -> Result<u64> {
+    Ok(exec(database, sql, vec![], false).await?.rows_written)
+}
+
+#[tokio::test]
+async fn rows_a_failed_statement_kept_still_count() -> Result<()> {
+    let (_directory, database) = database().await?;
+    written(
+        &database,
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
+    )
+    .await?;
+    let call = DatabaseCall::Exec {
+        sql: "INSERT OR FAIL INTO items(name) VALUES ('a'), ('a')".into(),
+        bindings: vec![],
+        immediate: false,
+    };
+    let executed = database.call(call, rows::ignored()).await?;
+    assert!(executed.result.is_err());
+    assert_eq!(executed.rows_written, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexes_a_rollback_removed_stop_counting() -> Result<()> {
+    let (_directory, database) = database().await?;
+    written(&database, "CREATE TABLE entries(value TEXT)").await?;
+    written(&database, "BEGIN").await?;
+    written(&database, "CREATE INDEX entries_value ON entries(value)").await?;
+    assert_eq!(
+        written(&database, "INSERT INTO entries VALUES ('a')").await?,
+        2
+    );
+    written(&database, "ROLLBACK").await?;
+    assert_eq!(
+        written(&database, "INSERT INTO entries VALUES ('b')").await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn calls_report_table_and_index_rows_written() -> Result<()> {
+    let (_directory, database) = database().await?;
+    let written = async |sql| written(&database, sql).await;
+    written("CREATE TABLE entries(key TEXT PRIMARY KEY, value TEXT, note TEXT)").await?;
+    written("CREATE INDEX entries_value ON entries(value)").await?;
+    assert_eq!(
+        written("INSERT INTO entries VALUES ('a', '1', ''), ('b', '2', '')").await?,
+        6
+    );
+    assert_eq!(written("UPDATE entries SET note = 'seen'").await?, 2);
+    assert_eq!(
+        written("UPDATE entries SET value = '3' WHERE key = 'a'").await?,
+        2
+    );
+    let upsert = "INSERT INTO entries VALUES ('a', '3', 'again') ON CONFLICT(key) DO UPDATE SET note = excluded.note";
+    assert_eq!(written(upsert).await?, 1);
+    assert_eq!(written("SELECT * FROM entries").await?, 0);
+    assert_eq!(written("DELETE FROM entries WHERE key = 'b'").await?, 3);
+    written("CREATE TABLE pairs(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID").await?;
+    assert_eq!(written("INSERT INTO pairs VALUES ('a', '1')").await?, 1);
+    let field = DatabaseCall::PersistField {
+        name: "count".into(),
+        value: raw(json!(1)),
+        immediate: false,
+    };
+    assert_eq!(database.call(field, rows::ignored()).await?.rows_written, 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn runtime_owned_statements_are_rejected() -> Result<()> {
     let (_directory, database) = database().await?;
@@ -269,6 +340,22 @@ async fn ordinary_sql_autocommits_and_explicit_transactions_group_writes() -> Re
             .await?
             .committed
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn vacuum_counts_as_a_commit() -> Result<()> {
+    let (_directory, database) = database().await?;
+    exec(&database, "CREATE TABLE notes (body TEXT)", vec![], false).await?;
+    exec(
+        &database,
+        "INSERT INTO notes VALUES ('kept')",
+        vec![],
+        false,
+    )
+    .await?;
+    exec(&database, "DELETE FROM notes", vec![], false).await?;
+    assert!(exec(&database, "VACUUM", vec![], false).await?.committed);
     Ok(())
 }
 
@@ -499,5 +586,54 @@ async fn a_field_nested_deeper_than_stored_state_is_read_is_refused() -> Result<
     assert!(read(&nested(128)).is_err());
     let stored = stored(&database, Some(vec!["deepest".into(), "deeper".into()])).await?;
     assert_eq!(stored.rows.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn size_counts_committed_pages_and_waits_out_open_transactions() -> Result<()> {
+    let (_directory, database) = database().await?;
+    let empty = database.size().await?.unwrap();
+    exec(&database, "CREATE TABLE blobs (data BLOB)", vec![], false).await?;
+    exec(
+        &database,
+        "INSERT INTO blobs VALUES (zeroblob(65536))",
+        vec![],
+        false,
+    )
+    .await?;
+    let written = database.size().await?.unwrap();
+    assert!(written >= empty + 65536, "{written} after {empty}");
+    exec(&database, "BEGIN", vec![], false).await?;
+    assert_eq!(database.size().await?, None);
+    database
+        .call(DatabaseCall::Rollback, rows::ignored())
+        .await?;
+    assert_eq!(database.size().await?, Some(written));
+    Ok(())
+}
+
+#[tokio::test]
+async fn writes_past_the_size_limit_fail_and_the_database_stays_usable() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database =
+        SqliteDatabase::open_limited(directory.path().join("actor.sqlite"), 64 * 1024).await?;
+    exec(&database, "CREATE TABLE blobs (data BLOB)", vec![], false).await?;
+
+    let full = exec(
+        &database,
+        "INSERT INTO blobs VALUES (randomblob(1000000))",
+        vec![],
+        false,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        full.to_string().contains("database or disk is full"),
+        "{full:#}"
+    );
+    exec(&database, "INSERT INTO blobs VALUES (x'00')", vec![], false).await?;
+    let count = select(&database, "SELECT count(*) FROM blobs").await?;
+    assert_eq!(count.rows, [[SqlValue::Integer(1)]]);
     Ok(())
 }

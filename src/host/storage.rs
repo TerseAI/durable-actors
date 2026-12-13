@@ -5,9 +5,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use google_cloud_auth::credentials::{
-    CacheableResource, Credentials, CredentialsProvider, EntityTag,
-};
+use google_cloud_auth::credentials::{CacheableResource, Credentials, CredentialsProvider};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -23,7 +21,8 @@ use crate::{
     clock::{Clock, SystemClock},
     control_plane::{ControlPlaneClient, LeaseFence},
     host_leases::{HostLease, HostLeaseRegistry, HostLeaseRequest},
-    node_cache::{DatabaseDownload, NodeCacheClient},
+    node_cache::NodeCacheClient,
+    ownership::{ActorClaim, SessionCheckpoint},
     storage::WritePlan,
 };
 
@@ -32,24 +31,21 @@ pub(crate) struct HostStorage {
     objects: Option<google_cloud_storage::client::Storage>,
     pub(super) stop: CancellationToken,
     observer: Arc<ControlPlaneClient>,
+    leases: Arc<dyn HostLeases>,
     host: HostId,
     session: String,
     region: String,
     actor: ActorKey,
-    new_actor: bool,
-    owner_hint: Option<crate::bucket::OwnershipHint>,
+    claim: Option<ActorClaim>,
     node_cache: Option<NodeCacheClient>,
+    /// What the node needs to restore this Rapid actor's database with the host's scope.
+    forwarding: Option<SlotForwarding>,
     activation: Mutex<Option<ActorActivation>>,
-    checkpoint: Mutex<Option<crate::bucket::recovery::PrefetchedCheckpoint>>,
-    saved_database: Mutex<Option<SavedDatabase>>,
+    /// Whether sealing found a new base due, for the park that follows.
+    base_due: std::sync::atomic::AtomicBool,
     fence: Mutex<LeaseFence>,
     lease: Mutex<Option<HostLease>>,
     renewal: tokio::sync::Mutex<()>,
-}
-
-struct SavedDatabase {
-    digest: String,
-    file: tempfile::NamedTempFile,
 }
 
 impl HostStorage {
@@ -63,12 +59,21 @@ impl HostStorage {
         actor: ActorKey,
     ) -> Result<Self> {
         let credentials = HostCredentials::new(config.tokens, client.clone(), stop.clone());
+        let mut forwarding = None;
         let (runtime, objects) = match config.bucket {
             crate::bucket::access::BucketLocation::Gcs { bucket, .. } => {
+                if config.persistence.rapid_settings().is_some() {
+                    forwarding = Some(SlotForwarding {
+                        bucket: bucket.clone(),
+                        persistence: config.persistence.clone(),
+                        credentials: credentials.clone(),
+                    });
+                }
                 Self::open_gcs(
                     &bucket,
                     config.persistence,
                     credentials,
+                    Arc::new(crate::bucket::ControlPlaneManifests::new(client.clone())),
                     warm,
                     &stop,
                     &actor,
@@ -86,6 +91,7 @@ impl HostStorage {
         };
         Ok(Self {
             objects,
+            leases: client.clone(),
             observer: client,
             stop,
             runtime: Arc::new(runtime),
@@ -93,12 +99,11 @@ impl HostStorage {
             session,
             region: config.region,
             actor,
-            new_actor: false,
-            owner_hint: None,
+            claim: None,
             node_cache: None,
+            forwarding,
             activation: Mutex::new(None),
-            checkpoint: Mutex::new(None),
-            saved_database: Mutex::new(None),
+            base_due: std::sync::atomic::AtomicBool::new(false),
             fence: Mutex::new(LeaseFence::default()),
             lease: Mutex::new(None),
             renewal: tokio::sync::Mutex::new(()),
@@ -109,6 +114,7 @@ impl HostStorage {
         bucket: &str,
         persistence: crate::bucket::SnapshotStoreConfig,
         credentials: HostCredentials,
+        manifests: Arc<dyn crate::bucket::ManifestStore>,
         warm: Option<WarmStorage>,
         stop: &CancellationToken,
         actor: &ActorKey,
@@ -132,6 +138,7 @@ impl HostStorage {
             Some(_) => Arc::new(RapidSnapshots::gcs(
                 &persistence,
                 state.clients(),
+                manifests,
                 stop.clone(),
                 Some(actor),
             )?),
@@ -167,13 +174,8 @@ impl HostStorage {
         Ok(())
     }
 
-    pub(crate) fn with_activation(
-        mut self,
-        new_actor: bool,
-        owner_hint: Option<crate::bucket::OwnershipHint>,
-    ) -> Self {
-        self.new_actor = new_actor;
-        self.owner_hint = owner_hint;
+    pub(crate) fn with_claim(mut self, claim: ActorClaim) -> Self {
+        self.claim = Some(claim);
         self
     }
 
@@ -224,18 +226,18 @@ impl HostStorage {
             }
         };
         let sealed = checkpoint.is_some();
+        self.base_due.store(
+            checkpoint.as_ref().is_some_and(|sealed| sealed.base_due()),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         let storage_ms = started.elapsed().as_secs_f64() * 1000.0;
         let release_started = Instant::now();
         self.fence.lock().unwrap().fenced = true;
-        // Ownership CAS prevents an in-flight renewal from reviving the released lease.
-        let released = tokio::time::timeout_at(
-            deadline,
-            self.runtime
-                .release_with_checkpoint(actor, &self.host, &self.session, checkpoint),
-        )
-        .await
-        .context("ownership release timed out")
-        .and_then(|result| result);
+        // The ownership CAS prevents an in-flight renewal from reviving the released lease.
+        let released = tokio::time::timeout_at(deadline, self.leases.release_lease(checkpoint))
+            .await
+            .context("ownership release timed out")
+            .and_then(|result| result);
         tracing::info!(
             event = "host_storage_shutdown",
             sealed = sealed && released.is_ok(),
@@ -255,6 +257,31 @@ impl ActorStorage for HostStorage {
         HostStorage::get_alarm(self).await
     }
 
+    fn base_due(&self) -> bool {
+        self.base_due.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn restored_in_slot(
+        &self,
+        snapshot: &crate::storage::VerifiedSnapshot,
+        restored: &crate::node_cache::SlotRestored,
+    ) -> Result<()> {
+        self.runtime
+            .restored_elsewhere(snapshot, restored.progress, restored.base)
+            .await
+    }
+
+    fn slot_storage(&self) -> Option<crate::node_cache::SlotStorage> {
+        let forwarding = self.forwarding.as_ref()?;
+        let tokens = forwarding.credentials.tokens.read().unwrap();
+        Some(crate::node_cache::SlotStorage {
+            bucket: forwarding.bucket.clone(),
+            persistence: forwarding.persistence.clone(),
+            access_token: tokens.as_ref()?.state.access_token.clone(),
+            control_plane_token: self.observer.token().ok(),
+        })
+    }
+
     async fn update_alarm(&self, timestamp_ms: Option<i64>) -> Result<()> {
         HostStorage::update_alarm(self, timestamp_ms).await
     }
@@ -267,28 +294,14 @@ impl ActorStorage for HostStorage {
         }
     }
 
-    // Only Rapid checkpoints bound a history that crosses activations.
     fn resume_parent(
         &self,
-        snapshot: &crate::state_log::StateSnapshot,
-        bytes: &[u8],
+        head: &crate::storage::SnapshotRef,
     ) -> Result<Option<crate::storage::SnapshotRef>> {
         if self.runtime.persistence.rapid_settings().is_none() {
             return Ok(None);
         }
-        let object = crate::storage::snapshot_object_name(
-            &self.actor,
-            snapshot.state_version,
-            &format!("{:032x}", snapshot.owner_epoch),
-        )?;
-        Ok(Some(crate::storage::SnapshotRef::new(
-            object, snapshot, bytes,
-        )))
-    }
-
-    fn take_saved_database(&self, digest: &str) -> Option<tempfile::NamedTempFile> {
-        let saved = self.saved_database.lock().unwrap().take()?;
-        (saved.digest == digest).then_some(saved.file)
+        Ok(Some(head.clone()))
     }
 
     fn ensure_authority(&self) -> Result<()> {
@@ -322,10 +335,14 @@ impl ActorStorage for HostStorage {
             owner_epoch: loaded.placement.owner_epoch,
             state_version: loaded.placement.state_version,
             state: loaded.state,
+            head: loaded.head,
         })
     }
 
-    async fn load_actor_state(&self, epoch: u64) -> Result<(u64, bytes::Bytes)> {
+    async fn load_actor_state(
+        &self,
+        epoch: u64,
+    ) -> Result<(u64, Option<crate::storage::VerifiedSnapshot>)> {
         self.ensure_authority()?;
         let lease = self
             .lease
@@ -338,24 +355,15 @@ impl ActorStorage for HostStorage {
             .load_owned_actor(&self.actor, &lease, epoch)
             .await?;
         self.ensure_authority()?;
-        Ok((
-            loaded.placement.state_version,
-            loaded.state.unwrap_or_default(),
-        ))
+        Ok((loaded.placement.state_version, loaded.state))
     }
 
-    async fn read_sqlite(&self, bytes: &[u8]) -> Result<crate::state_log::SqliteSnapshot> {
+    async fn read_sqlite(
+        &self,
+        snapshot: &crate::storage::VerifiedSnapshot,
+    ) -> Result<crate::bucket::RestoredSqlite> {
         self.ensure_authority()?;
-        let snapshot = crate::state_log::StateSnapshot::decode(bytes)?;
-        let object = crate::storage::snapshot_object_name(
-            &self.actor,
-            snapshot.state_version,
-            &format!("{:032x}", snapshot.owner_epoch),
-        )?;
-        let checkpoint = self.checkpoint.lock().unwrap().take();
-        self.runtime
-            .read_sqlite_prefetched(&object, bytes::Bytes::copy_from_slice(bytes), checkpoint)
-            .await
+        self.runtime.read_sqlite(snapshot.clone(), None).await
     }
 
     async fn prepare_state_write(&self, epoch: u64, version: u64) -> Result<WritePlan> {
@@ -390,15 +398,29 @@ impl HostLeaseRegistry for HostStorage {
         let _renewal = self.renewal.lock().await;
         let started = Instant::now();
         self.fence.lock().unwrap().begin(started)?;
+        let started_ms = SystemClock.now_ms()?;
         let first = self.lease.lock().unwrap().is_none();
         let lease = if first {
-            self.activate(request).await?
+            // A claim has no route until its host names one.
+            let lease = HostLease {
+                route: request.route.clone(),
+                ..self.activate().await?
+            };
+            self.runtime.renewed(&self.actor, &lease)?;
+            lease
         } else {
-            self.runtime.renew_activation(&self.actor, request).await?
+            let lease = self.leases.renew_lease(request).await?;
+            self.runtime.renewed(&self.actor, &lease)?;
+            lease
         };
+        // A claimed lease began before this host started, so it can end sooner than a renewal's.
+        let remaining_ms = lease
+            .expires_at_ms
+            .saturating_sub(started_ms)
+            .min(request.duration_ms);
         self.fence.lock().unwrap().confirm(
             started,
-            Duration::from_millis(request.duration_ms),
+            Duration::from_millis(remaining_ms),
             Instant::now(),
         )?;
         self.lease.lock().unwrap().replace(lease.clone());
@@ -415,88 +437,71 @@ impl HostLeaseRegistry for HostStorage {
 }
 
 impl HostStorage {
-    /// A database this node saved at the hinted base stands in for the base's checkpoint, so it
-    /// downloads during the ownership CAS and the checkpoint is never fetched. A snapshot this node
-    /// saved stands in for the base's object storage read.
-    async fn activate(&self, request: &HostLeaseRequest) -> Result<HostLease> {
-        let (saved, snapshot) = tokio::join!(self.find_saved_database(), self.find_snapshot());
+    /// Starts the claimed session. When this node parked the database at the claim's base, the host
+    /// reopens that file and needs neither the base's snapshot nor its checkpoint.
+    async fn activate(&self) -> Result<HostLease> {
+        let claim = self.claim.as_ref().context("ownership claim missing")?;
         let cached = crate::bucket::CachedBase {
-            database: saved.is_some(),
-            snapshot,
+            parked: self.find_parked().await,
         };
-        let (loaded, saved) = tokio::join!(
-            self.runtime.register_activation_with(
-                &self.actor,
-                request,
-                &self.region,
-                self.new_actor,
-                self.owner_hint.as_ref(),
-                &cached,
-            ),
-            receive_saved_database(saved),
-        );
-        let loaded = loaded?;
-        *self.saved_database.lock().unwrap() = saved;
-        *self.checkpoint.lock().unwrap() = loaded.checkpoint;
+        let loaded = match self.runtime.adopt(claim, &cached).await {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                let unchanged = SessionCheckpoint {
+                    snapshot: claim.record.base.clone(),
+                    progress: claim.progress,
+                };
+                if let Err(release) = self.leases.release_lease(Some(unchanged)).await {
+                    tracing::warn!(%release, "failed activation lease release deferred to recovery");
+                }
+                return Err(error);
+            }
+        };
         *self.activation.lock().unwrap() = Some(ActorActivation {
             owner_epoch: loaded.placement.owner_epoch,
             state_version: loaded.placement.state_version,
             state: loaded.state,
+            head: loaded.head,
         });
         Ok(loaded.placement.lease)
     }
 
-    async fn find_saved_database(&self) -> Option<(String, DatabaseDownload)> {
+    async fn find_parked(&self) -> Option<crate::storage::SnapshotRef> {
         let cache = self.node_cache.as_ref()?;
-        let digest = self.owner_hint.as_ref()?.sealed_base()?.digest.clone();
-        match cache.database(&digest).await {
-            Ok(download) => download.map(|download| (digest, download)),
+        cache.slot_database()?;
+        let base = self.claim.as_ref()?.record.base.as_ref()?;
+        match cache.is_parked(&base.digest).await {
+            Ok(parked) => parked.then(|| base.clone()),
             Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "node cache database lookup failed");
-                None
-            }
-        }
-    }
-
-    async fn find_snapshot(&self) -> Option<bytes::Bytes> {
-        let cache = self.node_cache.as_ref()?;
-        let digest = &self.owner_hint.as_ref()?.sealed_base()?.digest;
-        let started = Instant::now();
-        match cache.snapshot(digest).await {
-            Ok(snapshot) => {
-                tracing::info!(
-                    event = "actor_snapshot_cache_lookup",
-                    hit = snapshot.is_some(),
-                    duration_ms = started.elapsed().as_secs_f64() * 1000.0
-                );
-                snapshot
-            }
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "node cache snapshot lookup failed");
+                tracing::warn!(error = %format!("{error:#}"), "parked database lookup failed");
                 None
             }
         }
     }
 }
 
-async fn receive_saved_database(
-    saved: Option<(String, DatabaseDownload)>,
-) -> Option<SavedDatabase> {
-    let (digest, download) = saved?;
-    let started = Instant::now();
-    match download.receive().await {
-        Ok(file) => {
-            tracing::info!(
-                event = "actor_sqlite_cache_received",
-                duration_ms = started.elapsed().as_secs_f64() * 1000.0
-            );
-            Some(SavedDatabase { digest, file })
-        }
-        Err(error) => {
-            tracing::warn!(error = %format!("{error:#}"), "node cache database download failed");
-            None
-        }
+/// Where a host renews and releases the lease its control plane claimed for it.
+#[async_trait]
+pub(crate) trait HostLeases: Send + Sync {
+    async fn renew_lease(&self, request: &HostLeaseRequest) -> Result<HostLease>;
+    async fn release_lease(&self, checkpoint: Option<SessionCheckpoint>) -> Result<()>;
+}
+
+#[async_trait]
+impl HostLeases for ControlPlaneClient {
+    async fn renew_lease(&self, request: &HostLeaseRequest) -> Result<HostLease> {
+        ControlPlaneClient::renew_lease(self, request).await
     }
+
+    async fn release_lease(&self, checkpoint: Option<SessionCheckpoint>) -> Result<()> {
+        ControlPlaneClient::release_lease(self, checkpoint).await
+    }
+}
+
+struct SlotForwarding {
+    bucket: String,
+    persistence: crate::bucket::SnapshotStoreConfig,
+    credentials: HostCredentials,
 }
 
 #[derive(Clone)]
@@ -574,21 +579,7 @@ impl CredentialsProvider for HostCredentials {
         let token = stored.as_ref().map(self.scope).ok_or_else(|| {
             google_cloud_auth::errors::CredentialsError::from_msg(false, "GCS credentials missing")
         })?;
-        let mut headers = axum::http::HeaderMap::new();
-        let mut value: axum::http::HeaderValue = format!("Bearer {}", token.access_token)
-            .parse()
-            .map_err(|_| {
-            google_cloud_auth::errors::CredentialsError::from_msg(
-                false,
-                "invalid storage credential",
-            )
-        })?;
-        value.set_sensitive(true);
-        headers.insert(axum::http::header::AUTHORIZATION, value);
-        Ok(CacheableResource::New {
-            entity_tag: EntityTag::new(),
-            data: headers,
-        })
+        crate::bucket::bearer_headers(&token.access_token)
     }
     async fn universe_domain(&self) -> Option<String> {
         Some("googleapis.com".into())

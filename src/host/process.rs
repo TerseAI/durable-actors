@@ -13,7 +13,6 @@ use tracing::{error, info};
 
 use crate::{
     actor::{ActorExecutorConnection, ActorExecutorListener},
-    bucket::RAPID_OPERATION_TIMEOUT,
     bundle::ActorRuntime,
     clock::SystemClock,
     control_plane::{ActorJwtVerifier, ActorTokenPurpose, ControlPlaneClient},
@@ -29,11 +28,9 @@ use super::{
 
 const HOST_TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const HOST_ACTOR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const NODE_CACHE_SAVE_BUDGET: Duration = Duration::from_secs(30);
-/// How long the executor waits for its host to attach. Falling back from Rapid can
-/// spend two operation timeouts before Standard starts: the failed open, then
-/// deleting the replicas that did open.
-const EXECUTOR_STARTUP_TIMEOUT: Duration = RAPID_OPERATION_TIMEOUT.saturating_mul(3);
+const PARK_BUDGET: Duration = Duration::from_secs(10);
+/// How long the executor may take to load the actor's code.
+const EXECUTOR_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,7 +68,7 @@ pub(super) async fn serve_assigned_host(
         Ok(prepared) => prepared,
         Err(error) => {
             log_startup(host_id, &timings, "failed", Some(&error));
-            super::assignment::decline(readiness);
+            super::assignment::decline_for(readiness, &error);
             return Err(error);
         }
     };
@@ -94,8 +91,10 @@ pub(super) async fn serve_assigned_host(
     let mut lease_lost = renewal.lease_lost();
     let mut status = host.status();
 
+    let data = super::data::ActorData::new(database.clone());
     let service = ActorHostHttpService::new(
         host.clone(),
+        Arc::new(data),
         config.identity.session_id.clone(),
         invocation_auth,
         sockets.clone(),
@@ -147,7 +146,7 @@ pub(super) async fn serve_assigned_host(
             let _ = lease.unregister().await;
             let _ = renewal.shutdown().await;
             if !started {
-                super::assignment::decline(readiness);
+                super::assignment::decline_for(readiness, &error);
             }
             return Err(error);
         }
@@ -157,8 +156,10 @@ pub(super) async fn serve_assigned_host(
         ready.owner_epoch,
         config.resources.clone(),
         executor_connection.executor(),
+        database.clone(),
         host.status(),
     )?;
+    let session_started = Instant::now();
     if let Some(readiness) = readiness {
         let _ = readiness.send(Ok(ready));
     }
@@ -203,7 +204,7 @@ pub(super) async fn serve_assigned_host(
             .finish(shutdown_deadline - Duration::from_secs(2))
             .await;
         if result.is_ok() {
-            database.save_to_node_cache(NODE_CACHE_SAVE_BUDGET).await;
+            database.park(PARK_BUDGET).await;
         }
         lifecycle.stop().await;
         result
@@ -214,6 +215,10 @@ pub(super) async fn serve_assigned_host(
     let renewal_result = renewal.shutdown().await;
     info!(
         event = "host_shutdown",
+        project_id = %host.actor().project_id,
+        actor_name = %host.actor().actor_name,
+        active_ms = host.status().borrow().active.millis(),
+        session_ms = session_started.elapsed().as_millis() as u64,
         duration_ms = shutdown_started.elapsed().as_secs_f64() * 1000.0,
         storage_released = unregister_result.is_ok(),
         error = unregister_result
@@ -284,7 +289,7 @@ async fn prepare_actor_host(
         match warm {
             Some(warm) => (
                 Some(warm.listener),
-                Some((warm.executor, warm.javascript)),
+                Some((warm.executor, warm.javascript, warm.secrets)),
                 Some(warm.storage),
                 warm.control_plane,
                 warm.node_cache,
@@ -322,9 +327,12 @@ async fn prepare_actor_host(
             assignment.actor.clone(),
         )
         .await?
-        .with_activation(assignment.new_actor, assignment.owner_hint.clone())
+        .with_claim(assignment.claim.clone())
         .with_node_cache(node_cache.clone()),
     );
+    if !assignment.claim.is_new() {
+        prepare_slot(storage.as_ref(), node_cache.as_ref());
+    }
     let persistence = super::persistence::ActorPersistence::new(storage.clone());
     let database = super::HostDatabase::new(
         endpoint.clone(),
@@ -354,17 +362,18 @@ async fn prepare_actor_host(
         if let Some(bundle) = &config.executor.bundle {
             storage.install_code(bundle, node_cache.as_ref()).await?;
         }
-        let result = if let Some((executor, javascript)) = warm_executor {
+        let result = if let Some((executor, javascript, secrets)) = warm_executor {
             let entrypoint = config
                 .executor
                 .entrypoint
                 .as_deref()
                 .context("missing customer entrypoint")?;
-            let connection = tokio::time::timeout(
-                Duration::from_secs(60),
-                executor.load(entrypoint, &config.executor.environment),
-            )
-            .await??;
+            let connection =
+                tokio::time::timeout(Duration::from_secs(60), executor.load(entrypoint, secrets))
+                    .await
+                    .map_err(|_| {
+                        crate::actor::CodeLoadFailed("loading took longer than 60 seconds".into())
+                    })??;
             Ok((connection, javascript))
         } else {
             connect_executor(
@@ -697,6 +706,27 @@ fn executor_command(generic: bool, socket: &str, runtime: ActorRuntime) -> Comma
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
     command
+}
+
+/// Lets the node start downloading the actor's newest base before the host takes ownership, so
+/// the download overlaps the whole activation, crash recovery included.
+fn prepare_slot(
+    storage: &super::storage::HostStorage,
+    node_cache: Option<&crate::node_cache::NodeCacheClient>,
+) {
+    use super::actor_database::ActorStorage;
+    let (Some(cache), Some(slot_storage)) = (node_cache, storage.slot_storage()) else {
+        return;
+    };
+    if cache.slot_database().is_none() {
+        return;
+    }
+    let cache = cache.clone();
+    tokio::spawn(async move {
+        if let Err(error) = cache.prepare_slot(slot_storage).await {
+            tracing::warn!(error = %format!("{error:#}"), "node slot prepare failed");
+        }
+    });
 }
 
 #[cfg(test)]

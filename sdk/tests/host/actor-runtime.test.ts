@@ -28,6 +28,10 @@ export class Counter extends Actor {
         return this.id
     }
 
+    async getCaller(): Promise<string> {
+        return this.caller === undefined ? "none" : `${this.caller.subject}:${JSON.stringify(this.caller.metadata)}`
+    }
+
     async explode(): Promise<never> {
         return this.db.transaction(async () => {
             this.count = 999
@@ -229,6 +233,45 @@ test("ephemeral caches survive resident calls and reset after atomic failure or 
         new DatabaseProxy(HostDatabase.with({ count: 2, cache: "stale" }).call)
     )
     assertReply(await restored.handle(command), expected)
+})
+
+test("only compiled public methods are callable", async () => {
+    class Guarded extends Actor {
+        async ping(): Promise<string> {
+            return this.label()
+        }
+
+        private label(): string {
+            return "pong"
+        }
+
+        private async secret(): Promise<string> {
+            return "secret"
+        }
+
+        protected async guarded(): Promise<string> {
+            return "guarded"
+        }
+    }
+    const definition = registerActorClass(Guarded, { actorName: "Guarded", fields: [], methods: ["ping"] })
+    const runtime = new ActorRuntime(definition, () => {})
+    const call = (method: string) =>
+        runtime.handle({
+            type: "invoke",
+            request_id: method,
+            actor: { ...actorIdentity, actor_name: "Guarded" },
+            method,
+            args: []
+        })
+
+    assertReply(await call("ping"), { type: "invoked", result: "pong" })
+    for (const method of ["secret", "guarded", "label"])
+        assertReply(await call(method), {
+            type: "failed",
+            code: "method_not_found",
+            message: `actor method Guarded.${method} was not found`
+        })
+    assert.equal((Guarded.get("one") as unknown as Record<string, unknown>).secret, undefined)
 })
 
 test("a result is what JSON.stringify makes of the value returned", async () => {
@@ -439,6 +482,27 @@ test("keeps a successful actor instance resident and restores it after atomic fa
             args: []
         }),
         { type: "invoked", result: "counter-1" }
+    )
+    assertReply(
+        await runtime.handle({
+            type: "invoke",
+            request_id: "request-caller",
+            actor: actorIdentity,
+            method: "getCaller",
+            args: [],
+            caller: { subject: "user-7", metadata: { role: "editor" } }
+        }),
+        { type: "invoked", result: 'user-7:{"role":"editor"}' }
+    )
+    assertReply(
+        await runtime.handle({
+            type: "invoke",
+            request_id: "request-anonymous",
+            actor: actorIdentity,
+            method: "getCaller",
+            args: []
+        }),
+        { type: "invoked", result: "none" }
     )
 
     assert.deepEqual(

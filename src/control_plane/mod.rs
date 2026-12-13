@@ -3,12 +3,13 @@ pub(crate) mod admin;
 mod alarms;
 mod auth;
 mod client;
+pub(crate) mod code_update;
 mod contract_api;
 pub(crate) mod contracts;
+mod data;
 pub(crate) use client::{HostAuthorization, LeaseFence};
 mod discovery;
 mod event_history;
-mod event_sink;
 mod event_topic;
 mod gateway;
 mod inspection;
@@ -32,15 +33,23 @@ mod organization_limits;
 mod protocol;
 mod public_api;
 mod regions;
+mod request_log;
+mod request_outcome;
 mod routes;
+mod secrets_api;
 mod service;
 pub(crate) mod session;
+mod socket_edge;
 pub(crate) mod socket_ticket;
+#[cfg(test)]
+#[path = "../../tests/support/control_plane.rs"]
+pub(crate) mod testing;
 
 use std::time::Duration;
 
 pub(crate) const SUPPORTED_CONTROL_PLANE_PAYLOAD_BYTES: usize = usize::MAX;
 pub(crate) const MAX_CONTROL_PLANE_MESSAGE_BYTES: usize = SUPPORTED_CONTROL_PLANE_PAYLOAD_BYTES;
+pub(crate) const DEFAULT_MAX_INVOKE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const CONTROL_PLANE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Marks a host reply as completed, so the control plane can pass a large one on as it arrives.
 pub(crate) const OUTCOME_HEADER: &str = "durable-actors-outcome";
@@ -55,6 +64,7 @@ pub use self::process::{
     AnalyticsBackend, ControlPlaneProcessConfig, ControlPlaneStorageConfig, serve_control_plane,
     serve_pool_manager,
 };
+pub use self::socket_edge::{SocketEdgeConfig, serve_socket_edge};
 pub(crate) use self::{
     admin::PostgresAdminRegistry,
     auth::{ActorJwtVerifier, ActorPrincipal, ActorTokenPurpose},

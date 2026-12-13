@@ -178,21 +178,68 @@ type Outgoing = { type: "balance"; balance: number }
 type Socket = ActorSocket<Metadata, Outgoing>
 ```
 
-To connect, your backend prepares a WebSocket grant for the actor, and the client opens its `websocketUrl`. A real backend checks the user's access before issuing a grant; the [chatroom example](../../examples/chat/README.md) shows a browser doing this.
+Clients connect with an actor session; see [Calling actors from a browser](#calling-actors-from-a-browser). A backend can instead hand a client a raw socket URL from `prepareWebsocket({ actorId, metadata })`; the client opens its `websocketUrl` before `connectByMs`, and that socket stays authorized until it closes.
 
-Open the connection before the grant's `connectByMs` deadline. Authorization is checked on connection; an accepted socket remains authorized until it closes, including while the actor sleeps. Reconnects require a valid grant. To revoke an existing connection, explicitly close it.
+## Calling actors from a browser
+
+A browser talks to one actor directly with a short-lived session. Your backend checks the user's access, then issues a session that covers only that actor:
 
 ```typescript
 import { actors } from "./generated/index.js"
 
-const { websocketUrl } = await actors.BankAccount.prepareWebsocket({ actorId: "demo", metadata: { userId: "ada" } })
-const socket = new WebSocket(websocketUrl)
-socket.addEventListener("message", event => {
-    const message = JSON.parse(event.data)
-    if (message.type === "state") console.log(message.state.balance)
-    else if (message.type === "state_update") console.log(message.changes.balance)
-    else console.log(message)
+const session = await actors.BankAccount.prepareSession({
+    actorId: "demo",
+    subject: "ada",
+    metadata: { role: "viewer" }
 })
+```
+
+Issuing a session needs `DURABLE_ACTORS_SECRET`. A session lasts at most five minutes. Return it to the browser, which opens one connection to the actor for both method calls and messages:
+
+```typescript
+import { actors, connectActor } from "./generated/index.js"
+
+const connection = connectActor({
+    actorName: "BankAccount",
+    actorId: "demo",
+    getSession: async () => (await fetch("/api/actor-session?account=demo")).json()
+})
+connection.addEventListener("message", event => console.log(event.data))
+const account = actors.BankAccount.get("demo", connection)
+console.log(await account.getBalance())
+```
+
+The connection is the SDK's `ActorConnection`, which follows the WebSocket API: `readyState`, `send`, `close`, and `addEventListener` for `open`, `message`, `close` and `error`. It also carries method calls. The token travels in the `Sec-WebSocket-Protocol` header, not the URL. The actor handles calls and messages in the order the browser sends them, and sees the session's `metadata` as the socket's metadata.
+
+- **Renewal.** 30 seconds before a session expires, the connection gets a new one from `getSession` and sends it on the open socket. A renewal must be for the same subject; one with different metadata closes the socket with code 4102, and the connection reconnects with it.
+- **Expiry.** A socket whose session expires without a renewal closes with code 4101, and the connection reconnects with a new session. To cut off a user, stop issuing their sessions; their access ends within one session lifetime. Throw `ActorSessionRejectedError` from `getSession` to stop reconnecting.
+- **Revocation.** `await actors.Document.revokeSessions({ actorId: "doc-42", subject: "user-7" })` closes the user's open sockets on the actor at once with code 4004, or every user's when `subject` is omitted, and the connections do not reconnect. A session already issued stays valid until it expires, so stop renewing it; mint shorter sessions for a shorter window.
+- **Drops.** The connection reconnects after a drop, except after a close code from 4000 to 4099. Calls in flight fail with `outcome_unknown` and are not resent. If you call `close()`, sent calls awaiting a reply also fail with `outcome_unknown`, and queued calls that were never sent fail with `unavailable`.
+
+To call without a socket, `createActorSessionTransport({ projectId, getSession })` sends each call over HTTPS with the same session.
+
+### Calling an actor over HTTP
+
+A session also works without the SDK, for example in a link an agent or tool follows. Give the caller the session's `controlPlaneUrl`, `projectId` and `token`, then each call is one POST:
+
+```bash
+curl -X POST "$CONTROL_PLANE_URL/v1/projects/$PROJECT_ID/actors/Document/doc-42/invoke" \
+  -H "Authorization: Bearer $SESSION_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"method": "saveHtml", "args": ["<h1>Hello</h1>"]}'
+```
+
+The reply is `{"outcome": {"type": "completed", "result": ...}}`, or an outcome such as `{"type": "failed", "code": "actor_error", "message": ...}`. `requestId` is optional and labels the call in request history; the server generates one when it is missing. Browsers can make the same call from any origin.
+
+A method reads the session's `subject` and `metadata` from `this.caller`, which is `undefined` for calls from your backend:
+
+```typescript
+@Persisted private lastReader = ""
+
+async getBalance(): Promise<number> {
+    this.lastReader = this.caller?.subject ?? "backend"
+    return this.balance
+}
 ```
 
 ## Using @Resource
@@ -248,7 +295,7 @@ export class PiAgent extends Actor<null, string, Outgoing> {
 Each actor has one alarm. Setting it again replaces the previous timestamp. When the timestamp is due, the runtime wakes the actor and runs `onAlarm`.
 
 ```typescript
-import { Actor, Persisted } from "durable-actors"
+import { Actor, type ActorAlarmInfo, Persisted } from "durable-actors"
 
 export class Reminder extends Actor {
     @Persisted private sent = false
@@ -257,11 +304,17 @@ export class Reminder extends Actor {
         this.alarm.set(Date.now() + delayMs)
     }
 
-    async onAlarm(): Promise<void> {
+    async onAlarm(alarm: ActorAlarmInfo): Promise<void> {
+        if (alarm.retryCount > 3) console.warn("reminder keeps failing")
         this.sent = true
     }
 }
 ```
+
+- `onAlarm` may run for up to 15 minutes.
+- If `onAlarm` throws or does not finish, the runtime retries it up to 6 times with exponential backoff, starting 2 seconds after the first failure. `alarm.isRetry` and `alarm.retryCount` describe the attempt. After the last retry, the alarm is cleared.
+- Setting a new alarm cancels the retries of the previous one.
+- An alarm can run more than once, for example when an attempt times out after its writes were saved. Make `onAlarm` safe to repeat.
 
 ## Activation and shutdown
 
@@ -283,7 +336,9 @@ Use `onSleep` for last-seen timestamps or flushing buffered state. Socket broadc
 
 ## Interleaving calls
 
-An actor runs one call at a time, and a call holds the actor until it finishes, including across an `await`. `@Interleave` lets other calls run while that method awaits.
+An actor runs one call at a time, in the order calls reach it. Method calls, socket events and alarms share one queue, and a call holds the actor until it finishes, including across an `await`. A socket's messages reach `onMessage` in the order the client sent them, each after the previous one finishes. Two clients updating the same state therefore never overlap, and the actor needs no locks or outbox to order their writes.
+
+`@Interleave` lets other calls run while that method awaits.
 
 Add a second actor for wire transfers to `src/actors.ts`:
 
@@ -380,6 +435,7 @@ export class Ledger extends Actor {
 ```
 
 - The runtime owns transactions and the database file, so `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ATTACH`, `DETACH`, and `VACUUM` are rejected. Use `this.db.transaction` for a nested transaction.
+- Each actor's database holds up to 10 GB. A write that would grow it further fails with `database or disk is full`, and the actor keeps running; delete rows to make room.
 - The only allowed PRAGMAs are `table_info`, `table_xinfo`, `index_info`, `index_xinfo`, `index_list`, `foreign_key_list`, `foreign_key_check`, `integrity_check`, `quick_check`, and `user_version`.
 - Names beginning with `__terse_` or `_litestream_` are reserved.
 

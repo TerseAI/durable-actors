@@ -15,6 +15,7 @@ pub(crate) mod logs;
 pub(crate) mod metrics;
 pub(crate) mod otlp;
 pub(crate) mod persistence;
+pub(crate) mod resources;
 pub(crate) mod sockets;
 use live::{InProcessFeed, LiveFeed, LiveStream};
 use persistence::{TraceQueries, sqlite::SqliteTracePersistence};
@@ -151,6 +152,16 @@ impl TraceStore {
         self.queries.logs(project_id, query).await
     }
 
+    pub(crate) async fn request_histogram(
+        &self,
+        project_id: &str,
+        query: &history::RequestHistogramQuery,
+    ) -> Result<history::RequestHistogram> {
+        validate_component("project ID", project_id, 64).context(InvalidTraceQuery)?;
+        query.validate().context(InvalidTraceQuery)?;
+        self.queries.request_histogram(project_id, query).await
+    }
+
     pub(crate) async fn log_histogram(
         &self,
         project_id: &str,
@@ -181,6 +192,16 @@ impl TraceStore {
         self.queries.queue_waits(project_id, query).await
     }
 
+    pub(crate) async fn resources(
+        &self,
+        project_id: &str,
+        query: &resources::ResourceQuery,
+    ) -> Result<resources::ResourceUsage> {
+        validate_component("project ID", project_id, 64).context(InvalidTraceQuery)?;
+        query.validate().context(InvalidTraceQuery)?;
+        self.queries.resources(project_id, query).await
+    }
+
     pub(crate) async fn websockets(
         &self,
         project_id: &str,
@@ -191,7 +212,7 @@ impl TraceStore {
         let (from_ms, to_ms) = (query.from_ms.unwrap_or(0), query.to_ms.unwrap_or(u64::MAX));
         let (records, heartbeats) = tokio::try_join!(
             self.queries
-                .socket_records(project_id, to_ms, false, sockets::SESSION_LIMIT),
+                .socket_records(project_id, to_ms, false, sockets::SESSION_LIMIT, None),
             self.queries.gateway_heartbeats(project_id),
         )?;
         let mut sessions = sockets::sessions(records, &heartbeats, SystemClock.now_ms()?);
@@ -224,11 +245,12 @@ impl TraceStore {
     pub(crate) async fn open_connections(
         &self,
         project_id: &str,
+        actor: Option<(&str, Option<&str>)>,
     ) -> Result<sockets::OpenConnections> {
         validate_component("project ID", project_id, 64).context(InvalidTraceQuery)?;
         let (records, heartbeats) = tokio::try_join!(
             self.queries
-                .socket_records(project_id, u64::MAX, true, sockets::OPEN_LIMIT),
+                .socket_records(project_id, u64::MAX, true, sockets::OPEN_LIMIT, actor),
             self.queries.gateway_heartbeats(project_id),
         )?;
         let sessions = sockets::sessions(records, &heartbeats, SystemClock.now_ms()?);

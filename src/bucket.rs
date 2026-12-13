@@ -2,26 +2,39 @@ pub(crate) mod access;
 mod file;
 mod gcs;
 mod rapid;
-pub(crate) use rapid::{RAPID_OPERATION_TIMEOUT, RapidSnapshots};
+pub(crate) use rapid::manifests::{
+    ArchiveManifests, ControlPlaneManifests, EpochListing, ManifestStore, MovingManifests,
+    PostgresManifests,
+};
+pub(crate) use rapid::{Manifest as LogManifest, RapidSnapshots};
 pub(crate) mod recovery;
 mod snapshots;
+#[cfg(test)]
+pub(crate) use rapid::base::key as base_key;
+pub(crate) use rapid::base::{
+    BaseName, SqliteBase, newest_base_of, upload_file as upload_sqlite_base,
+};
+pub use rapid::sweep::SweepConfig;
+pub(crate) use rapid::sweep::serve as serve_history_sweeper;
+pub(crate) use recovery::RestoredSqlite;
 pub use snapshots::{ArchiveBatchConfig, RapidBucket, RapidPlacement, SnapshotStoreConfig};
-pub(crate) use snapshots::{BucketSnapshots, SnapshotStore};
+pub(crate) use snapshots::{Bases, BucketSnapshots, SnapshotStore};
 mod runtime;
 
 use anyhow::Result;
 use async_trait::async_trait;
 
+pub use crate::payload::Payload;
 pub use file::FileBucket;
 pub use gcs::GcsBucket;
-pub(crate) use gcs::WarmStorage;
-pub(crate) use runtime::{ActorStateReader, CachedBase};
-pub use runtime::{LoadedActor, OwnershipHint, RuntimeStorage, RuntimeStorageReader};
+pub(crate) use gcs::{WarmStorage, bearer as bearer_headers, forwarded_token};
+pub(crate) use runtime::{CachedBase, advance};
+pub use runtime::{LoadedActor, RuntimeStorage, RuntimeStorageReader};
 
 #[derive(Clone, Debug)]
 pub struct BucketObject {
     pub generation: i64,
-    pub bytes: bytes::Bytes,
+    pub bytes: Payload,
 }
 
 #[async_trait]
@@ -32,16 +45,41 @@ pub trait Bucket: Send + Sync {
         &self,
         key: &str,
         generation: Option<i64>,
-        bytes: bytes::Bytes,
+        bytes: Payload,
     ) -> Result<bool>;
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
+    /// One page of the keys under `prefix` that end with `suffix`, after `page`, and the next
+    /// page's token, empty after the last.
+    async fn page_ending(
+        &self,
+        prefix: &str,
+        suffix: &str,
+        page: &str,
+    ) -> Result<(Vec<String>, String)> {
+        anyhow::ensure!(page.is_empty(), "this bucket lists in one page");
+        let mut keys = self.list(prefix).await?;
+        keys.retain(|key| key.ends_with(suffix));
+        Ok((keys, String::new()))
+    }
+    /// Writes the object to a new file at `path` and returns its size, or `None` when missing.
+    async fn download_to(&self, key: &str, path: &std::path::Path) -> Result<Option<u64>> {
+        let Some(object) = self.get(key).await? else {
+            return Ok(None);
+        };
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut file = std::fs::File::create_new(path)?;
+            Ok(Some(std::io::copy(&mut object.bytes.reader(), &mut file)?))
+        })
+        .await?
+    }
 }
 
 pub(crate) async fn replace(
     bucket: &dyn Bucket,
     key: &str,
     generation: Option<i64>,
-    bytes: bytes::Bytes,
+    bytes: Payload,
 ) -> Result<bool> {
     match bucket
         .compare_and_swap(key, generation, bytes.clone())

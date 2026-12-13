@@ -107,9 +107,8 @@ pub struct CreateSpareRequest {
 pub struct EnsureHostRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) initial_operation: Option<assignment::InitialOperation>,
-    pub actor_is_new: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner_hint: Option<String>,
+    pub ownership_claim: Option<String>,
     pub actor: Option<crate::actor::ActorKey>,
     pub code_snapshot: Option<String>,
     pub spare: Option<SpareHandle>,
@@ -121,6 +120,10 @@ pub struct EnsureHostRequest {
     pub host_id: HostId,
     pub session_id: String,
     pub host_token: String,
+    /// Signs `host_token` again naming a slot, for a sandbox created for this host whose pod UID
+    /// was unknown when the control plane signed it.
+    #[serde(skip)]
+    pub slot_token: Option<SlotToken>,
     pub jwt_public_keys: String,
     pub control_plane_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,8 +133,43 @@ pub struct EnsureHostRequest {
     pub image_ref: String,
     pub working_directory: String,
     pub actor_entrypoint: Option<String>,
+    /// The revision of the project's secret set: it changes when the secrets do.
     pub secret_refs: Vec<String>,
     pub host_idle_timeout_ms: u64,
+}
+
+/// Signs a host's token naming its slot, the scratch volume of its pod, which the node cache finds
+/// by pod UID.
+#[derive(Clone)]
+pub struct SlotToken(pub std::sync::Arc<SignInSlot>);
+
+pub type SignInSlot = dyn Fn(&str) -> Result<String> + Send + Sync;
+
+impl std::fmt::Debug for SlotToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SlotToken")
+    }
+}
+
+impl PartialEq for SlotToken {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// A sandbox's slot: its pod's UID, the last part of its resource ID.
+pub(crate) fn slot_of(resource_id: &str) -> Option<&str> {
+    resource_id.splitn(3, '/').nth(2)
+}
+
+/// Names a spare pool, one image at one size, as a digest short enough for a label value.
+pub(crate) fn spare_pool_id(image_ref: &str, resources: &ResourceLimits) -> Result<String> {
+    let pool = serde_json::to_vec(&(image_ref, resources))?;
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &pool);
+    Ok(hash.as_ref()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -162,6 +200,9 @@ pub struct ActorHostProvisioning {
     pub host_ready_observed_at_ms: Option<u64>,
     pub route_read_at_ms: Option<u64>,
     pub completed_at_ms: u64,
+    /// How long resolving the project's secrets took, beside the sandbox's start.
+    #[serde(default)]
+    pub secrets_ms: Option<u64>,
     #[serde(default)]
     pub command_spawned_at_ms: Option<u64>,
     #[serde(default)]
@@ -196,6 +237,18 @@ impl std::fmt::Display for HostNotReady {
 }
 
 impl std::error::Error for HostNotReady {}
+
+/// The pool stopped tracking a sandbox as claimed before its host reported ready.
+#[derive(Debug)]
+pub(crate) struct SandboxRetired;
+
+impl std::fmt::Display for SandboxRetired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("actor sandbox claim expired or was retired")
+    }
+}
+
+impl std::error::Error for SandboxRetired {}
 
 #[async_trait]
 pub trait SandboxProvider: Send + Sync {

@@ -2,6 +2,7 @@ mod actor_database;
 mod actor_host;
 mod assignment;
 mod config;
+pub(crate) mod data;
 pub(crate) mod http;
 mod lease_maintenance;
 mod lifecycle;

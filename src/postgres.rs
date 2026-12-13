@@ -2,6 +2,7 @@ use std::{str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use deadpool_postgres::{Manager, Pool, Runtime};
+use futures_util::future::join_all;
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
 use tokio_postgres::{Config, NoTls, Row, config::SslMode, types::ToSql};
@@ -30,6 +31,31 @@ impl PostgresDatabase {
             .get()
             .await
             .context("acquire PostgreSQL connection")
+    }
+
+    /// Opens every connection the pool may hold, in the background: a burst that finds the pool
+    /// empty waits for each connection to be set up.
+    pub(crate) fn warm(&self) {
+        let database = self.clone();
+        tokio::spawn(async move {
+            let failed = database.open_all().await;
+            if failed > 0 {
+                tracing::warn!(
+                    event = "postgres_pool_warm_failed",
+                    failed,
+                    "PostgreSQL pool not fully opened"
+                );
+            }
+        });
+    }
+
+    async fn open_all(&self) -> usize {
+        let size = self.pool.status().max_size;
+        join_all((0..size).map(|_| self.connection()))
+            .await
+            .iter()
+            .filter(|connection| connection.is_err())
+            .count()
     }
 
     #[cfg(test)]
@@ -89,6 +115,35 @@ impl PostgresDatabase {
         Ok(client.query_one(&statement, params).await?)
     }
 
+    /// Holds a session advisory lock named `name` until the guard drops, or `None` while another
+    /// session holds it. The lock's connection leaves the pool, so dropping it ends the session.
+    pub(crate) async fn try_advisory_lock(&self, name: &str) -> Result<Option<AdvisoryLock>> {
+        let client = deadpool_postgres::Object::take(self.connection().await?);
+        let locked: bool = client
+            .query_one(
+                "SELECT pg_try_advisory_lock(hashtext('durable-actors'), hashtext($1))",
+                &[&name],
+            )
+            .await?
+            .get(0);
+        Ok(locked.then_some(AdvisoryLock { session: client }))
+    }
+
+    pub(crate) async fn query(
+        &self,
+        query: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>> {
+        self.initialize().await?;
+        let client = self
+            .pool
+            .get()
+            .await
+            .context("acquire PostgreSQL connection")?;
+        let statement = client.prepare_cached(query).await?;
+        Ok(client.query(&statement, params).await?)
+    }
+
     pub(crate) async fn execute(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64> {
         self.initialize().await?;
         let client = self
@@ -98,6 +153,17 @@ impl PostgresDatabase {
             .context("acquire PostgreSQL connection")?;
         let statement = client.prepare_cached(query).await?;
         Ok(client.execute(&statement, params).await?)
+    }
+}
+
+pub(crate) struct AdvisoryLock {
+    session: deadpool_postgres::ClientWrapper,
+}
+
+impl AdvisoryLock {
+    /// Whether the session that held the lock ended, which released it.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.session.is_closed()
     }
 }
 

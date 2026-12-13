@@ -16,6 +16,7 @@ use tracing::warn;
 use super::local_store::{HostRecord, LocalHostStore};
 use super::{
     ActorHostHandle, EnsureHostRequest, HostTermination, SandboxProvider, TerminateHostsRequest,
+    secrets::{CustomerSecrets, SecretResolver},
 };
 use crate::{
     clock::{Clock, SystemClock},
@@ -38,7 +39,16 @@ impl LocalSandboxProvider {
         sdk_host: Option<PathBuf>,
         database: PathBuf,
         ready_timeout: Duration,
+        sqlite_slots: Option<PathBuf>,
+        secrets: Arc<dyn SecretResolver>,
     ) -> Result<Self> {
+        if let Some(slots) = &sqlite_slots {
+            // Slots a previous run left belong to hosts that no longer exist.
+            if tokio::fs::try_exists(slots).await? {
+                tokio::fs::remove_dir_all(slots).await?;
+            }
+            tokio::fs::create_dir_all(slots).await?;
+        }
         let stop = CancellationToken::new();
         Ok(Self {
             runtime: Arc::new(LocalRuntime {
@@ -47,6 +57,8 @@ impl LocalSandboxProvider {
                 sdk_host,
                 abandoned_leases,
                 ready_timeout,
+                sqlite_slots,
+                secrets,
                 store: LocalHostStore::open(database).await?,
                 tasks: TaskTracker::new(),
                 changes: watch::channel(()).0,
@@ -99,10 +111,6 @@ impl SandboxProvider for LocalSandboxProvider {
         ensure!(
             PathBuf::from(&request.working_directory) == self.runtime.project,
             "local deployments must use the current project directory"
-        );
-        ensure!(
-            request.secret_refs.is_empty(),
-            "Kubernetes secret references are unavailable in local mode"
         );
         request
             .actor
@@ -193,11 +201,15 @@ impl LocalSandboxProvider {
             .placements
             .get_owner(&record.actor.storage_key())
             .await?;
-        Ok(placement.map(|placement| placement.lease).filter(|lease| {
-            lease.id == expected.id
-                && lease.session_id == expected.session_id
-                && lease.expires_at_ms > SystemClock.now_ms().unwrap_or(u64::MAX)
-        }))
+        // The record has no route until the host's first renewal, so the host's readiness names it.
+        let owned = placement
+            .map(|placement| placement.lease)
+            .is_some_and(|lease| {
+                lease.id == expected.id
+                    && lease.session_id == expected.session_id
+                    && lease.expires_at_ms > SystemClock.now_ms().unwrap_or(u64::MAX)
+            });
+        Ok(owned.then(|| expected.clone()))
     }
 }
 
@@ -207,6 +219,9 @@ struct LocalRuntime {
     sdk_host: Option<PathBuf>,
     abandoned_leases: Option<Arc<dyn AbandonedLeases>>,
     ready_timeout: Duration,
+    /// Where each host gets its database slot, as kubelet gives each GKE spare one.
+    sqlite_slots: Option<PathBuf>,
+    secrets: Arc<dyn SecretResolver>,
     store: LocalHostStore,
     tasks: TaskTracker,
     changes: watch::Sender<()>,
@@ -257,7 +272,15 @@ impl LocalRuntime {
     async fn serve_host(&self, request: &EnsureHostRequest, token: &str) -> Result<()> {
         let retired = self.retired(token);
         tokio::pin!(retired);
-        let mut host = self.spawn_host(request)?;
+        let actor = request
+            .actor
+            .as_ref()
+            .context("local actor identity missing")?;
+        let secrets = self
+            .secrets
+            .resolve(&actor.project_id, &request.secret_refs)
+            .await?;
+        let mut host = self.spawn_host(request, secrets)?;
         let ready_timeout = self.ready_timeout;
         let result = async {
             tokio::select! {
@@ -291,9 +314,32 @@ impl LocalRuntime {
         }
     }
 
-    fn spawn_host(&self, request: &EnsureHostRequest) -> Result<LocalHost> {
+    fn spawn_host(
+        &self,
+        request: &EnsureHostRequest,
+        secrets: CustomerSecrets,
+    ) -> Result<LocalHost> {
         let directory = tempfile::Builder::new().prefix("ldo-").tempdir_in("/tmp")?;
         let mut environment = host_environment(request, &directory);
+        environment.extend(secrets.into_environment());
+        let slot = self
+            .sqlite_slots
+            .as_ref()
+            .map(|slots| slots.join(request.host_id.as_str()));
+        if let Some(slot) = &slot {
+            std::fs::create_dir_all(slot)?;
+            environment.insert(
+                "DURABLE_ACTORS_SQLITE_SLOT_DIR".into(),
+                slot.display().to_string(),
+            );
+            environment.insert(
+                "DURABLE_ACTORS_NODE_CACHE_URL".into(),
+                format!(
+                    "{}/node-cache/",
+                    request.control_plane_url.trim_end_matches('/')
+                ),
+            );
+        }
         if let Some(module) = &self.sdk_host {
             environment.insert(
                 "DURABLE_ACTORS_SDK_HOST".into(),
@@ -315,6 +361,7 @@ impl LocalRuntime {
             lifetime: child.stdin.take(),
             child,
             directory,
+            slot,
             owner_epoch: 0,
             lease: None,
         })
@@ -352,6 +399,9 @@ struct LocalHost {
     lease: Option<crate::host_leases::HostLease>,
     child: Child,
     directory: TempDir,
+    /// The host's database slot, deleted once the host exits, along with any database it never
+    /// parked.
+    slot: Option<PathBuf>,
     owner_epoch: u64,
 }
 
@@ -387,6 +437,9 @@ impl LocalHost {
         {
             let _ = self.child.kill().await;
         }
+        if let Some(slot) = &self.slot {
+            let _ = tokio::fs::remove_dir_all(slot).await;
+        }
     }
 }
 
@@ -419,12 +472,8 @@ fn host_environment(request: &EnsureHostRequest, directory: &TempDir) -> HashMap
             serde_json::to_string(actor).expect("actor identity serializable"),
         );
     }
-    environment.insert(
-        "DURABLE_ACTORS_ACTOR_IS_NEW".into(),
-        request.actor_is_new.to_string(),
-    );
-    if let Some(hint) = &request.owner_hint {
-        environment.insert("DURABLE_ACTORS_OWNER_HINT".into(), hint.clone());
+    if let Some(claim) = &request.ownership_claim {
+        environment.insert("DURABLE_ACTORS_OWNERSHIP_CLAIM".into(), claim.clone());
     }
     if let Some(endpoint) = &request.otlp_endpoint {
         environment.insert("OTEL_EXPORTER_OTLP_ENDPOINT".into(), endpoint.clone());

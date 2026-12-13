@@ -157,7 +157,7 @@ async fn commits_fields_and_sql_and_recovers_them_at_one_version() -> Result<()>
     assert_eq!(snapshots.len(), 4, "reads preserve the durable version");
     let decoded = snapshots
         .iter()
-        .map(|bytes| StateSnapshot::decode(bytes))
+        .map(StateSnapshot::decode)
         .collect::<Result<Vec<_>>>()?;
     let history = decoded
         .iter()
@@ -174,7 +174,7 @@ async fn commits_fields_and_sql_and_recovers_them_at_one_version() -> Result<()>
         endpoint,
         executor.clone(),
         Arc::new(FakeAuthority {
-            initial_state: Some((4, snapshots[3].clone().into())),
+            initial_state: Some((4, snapshots[3].clone())),
             history,
             ..Default::default()
         }),
@@ -717,6 +717,7 @@ impl ActorExecutor for ControlledExecutor {
                     request_id: invocation.request_id,
                     method: "onMessage".into(),
                     args: Default::default(),
+                    caller: None,
                 },
                 database,
             )
@@ -755,6 +756,41 @@ async fn controlled_host() -> (
         replication().await,
     );
     (Arc::new(host), receiver, release)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_keeps_the_host_from_idling_until_it_drops() -> Result<()> {
+    let (host, _started, _release) = controlled_host().await;
+    let mut status = host.status();
+    let held = host.hold();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        status.wait_for(|status| status.idle_since.is_none()),
+    )
+    .await??;
+    drop(held);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        status.wait_for(|status| status.idle_since.is_some()),
+    )
+    .await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_time_stops_when_a_busy_actor_stops() -> Result<()> {
+    let (host, _started, _release) = controlled_host().await;
+    let mut status = host.status();
+    invoke(&host, "panic").await?;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        status.wait_for(|status| status.phase == ActorPhase::Stopped),
+    )
+    .await??;
+    let stopped = status.borrow().active.millis();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(status.borrow().active.millis(), stopped);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1260,14 +1296,14 @@ async fn activation_acquires_on_host_without_preparing_a_write() -> Result<()> {
         args: Default::default(),
     };
     assert_eq!(
-        host.invoke_actor(invoke("one"), 7, HostState::Warm, 0.0)
+        host.invoke_actor(invoke("one"), None, 7, HostState::Warm, 0.0)
             .await
             .0?,
         completed(1)
     );
     host.activate().await?;
     assert_eq!(
-        host.invoke_actor(invoke("two"), 7, HostState::Warm, 0.0)
+        host.invoke_actor(invoke("two"), None, 7, HostState::Warm, 0.0)
             .await
             .0?,
         completed(2)
@@ -1361,6 +1397,7 @@ async fn activation_services_immediate_writes_during_hydration() -> Result<()> {
                     method: "read".into(),
                     args: Default::default(),
                 },
+                None,
                 7,
                 HostState::Warm,
                 0.0,
@@ -1501,6 +1538,7 @@ async fn activation_reuses_recovered_bytes_and_publishes_readiness_without_a_wri
                 method: "increment".into(),
                 args: Default::default(),
             },
+            None,
             7,
             HostState::Warm,
             0.0,
@@ -1573,46 +1611,16 @@ async fn early_database_preparation_restores_once_without_hydrating_customer_cod
     Ok(())
 }
 
-#[tokio::test]
-async fn unreadable_cached_database_falls_back_to_history() -> Result<()> {
-    let sqlite = crate::test_sqlite::snapshot(json!({"count": 41}))?;
-    let snapshot = StateSnapshot::new(3, 6, "previous".into(), sqlite, json!(41))?.encode()?;
-    let cached = tempfile::NamedTempFile::new()?;
-    std::fs::write(cached.path(), b"not a database")?;
-    let authority = Arc::new(FakeAuthority {
-        activation_state: Some(snapshot),
-        saved_database: Mutex::new(Some(cached)),
-        ..Default::default()
-    });
-    let database = HostDatabase::new(
-        HostEndpoint {
-            id: super::super::HostId::new("cached-host"),
-            route: "http://host".into(),
-        },
-        authority.clone(),
-        Arc::new(FakeStateTransport::default()),
-        replication().await,
-        None,
-    );
-    assert!(matches!(
-        database.activate().await?,
-        PreparedActivation::Hydrate { .. }
-    ));
-    assert_eq!(authority.sqlite_reads.load(Ordering::SeqCst), 1);
-    Ok(())
-}
-
 #[derive(Default)]
 struct FakeAuthority {
     persisted: Option<Arc<FakeStateTransport>>,
-    history: std::collections::HashMap<String, bytes::Bytes>,
+    history: std::collections::HashMap<String, crate::payload::Payload>,
     fenced: std::sync::atomic::AtomicBool,
     loads: AtomicUsize,
     sqlite_reads: AtomicUsize,
-    initial_state: Option<(u64, bytes::Bytes)>,
-    activation_state: Option<bytes::Bytes>,
+    initial_state: Option<(u64, crate::payload::Payload)>,
+    activation_state: Option<crate::payload::Payload>,
     preparations: Mutex<Vec<u64>>,
-    saved_database: Mutex<Option<tempfile::NamedTempFile>>,
 }
 
 #[async_trait]
@@ -1626,15 +1634,14 @@ impl ActorStorage for FakeAuthority {
     }
 
     async fn acquire_actor(&self) -> Result<ActorActivation> {
+        let state = self.activation_state.clone().map(verified).transpose()?;
         Ok(ActorActivation {
             owner_epoch: 7,
-            state_version: self
-                .activation_state
+            state_version: state
                 .as_ref()
-                .map(|bytes| StateSnapshot::decode(bytes).map(|s| s.state_version))
-                .transpose()?
-                .unwrap_or(0),
-            state: self.activation_state.clone().map(Into::into),
+                .map_or(0, |snapshot| snapshot.reference.state_version),
+            head: state.as_ref().map(|snapshot| snapshot.reference.clone()),
+            state,
         })
     }
 
@@ -1642,36 +1649,40 @@ impl ActorStorage for FakeAuthority {
         anyhow::ensure!(!self.fenced.load(Ordering::SeqCst), "host lease expired");
         Ok(())
     }
-    async fn load_actor_state(&self, _: u64) -> Result<(u64, bytes::Bytes)> {
+    async fn load_actor_state(
+        &self,
+        _: u64,
+    ) -> Result<(u64, Option<crate::storage::VerifiedSnapshot>)> {
         self.loads.fetch_add(1, Ordering::SeqCst);
         if let Some(bytes) = self
             .persisted
             .as_ref()
             .and_then(|state| state.writes.lock().unwrap().last().cloned())
         {
-            return Ok((StateSnapshot::decode(&bytes)?.state_version, bytes.into()));
+            let snapshot = verified(bytes)?;
+            return Ok((snapshot.reference.state_version, Some(snapshot)));
         }
-        Ok(self.initial_state.clone().unwrap_or_default())
+        match self.initial_state.clone() {
+            Some((version, bytes)) => Ok((version, Some(verified(bytes)?))),
+            None => Ok((0, None)),
+        }
     }
-    fn take_saved_database(&self, _digest: &str) -> Option<tempfile::NamedTempFile> {
-        self.saved_database.lock().unwrap().take()
-    }
-    async fn read_sqlite(&self, bytes: &[u8]) -> Result<crate::state_log::SqliteSnapshot> {
+    async fn read_sqlite(
+        &self,
+        snapshot: &crate::storage::VerifiedSnapshot,
+    ) -> Result<crate::bucket::RestoredSqlite> {
         self.sqlite_reads.fetch_add(1, Ordering::SeqCst);
-        let snapshot = StateSnapshot::decode(bytes)?;
-        let object = crate::storage::snapshot_object_name(
-            &counter(),
-            snapshot.state_version,
-            &format!("{:032x}", snapshot.owner_epoch),
-        )?;
-        Ok(crate::bucket::recovery::resolve(
+        let resolved = crate::bucket::recovery::resolve(
             &mut FakeHistory(&self.history),
-            &object,
-            bytes::Bytes::copy_from_slice(bytes),
+            snapshot.clone(),
             None,
         )
-        .await?
-        .sqlite)
+        .await?;
+        Ok(crate::bucket::RestoredSqlite {
+            sqlite: resolved.sqlite,
+            progress: resolved.progress,
+            base: None,
+        })
     }
     async fn prepare_state_write(
         &self,
@@ -1695,18 +1706,27 @@ impl ActorStorage for FakeAuthority {
     }
 }
 
-struct FakeHistory<'a>(&'a std::collections::HashMap<String, bytes::Bytes>);
+fn verified(bytes: crate::payload::Payload) -> Result<crate::storage::VerifiedSnapshot> {
+    let snapshot = StateSnapshot::decode(&bytes)?;
+    let object = crate::storage::snapshot_object_name(
+        &counter(),
+        snapshot.state_version,
+        &format!("{:032x}", snapshot.owner_epoch),
+    )?;
+    crate::storage::VerifiedSnapshot::named(object, bytes)
+}
+
+struct FakeHistory<'a>(&'a std::collections::HashMap<String, crate::payload::Payload>);
 
 #[async_trait]
 impl crate::bucket::recovery::SnapshotHistory for FakeHistory<'_> {
-    async fn read(&mut self, object: &str) -> Result<bytes::Bytes> {
+    async fn read(&mut self, object: &str) -> Result<crate::payload::Payload> {
         self.0
             .get(object)
             .cloned()
-            .map(Into::into)
             .ok_or_else(|| anyhow::anyhow!("missing snapshot dependency"))
     }
-    async fn checkpoint(&mut self, _: &str) -> Result<Option<bytes::Bytes>> {
+    async fn checkpoint(&mut self, _: &str) -> Result<Option<crate::payload::Payload>> {
         Ok(None)
     }
 }
@@ -1714,13 +1734,17 @@ impl crate::bucket::recovery::SnapshotHistory for FakeHistory<'_> {
 #[derive(Default)]
 struct FakeStateTransport {
     failures: AtomicUsize,
-    writes: Mutex<Vec<bytes::Bytes>>,
+    writes: Mutex<Vec<crate::payload::Payload>>,
     paused_commit: Option<(mpsc::UnboundedSender<()>, Arc<tokio::sync::Semaphore>)>,
 }
 
 #[async_trait]
 impl crate::state_transport::SnapshotWriter for FakeStateTransport {
-    async fn write_snapshot(&self, _ticket: &WritePlan, bytes: bytes::Bytes) -> Result<StateWrite> {
+    async fn write_snapshot(
+        &self,
+        _ticket: &WritePlan,
+        bytes: crate::payload::Payload,
+    ) -> Result<StateWrite> {
         if StateSnapshot::decode(&bytes)?.request_id == "first"
             && let Some((started, release)) = &self.paused_commit
         {
@@ -1754,7 +1778,7 @@ async fn cold_actors_load_the_current_head_instead_of_a_cached_route_snapshot() 
     )?
     .encode()?;
     let authority = Arc::new(FakeAuthority {
-        initial_state: Some((8, snapshot.into())),
+        initial_state: Some((8, snapshot)),
         ..Default::default()
     });
     let state = Arc::new(FakeStateTransport::default());
@@ -1806,7 +1830,7 @@ async fn read_only_results_are_withheld_if_the_lease_expires_during_execution() 
     )?
     .encode()?;
     let authority = Arc::new(FakeAuthority {
-        initial_state: Some((8, snapshot.into())),
+        initial_state: Some((8, snapshot)),
         ..Default::default()
     });
     let state = Arc::new(FakeStateTransport::default());
@@ -1961,7 +1985,7 @@ async fn resident_actor_uses_immutable_snapshots_and_replays_the_last_request() 
         .lock()
         .unwrap()
         .iter()
-        .map(|bytes| StateSnapshot::decode(bytes))
+        .map(StateSnapshot::decode)
         .collect::<Result<Vec<_>>>()?;
     assert_eq!(snapshots[0].state_version, 1);
     assert_eq!(snapshots[1].state_version, 2);
@@ -2298,7 +2322,7 @@ async fn immediate_writes_wait_for_durability_and_share_atomic_versions() -> Res
         .lock()
         .unwrap()
         .iter()
-        .map(|bytes| StateSnapshot::decode(bytes))
+        .map(StateSnapshot::decode)
         .collect::<Result<Vec<_>>>()?;
     assert_eq!(
         snapshots
@@ -2387,13 +2411,63 @@ async fn sql_transactions_publish_once_on_commit_and_never_on_rollback() -> Resu
         .lock()
         .unwrap()
         .iter()
-        .map(|bytes| StateSnapshot::decode(bytes))
+        .map(StateSnapshot::decode)
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .filter(|snapshot| snapshot.completion.is_none())
         .count();
     assert_eq!(immediate, 1, "only the committed transaction publishes");
     assert_eq!(invoke(&host, "read").await?, completed(2));
+    Ok(())
+}
+
+struct ReadThenWriteTransactions;
+#[async_trait]
+impl ActorExecutor for ReadThenWriteTransactions {
+    fn supports(&self, _: &str) -> bool {
+        true
+    }
+    async fn invoke(
+        &self,
+        _: ActorMethodInvocation,
+        database: Arc<dyn ActorDatabase>,
+    ) -> Result<ActorMethodOutcome> {
+        exec(&*database, "CREATE TABLE entries(value TEXT)").await?;
+        exec(&*database, "INSERT INTO entries VALUES ('first')").await?;
+        // Read-then-write transactions keep running while the insert's pages wait in the WAL.
+        let (until, mut transactions) = (Instant::now() + Duration::from_millis(2500), 0);
+        while Instant::now() < until {
+            exec(&*database, "BEGIN").await?;
+            exec(&*database, "SELECT count(*) FROM entries").await?;
+            exec(&*database, "DELETE FROM entries").await?;
+            exec(&*database, "ROLLBACK").await?;
+            transactions += 1;
+        }
+        Ok(ActorMethodOutcome::Completed {
+            result: json!(transactions).into(),
+            effects: vec![],
+        })
+    }
+}
+
+#[tokio::test]
+async fn transactions_that_read_then_write_never_meet_a_checkpoint() -> Result<()> {
+    let host = create_host(
+        HostEndpoint {
+            id: super::super::HostId::new("host-1"),
+            route: "http://host.invalid/".into(),
+        },
+        Arc::new(ReadThenWriteTransactions),
+        Arc::new(FakeAuthority::default()),
+        Arc::new(FakeStateTransport::default()),
+        Arc::new(EmptySocketPublisher),
+        replication().await,
+    );
+    let result = invoke(&host, "transactions").await?;
+    assert!(
+        matches!(result, ActorExecutionResult::Completed { .. }),
+        "{result:?}"
+    );
     Ok(())
 }
 
@@ -2503,7 +2577,7 @@ async fn delayed_interleaved_completion_cannot_rewind_an_immediate_write() -> Re
         .lock()
         .unwrap()
         .iter()
-        .map(|bytes| StateSnapshot::decode(bytes))
+        .map(StateSnapshot::decode)
         .collect::<Result<Vec<_>>>()?;
     assert_eq!(snapshots.len(), 2);
     assert_eq!(snapshots[0].request_id, "newer");
@@ -2585,7 +2659,7 @@ async fn background_database_writes_outlive_invocations() -> Result<()> {
         .lock()
         .unwrap()
         .iter()
-        .map(|bytes| StateSnapshot::decode(bytes))
+        .map(StateSnapshot::decode)
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .filter(|snapshot| snapshot.request_id == "background")
@@ -2646,6 +2720,7 @@ async fn background_database_follows_the_owner_epoch_across_activations() -> Res
                 method: method.into(),
                 args: Default::default(),
             },
+            None,
             owner_epoch,
             HostState::Warm,
             0.0,
@@ -2684,6 +2759,7 @@ async fn invoke(host: &ActorHost, request_id: &str) -> Result<ActorExecutionResu
             method: "increment".into(),
             args: Default::default(),
         },
+        None,
         1,
         HostState::Warm,
         0.0,

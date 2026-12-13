@@ -2,7 +2,9 @@ import { actorClient } from "../client/client.js"
 import { ActorDefinitionError } from "../errors.js"
 import type { JsonObject, JsonValue } from "../json.js"
 
-import type { ActorAlarm } from "./alarm.js"
+import type { ActorAlarm, ActorAlarmInfo } from "./alarm.js"
+import type { ActorCaller } from "./caller.js"
+import { currentActorCaller } from "./caller.js"
 import type { ActorContext } from "./context.js"
 import { RuntimeActorContext } from "./context.js"
 import type { ActorDatabase } from "./database.js"
@@ -32,8 +34,11 @@ interface Actor<Metadata = JsonValue, Incoming = JsonValue, Outgoing = Incoming,
         reason: string,
         wasClean: boolean
     ): Promise<void>
-    /** Runs when the actor's scheduled alarm becomes due. The alarm is cleared afterward unless this callback sets a new one. */
-    onAlarm?(): Promise<void>
+    /**
+     * Runs when the actor's scheduled alarm becomes due. The alarm is cleared afterward unless this callback sets a new one.
+     * A throwing callback is retried up to 6 times with exponential backoff, starting 2 seconds after the first failure.
+     */
+    onAlarm?(alarm: ActorAlarmInfo): Promise<void>
     /** Runs during graceful eviction or worker shutdown before the instance is discarded. */
     onSleep?(): Promise<void>
 }
@@ -87,6 +92,13 @@ abstract class Actor<Metadata = JsonValue, Incoming = JsonValue, Outgoing = Inco
     }
 
     /**
+     * Who the running method was called for, when the call came with a scoped actor session; otherwise `undefined`.
+     */
+    protected get caller(): ActorCaller | undefined {
+        return currentActorCaller()
+    }
+
+    /**
      * Lists connections during an actor call. Includes a joining socket; excludes a disconnected one.
      */
     protected getConnections(tag?: Tag): Promise<readonly ActorSocket<Metadata, Outgoing, Tag>[]> {
@@ -123,7 +135,7 @@ function registerActorClass<Instance extends AnyActor>(
         return existing
     }
 
-    const definition = { ...describeActorClass(actorClass), state }
+    const definition = { ...describeActorClass(actorClass, state.methods), state }
     actorDefinitions.set(actorName, definition)
     return definition
 }
@@ -142,7 +154,8 @@ function getActorReference<TActorClass extends ActorClass>(
 
 function referenceClass(actorClass: ActorClass): ActorReferenceClass {
     if (Object.hasOwn(actorClass, referenceClassKey)) return Reflect.get(actorClass, referenceClassKey)
-    const definition = describeActorClass(actorClass)
+    const registered = actorDefinitions.get(actorClass.name)
+    const definition = registered?.actorClass === actorClass ? registered : describeActorClass(actorClass)
 
     class ActorReference extends Actor {
         constructor(actorId: string) {
@@ -196,23 +209,24 @@ function actorIdOf(instance: object): string {
     return context.actorId
 }
 
-function describeActorClass(actorClass: ActorClass): ActorClassDescription {
+function describeActorClass(actorClass: ActorClass, rpcMethods?: readonly string[]): ActorClassDescription {
     const actorName = actorClassName(actorClass)
     validateActorClass(actorClass, actorName)
     return {
         actorName: validateActorComponent("actor name", actorName),
         actorClass,
         schemas: actorClass.schemas ?? {},
-        methods: new Set(discoverMethods(actorClass, actorName))
+        methods: new Set(discoverMethods(actorClass, actorName, rpcMethods))
     }
 }
 
-function discoverMethods(actorClass: ActorClass, actorName: string): string[] {
+function discoverMethods(actorClass: ActorClass, actorName: string, rpcMethods?: readonly string[]): string[] {
     if (Object.getOwnPropertySymbols(actorClass.prototype).length > 0)
         throw new ActorDefinitionError(`actor class ${actorName} cannot define symbol methods`)
 
     return Object.entries(Object.getOwnPropertyDescriptors(actorClass.prototype)).flatMap(([name, descriptor]) => {
         if (name === "constructor") return []
+        if (rpcMethods !== undefined && !rpcMethods.includes(name) && !lifecycleMethods.has(name)) return []
         if (descriptor.get !== undefined || descriptor.set !== undefined)
             throw new ActorDefinitionError(`actor class ${actorName} cannot define accessor ${name}`)
         if (typeof descriptor.value !== "function") return []
@@ -224,15 +238,16 @@ function discoverMethods(actorClass: ActorClass, actorName: string): string[] {
             throw new ActorDefinitionError(
                 `actor method ${actorName}.${name} must be async. For a sync helper, use a \`#private\` method or a module-level function.`
             )
-        if (zeroArgLifecycle.has(name) && descriptor.value.length !== 0)
+        if (name === "onSleep" && descriptor.value.length !== 0)
             throw new ActorDefinitionError(`actor lifecycle hook ${actorName}.${name} must take no arguments`)
+        if (name === "onAlarm" && descriptor.value.length > 1)
+            throw new ActorDefinitionError(`actor lifecycle hook ${actorName}.onAlarm takes at most one argument`)
         if (lifecycleMethods.has(name)) return []
         return [name]
     })
 }
 
-const zeroArgLifecycle = new Set(["onAlarm", "onSleep"])
-const lifecycleMethods = new Set(["onConnect", "onMessage", "onDisconnect", ...zeroArgLifecycle])
+const lifecycleMethods = new Set(["onConnect", "onMessage", "onDisconnect", "onAlarm", "onSleep"])
 
 function validateActorClass(actorClass: ActorClass, actorName: string): void {
     if (Object.getPrototypeOf(actorClass.prototype) !== Actor.prototype)

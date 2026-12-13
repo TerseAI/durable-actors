@@ -47,10 +47,6 @@ impl LocalBuilds {
             Path::new(&source.working_directory) == self.project,
             "local deployments must use the current project directory"
         );
-        ensure!(
-            source.secret_refs.is_empty(),
-            "Kubernetes secret references are unavailable in local mode"
-        );
         let root = self.directory.join(&source.project_id);
         tokio::fs::create_dir_all(&root).await?;
         let directory = tempfile::Builder::new().prefix("build-").tempdir_in(root)?;

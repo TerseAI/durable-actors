@@ -1,15 +1,9 @@
 import { type ReactNode, createContext, useContext } from "react"
 
-import { useActors } from "../hooks/useActors.js"
 import { useEventStream } from "../hooks/useLiveView.js"
 import { useNow } from "../hooks/useNow.js"
-import { useRequests } from "../hooks/useRequests.js"
-import { useWebSockets } from "../hooks/useWebSockets.js"
-import { currentInventory } from "../lib/views/actors.js"
-import { currentSessions } from "../lib/views/sockets.js"
-import type { ActorInventory } from "../types/Actors.js"
-import type { RequestTrace } from "../types/Requests.js"
-import type { SocketSession } from "../types/Sockets.js"
+import { useRequestHistogram } from "../hooks/useRequests.js"
+import type { RequestHistogram } from "../types/Requests.js"
 
 import { useTimeWindow } from "./TimeRangeContext.js"
 import type { EventBus } from "./events.js"
@@ -23,34 +17,29 @@ const projectEvents = new URLSearchParams({ signals: "requests,platform" })
 type DataContextType = {
     baseUrl: string
     events: EventBus | null
-    actorTypes: ActorInventory | null
-    isError: boolean
-    requests: RequestTrace[] | null
+    requestHistogram: RequestHistogram | undefined
     isRequestsError: boolean
-    sessions: SocketSession[] | null
-    isSocketsError: boolean
+    /** The time current statuses are worked out at: the clock while live, held while paused. */
+    nowMs: number
 }
 
 const DataContext = createContext<DataContextType | undefined>(undefined)
 
 export const DataProvider = ({ baseUrl = defaultBaseUrl, children }: { baseUrl?: string; children: ReactNode }) => {
-    const events = useEventStream(baseUrl, projectEvents)
-    const now = useNow(statusTickMs)
-    const { inventory, isError } = useActors(baseUrl, events)
-    const { requests, isError: isRequestsError } = useRequests(baseUrl, useTimeWindow(), events)
-    const { sessions, isError: isSocketsError } = useWebSockets(baseUrl, events)
+    const timeWindow = useTimeWindow()
+    // Pausing closes the stream, so every view keeps what it showed until live updates resume.
+    const events = useEventStream(baseUrl, timeWindow.live ? projectEvents : null)
+    const now = useNow(timeWindow.live ? statusTickMs : null)
+    const { histogram: requestHistogram, isError: isRequestsError } = useRequestHistogram(baseUrl, timeWindow, {}, events)
 
     return (
         <DataContext.Provider
             value={{
                 baseUrl,
                 events,
-                actorTypes: inventory && currentInventory(inventory, now),
-                isError,
-                requests,
+                requestHistogram,
                 isRequestsError,
-                sessions: sessions && currentSessions(sessions, inventory?.gateways ?? {}, now),
-                isSocketsError
+                nowMs: now
             }}
         >
             {children}

@@ -17,6 +17,7 @@ use super::{
     admin::{AdminService, HostLaunchSpec},
     contracts::PublicActorContract,
     service::{ControlPlaneService, TargetResolutionTimings},
+    socket_gateway::{EdgeSocketEvent, SocketEventReply},
 };
 
 #[derive(Clone)]
@@ -28,12 +29,18 @@ pub(super) struct PublicApiState {
 
 pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> Router {
     let contracts = super::contract_api::router(admin.clone());
+    let hosts = invocations.host_client();
+    let state = PublicApiState {
+        invocations: invocations.clone(),
+        admin,
+        hosts,
+    };
     let gateway = invocations
         .gateway
         .clone()
-        .map(|gateway| gateway.router(invocations.clone()))
+        .map(|gateway| gateway.router(std::sync::Arc::new(state.clone())))
         .unwrap_or_default();
-    let hosts = invocations.host_client();
+    let invoke_limit = DefaultBodyLimit::max(invocations.max_invoke_bytes);
     Router::new()
         .route("/openapi.yaml", get(openapi))
         .route("/healthz", get(health))
@@ -43,6 +50,10 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
         )
         .route("/v1/projects/{project_id}/sessions", post(issue_session))
         .route(
+            "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/revoke-sessions",
+            post(revoke_sessions),
+        )
+        .route(
             "/v1/projects/{project_id}/deployment",
             put(register_deployment)
                 .get(get_deployment)
@@ -50,7 +61,7 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
         )
         .route(
             "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/invoke",
-            post(super::invocation::invoke),
+            post(super::invocation::invoke).layer((invoke_limit, browser_cors())),
         )
         .route(
             "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/socket-effects",
@@ -58,20 +69,30 @@ pub(super) fn router(invocations: ControlPlaneService, admin: AdminService) -> R
         )
         .route(
             "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/find-actor",
-            post(find_actor),
+            post(find_actor).layer(browser_cors()),
         )
         .route(
             "/v1/projects/{project_id}/actors/{actor_name}/{actor_id}/find-websocket",
             post(find_websocket),
         )
+        .route("/internal/socket-events", post(edge_socket_event))
         .layer(DefaultBodyLimit::max(MAX_CONTROL_PLANE_MESSAGE_BYTES))
-        .with_state(PublicApiState {
-            invocations,
-            admin,
-            hosts,
-        })
+        .with_state(state)
         .merge(contracts)
         .merge(gateway)
+}
+
+/// Lets browsers call actors with a session token. Credentials travel in the authorization header, never cookies.
+fn browser_cors() -> tower_http::cors::CorsLayer {
+    tower_http::cors::CorsLayer::new()
+        .allow_origin(tower_http::cors::Any)
+        .allow_methods([axum::http::Method::POST])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static("x-request-id"),
+        ])
+        .max_age(std::time::Duration::from_secs(600))
 }
 
 async fn health(State(state): State<PublicApiState>) -> (StatusCode, &'static str) {
@@ -145,7 +166,16 @@ async fn issue_session(
     let Json(request) = request.map_err(ApiError::json)?;
     let issued = state
         .admin
-        .issue_session(project.clone(), request.subject, request.expires_at_ms)
+        .issue_session(
+            project.clone(),
+            request.subject,
+            request.expires_at_ms,
+            super::session::SessionScope {
+                actor_name: request.actor_name,
+                actor_id: request.actor_id,
+                metadata: request.metadata,
+            },
+        )
         .map_err(ApiError::bad_request)?;
     if state
         .admin
@@ -162,7 +192,11 @@ async fn issue_session(
     }
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({"token":issued.token, "expiresAtMs":issued.expires_at_ms})),
+        Json(serde_json::json!({
+            "token": issued.token,
+            "expiresAtMs": issued.expires_at_ms,
+            "controlPlaneUrl": state.invocations.gateway.as_ref().map(|gateway| &gateway.origin),
+        })),
     )
         .into_response())
 }
@@ -172,6 +206,38 @@ async fn issue_session(
 struct IssueSessionRequest {
     subject: String,
     expires_at_ms: i64,
+    actor_name: Option<String>,
+    actor_id: Option<String>,
+    metadata: Option<serde_json::Value>,
+}
+
+async fn revoke_sessions(
+    State(state): State<PublicApiState>,
+    Path(path): Path<ActorPath>,
+    headers: HeaderMap,
+    request: Result<Json<RevokeSessionsRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    authorized_admin(&state.admin, &headers)?;
+    let actor = path.into_actor();
+    actor.validate().map_err(ApiError::bad_request)?;
+    let Json(RevokeSessionsRequest { subject }) = request.map_err(ApiError::json)?;
+    if subject.as_deref() == Some("") {
+        return Err(ApiError::bad_request("subject must not be empty"));
+    }
+    let revoked_before_ms = state
+        .invocations
+        .revoke_sessions(&actor, subject.as_deref())
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(
+        serde_json::json!({ "revokedBeforeMs": revoked_before_ms }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeSessionsRequest {
+    subject: Option<String>,
 }
 
 async fn find_websocket(
@@ -186,13 +252,18 @@ async fn find_websocket(
         .invocations
         .validate_home_region(request.home_region.as_deref())
         .map_err(ApiError::assignment)?;
+    let actor = path.into_actor();
+    let home_region = state
+        .invocations
+        .served_home_region(&actor, request.home_region.as_deref())
+        .await
+        .map_err(ApiError::internal)?;
     let grant = super::socket_ticket::SocketGrant {
-        actor: path.into_actor(),
-        region: request
-            .home_region
+        actor,
+        region: home_region
             .clone()
             .unwrap_or_else(|| state.invocations.default_region().into()),
-        home_region: request.home_region.clone(),
+        home_region,
         metadata: request.metadata,
     };
     grant.validate().map_err(ApiError::bad_request)?;
@@ -205,6 +276,44 @@ async fn find_websocket(
         .issue_socket(grant, &gateway.origin)
         .map_err(ApiError::internal)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(issued)).into_response())
+}
+
+/// Runs a socket event that a socket edge received, as a gateway runs its own.
+async fn edge_socket_event(
+    State(state): State<PublicApiState>,
+    headers: HeaderMap,
+    request: Result<Json<EdgeSocketEvent>, JsonRejection>,
+) -> Result<Json<SocketEventReply>, ApiError> {
+    authorized_admin(&state.admin, &headers)?;
+    let Json(EdgeSocketEvent {
+        home_region,
+        invocation,
+    }) = request.map_err(ApiError::json)?;
+    invocation.actor.validate().map_err(ApiError::bad_request)?;
+    state
+        .invocations
+        .validate_home_region(home_region.as_deref())
+        .map_err(ApiError::assignment)?;
+    let gateway =
+        state.invocations.gateway.as_ref().ok_or_else(|| {
+            ApiError::internal(anyhow::anyhow!("socket gateway is not configured"))
+        })?;
+    let (actor, event) = (invocation.actor.clone(), invocation.event.clone());
+    let dispatched = gateway
+        .connections
+        .dispatch(&state.invocations, home_region.as_deref(), invocation)
+        .await;
+    Ok(Json(match dispatched {
+        Ok(effects) => {
+            state
+                .invocations
+                .log_committed_socket_message(&actor, &event);
+            SocketEventReply::Completed { effects }
+        }
+        Err(error) => SocketEventReply::Failed {
+            message: format!("{error:#}"),
+        },
+    }))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -330,7 +439,7 @@ async fn register_deployment(
     };
     let changed = state
         .invocations
-        .deploy_source(&state.admin, &spec, contract.as_ref())
+        .deploy_source(&state.admin, &spec, contract.as_ref(), request.code_update)
         .await
         .map_err(|error| {
             if error.is::<super::access::AccessDisabled>() {
@@ -411,12 +520,8 @@ pub(super) async fn resolve_actor_target(
                                 ApiError::new(StatusCode::NOT_FOUND, "not_found", "actor not found")
                             })?,
                         )
-                        .map_err(|_| {
-                            ApiError::new(
-                                StatusCode::FORBIDDEN,
-                                "forbidden",
-                                "actor has no published RPC methods",
-                            )
+                        .map_err(|error| {
+                            ApiError::new(StatusCode::FORBIDDEN, "forbidden", error.to_string())
                         })?,
                 )
             }
@@ -536,6 +641,11 @@ pub(super) async fn require_admin(
     Ok(next.run(request).await)
 }
 
+/// Requires the admin secret on every route of `router`.
+pub(super) fn admin_only(router: Router, admin: AdminService) -> Router {
+    router.route_layer(axum::middleware::from_fn_with_state(admin, require_admin))
+}
+
 pub(super) fn authorized_admin(admin: &AdminService, headers: &HeaderMap) -> Result<(), ApiError> {
     let authorization = headers
         .get(header::AUTHORIZATION)
@@ -572,6 +682,8 @@ struct RegisterDeploymentRequest {
     local_source: Option<super::admin::LocalSource>,
     #[serde(default)]
     secret_refs: Vec<String>,
+    #[serde(default)]
+    code_update: super::code_update::CodeUpdate,
 }
 
 #[derive(Serialize)]
@@ -597,6 +709,7 @@ pub(super) struct ApiError {
     status: StatusCode,
     code: String,
     message: String,
+    details: Option<Value>,
     retry_after_seconds: Option<u64>,
 }
 
@@ -627,6 +740,25 @@ impl ApiError {
                 StatusCode::BAD_GATEWAY,
                 "outcome_unknown",
                 error.to_string(),
+            )
+        } else if let Some(failed) = error.downcast_ref::<super::service::ActorStartFailed>() {
+            let mut response = Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                failed.to_string(),
+            );
+            response.details = failed
+                .0
+                .as_ref()
+                .and_then(|decline| serde_json::to_value(decline).ok());
+            response
+        } else if let Some(unavailable) =
+            error.downcast_ref::<crate::sandbox::secrets::SecretsUnavailable>()
+        {
+            Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "secrets_unavailable",
+                unavailable.to_string(),
             )
         } else if error.is::<super::access::AccessDisabled>() {
             Self::access(error)
@@ -687,7 +819,12 @@ impl ApiError {
     }
 
     pub(super) fn into_outcome(self) -> Value {
-        serde_json::json!({"type": "failed", "code": self.code, "message": self.message})
+        let mut outcome =
+            serde_json::json!({"type": "failed", "code": self.code, "message": self.message});
+        if let Some(details) = self.details {
+            outcome["details"] = details;
+        }
+        outcome
     }
 
     pub(super) fn new(
@@ -699,6 +836,7 @@ impl ApiError {
             status,
             code: code.into(),
             message: message.into(),
+            details: None,
             retry_after_seconds: None,
         }
     }
@@ -706,16 +844,22 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let failure = super::request_outcome::Failure {
+            code: self.code.clone(),
+            message: Some(self.message.clone()),
+        };
         let mut response = (
             self.status,
             Json(ErrorDocument {
                 error: ErrorBody {
                     code: self.code,
                     message: self.message,
+                    details: self.details,
                 },
             }),
         )
             .into_response();
+        response.extensions_mut().insert(failure);
         if self.status == StatusCode::TOO_MANY_REQUESTS {
             response
                 .headers_mut()
@@ -740,4 +884,6 @@ struct ErrorDocument {
 struct ErrorBody {
     code: String,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<Value>,
 }

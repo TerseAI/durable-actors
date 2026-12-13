@@ -28,7 +28,10 @@ Configuration uses environment variables. Precedence is to use exported variable
 | `DURABLE_ACTORS_ENTRYPOINT` | Auto-detected | Actor source file, relative to the project. Discovers `actors.ts` or `actors.py` in `src/` or the project root; multiple matches require an explicit setting. |
 | `DURABLE_ACTORS_PORT`       | `7100`                             | Listening port; `0` selects a free port. `--port` overrides it for one run.                                           |
 | `DURABLE_ACTORS_DATA_DIR`   | `<project>/.durable-actors`        | Persistent local state directory.                                                                                     |
+| `DURABLE_ACTORS_LISTEN_ADDRESS` | `127.0.0.1` | Listening IP address. Any address beyond loopback, such as `0.0.0.0` in a container, requires `DURABLE_ACTORS_SECRET`. |
+| `DURABLE_ACTORS_PUBLIC_URL` | The listening origin | Origin clients reach the server at, used in WebSocket and export URLs. |
 | `DURABLE_ACTORS_STORAGE`    | `local`                            | `local` for file storage or `gcs` for a GCS bucket. GCS also requires `DURABLE_ACTORS_BUCKET` and Google credentials. |
+| `DURABLE_ACTORS_POSTGRES_URL` | Unset | PostgreSQL URL for actor ownership and alarms, which otherwise live in the storage and a local file. The user needs migration privileges. Point one server at each database. |
 | `DURABLE_ACTORS_LOCAL_HOST_BINARY` | The runtime | Executable run for each actor host; it must not exit before the host does. |
 | `DURABLE_ACTORS_LOCAL_HOST_READY_TIMEOUT_MS` | `30000` | Time a new actor host has to become ready. |
 | `DURABLE_ACTORS_LOCAL_HOST_LEASE_MS` | Unset | Actor host lease, which may exceed 60000 ms for debugging. Leases of exited hosts are then released. |
@@ -39,12 +42,26 @@ Configuration uses environment variables. Precedence is to use exported variable
 | --------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `DURABLE_ACTORS_SOCKET_MAX_CONNECTIONS` | `32768` | Per-actor connection limit on each process; 1–32,768, including pending connect handlers. Actual capacity depends on workload and gateway resources. |
 
+### Socket edges
+
+A process with `DURABLE_ACTORS_PROCESS_ROLE=socket_edge` serves `/v1/socket` and `/healthz` and nothing else. It holds each browser connection with its ID, tags and the actor's automatic response, and sends every socket event to `POST /internal/socket-events` on the control plane, which runs it on the actor's host as a gateway would. The edge reads no database or bucket, so control-plane releases leave its sockets open; it restarts only when its own image or settings change. Its contracts with the control plane are the socket ticket, the socket-events request, and the Redis socket bus messages. Run control planes with `DURABLE_ACTORS_GATEWAY_ACCEPT_CONNECTIONS=false` and route `/v1/socket` to the edges.
+
+| Variable | Description |
+| --- | --- |
+| `DURABLE_ACTORS_CONTROL_PLANE_URL` | Required. Control-plane Service origin that receives socket events. |
+| `DURABLE_ACTORS_REDIS_URL` | Required. The same Redis as the control plane, which publishes the actor's socket effects there. `DURABLE_ACTORS_REDIS_CA_CERT` applies as for the control plane. |
+| `DURABLE_ACTORS_JWT_SIGNING_KEY` | Required. The control plane's signing key, used only to verify socket tickets. `DURABLE_ACTORS_JWT_KEY_ID`, `DURABLE_ACTORS_JWT_ISSUER` and `DURABLE_ACTORS_AUTHORITY_JWT_AUDIENCE` must match the control plane. |
+| `DURABLE_ACTORS_SECRET` | The control plane's admin key, sent with each socket event. |
+| `DURABLE_ACTORS_CONTROL_PLANE_BIND` | Listen address, `127.0.0.1:7100` by default. |
+
+`DURABLE_ACTORS_SOCKET_MAX_CONNECTIONS` and the `DURABLE_ACTORS_PLATFORM_TELEMETRY_*` variables apply as for the control plane. A socket event that no control plane accepts is retried for 30 seconds; one whose outcome is unknown is not replayed.
+
 ## Capacity and placement
 
 | Variable                                | Default | Description                                                                                                                                                                                                                                                                                 |
 | --------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `DURABLE_ACTORS_HOST_IDLE_TIMEOUT_MS`   | `10000` | Actor idle time before eviction; 1–86400000 ms. Applies locally too. Method calls and WebSocket handlers reset the timer; running handlers defer eviction. Open WebSockets remain at the gateway and do not keep the sandbox alive. Automatic gateway replies do not reset actor idle time. |
-| `DURABLE_ACTORS_HOST_STARTUP_MS`        | `30000` | Executor startup timeout in milliseconds. Actor hosts set it to three times the Rapid operation timeout.                                                                                                                                                                                    |
+| `DURABLE_ACTORS_HOST_STARTUP_MS`        | `30000` | How long the executor may take to load the actor's code, in milliseconds.                                                                                                                                                                                                                   |
 | `DURABLE_ACTORS_SPARE_IDLE` | `64` | Ready actor sandboxes of the default actor size per image and configured compute region; must not exceed the fleet budget. Zero creates hosts on demand. Control-plane replicas must share pool settings. Customer secrets are installed at assignment. |
 | `DURABLE_ACTORS_SPARE_TIERS` | Unset | Spare sizes as a JSON list, replacing `DURABLE_ACTORS_SPARE_IDLE`: `[{"cpuMillis":250,"cpuLimitMillis":null,"memoryMiB":256,"memoryLimitMiB":256,"warm":2},{"cpuMillis":250,"cpuLimitMillis":null,"memoryMiB":512,"memoryLimitMiB":512,"warm":1}]`. Each tier keeps `warm` ready sandboxes per image and region. Every field is required; a `null` `cpuLimitMillis` leaves CPU uncapped. An actor starts on a spare only when its requests and limits equal a tier, counting the limits it inherits from the default actor size; other sizes start a new sandbox. Tiers must differ, and their `warm` counts together must not exceed the fleet budget. |
 | `DURABLE_ACTORS_SPARE_FLEET_MAX` | `256` | Maximum unassigned spares across pools and tiers. Active actors do not count against this budget. |
@@ -95,16 +112,15 @@ ON CONFLICT (organization_id) DO UPDATE SET
 
 Every deployment must have a valid `organization_id`; local development uses `local`. Upgrading to this schema copies each project override to its organization, keeping the highest value per setting, and drops `durable_actors_project_limits`. Startup fails without changes, listing the affected projects, while any deployment lacks a valid organization or any project override lacks a deployment. Redeploy those projects with `organizationId` before upgrading; a redeploy replaces their hosts, so none keep credentials without an organization.
 
-## Authentication and callbacks
+## Authentication
 
-| Variable                                | Default                        | Description                                                                                                                                    |
-| --------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DURABLE_ACTORS_JWT_KEY_ID`             | `primary`                      | Signing key identifier.                                                                                                                        |
-| `DURABLE_ACTORS_JWT_ISSUER`             | `durable-actors-control-plane` | Token issuer. Changing it invalidates tokens that running hosts and sessions hold.                                                             |
-| `DURABLE_ACTORS_AUTHORITY_JWT_AUDIENCE` | `durable-actors-authority`     | Server authentication audience.                                                                                                                |
-| `DURABLE_ACTORS_INVOKE_JWT_AUDIENCE`    | `durable-actors-invoke`        | Actor-call audience.                                                                                                                           |
-| `DURABLE_ACTORS_JWT_MAX_TTL_SECONDS`    | `86400`                        | Positive maximum credential lifetime in seconds.                                                                                               |
-| `DURABLE_ACTORS_SOCKET_EVENT_URL`       | Disabled                       | Incoming-message callback URL. Callbacks send the shared secret when configured and omit authorization otherwise; see [OpenAPI](openapi.yaml). |
+| Variable                                | Default                        | Description                                                                        |
+| --------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------- |
+| `DURABLE_ACTORS_JWT_KEY_ID`             | `primary`                      | Signing key identifier.                                                            |
+| `DURABLE_ACTORS_JWT_ISSUER`             | `durable-actors-control-plane` | Token issuer. Changing it invalidates tokens that running hosts and sessions hold. |
+| `DURABLE_ACTORS_AUTHORITY_JWT_AUDIENCE` | `durable-actors-authority`     | Server authentication audience.                                                    |
+| `DURABLE_ACTORS_INVOKE_JWT_AUDIENCE`    | `durable-actors-invoke`        | Actor-call audience.                                                               |
+| `DURABLE_ACTORS_JWT_MAX_TTL_SECONDS`    | `86400`                        | Positive maximum credential lifetime in seconds.                                   |
 
 ## Kubernetes hosting
 
@@ -112,9 +128,10 @@ Use the [self-hosting guide](../self-hosting.md) and [Helm chart](../../charts/d
 
 | Variable | Description |
 | --- | --- |
-| `DURABLE_ACTORS_PROCESS_ROLE` | `control_plane` serves the API; `pool_manager` fills, trims and cleans up the warm pool with the same settings and must run as exactly one replica. The provider assigns actor/spare roles. |
+| `DURABLE_ACTORS_PROCESS_ROLE` | `control_plane` serves the API; `pool_manager` fills, trims and cleans up the warm pool with the same settings and must run as exactly one replica. In Rapid mode the pool manager also deletes history that bases cover. `socket_edge` only holds browser WebSockets; see [Socket edges](#socket-edges). The provider assigns actor/spare roles. |
 | `DURABLE_ACTORS_CONTROL_PLANE_BIND` | Listen address, `0.0.0.0:7100` in the chart. |
 | `DURABLE_ACTORS_ALARM_POLL_INTERVAL_MS` | Interval for checking due alarms, default `100` milliseconds. The chart sets it from `alarms.pollIntervalMs`. Shorter intervals reduce polling delay and increase database load. |
+| `DURABLE_ACTORS_MAX_INVOKE_BYTES` | Largest actor call, default `33554432` (32 MiB). Invoke request bodies over it get `413 payload_too_large`; actor-to-actor calls whose arguments exceed it fail with `payload_too_large`. |
 | `DURABLE_ACTORS_CONTROL_PLANE_URL` | Private Kubernetes Service origin reachable from sandboxes. |
 | `DURABLE_ACTORS_GATEWAY_ACCEPT_CONNECTIONS` | Whether this process accepts browser WebSockets; defaults to `true`. |
 | `DURABLE_ACTORS_PUBLIC_URL` | Public HTTPS origin for client invocation and socket routing. |
@@ -127,22 +144,28 @@ Use the [self-hosting guide](../self-hosting.md) and [Helm chart](../../charts/d
 | `DURABLE_ACTORS_CLICKHOUSE_USER` | ClickHouse application user. |
 | `DURABLE_ACTORS_CLICKHOUSE_PASSWORD` | ClickHouse application password. Supply through a secret. |
 | `DURABLE_ACTORS_USAGE_TOPIC` | Optional Pub/Sub topic, `projects/<gcp-project>/topics/<topic>`, for actor activation usage. Unset disables publishing. The control plane uses Application Default Credentials with publisher access to this topic. |
-| `DURABLE_ACTORS_EVENTS_TOPIC` | Optional Pub/Sub topic, `projects/<gcp-project>/topics/<topic>`, for [platform events](#published-events) such as sandbox kills. Unset disables publishing. The pool manager uses Application Default Credentials with publisher access to this topic. |
+| `DURABLE_ACTORS_EVENTS_TOPIC` | Optional Pub/Sub topic, `projects/<gcp-project>/topics/<topic>`, for [platform events](#published-events): sandbox kills and MCP feedback. Unset disables publishing. The pool manager and control plane use Application Default Credentials with publisher access to this topic. |
 | `DURABLE_ACTORS_POSTGRES_MAX_CONNECTIONS` | PostgreSQL pool size per process, default `8`, range 1–1,000. The chart sets it from `postgres.maxConnections`. Invocation routing and alarm polling share the pool. Budget the database's connection limit for this pool size times the controller replica count, plus other database clients. |
 | `DURABLE_ACTORS_REDIS_URL` | Redis that carries socket messages between processes; required with more than one. `redis://host:6379`, or `rediss://:password@host:6378` for TLS. If the connection drops, the process closes its sockets with `1012` and browsers reconnect. Unset, a single process keeps everything in memory. The chart reads it from the key named by `redis.urlSecretKey`. |
 | `DURABLE_ACTORS_REDIS_CA_CERT` | PEM CA for a `rediss://` server with a private CA, such as Memorystore. The chart reads it from the key named by `redis.caSecretKey`. |
-| `DURABLE_ACTORS_PERSISTENCE` | `standard` by default. Select `rapid` for Rapid append logs with Standard archives. |
-| `DURABLE_ACTORS_BUCKET` | Standard GCS bucket for ownership and, in Standard mode, immutable state snapshots. |
+| `DURABLE_ACTORS_PERSISTENCE` | `standard` by default. Select `rapid` for Rapid append logs with SQLite bases in Standard. |
+| `DURABLE_ACTORS_BUCKET` | Standard GCS bucket for bucket-stored ownership and, in Standard mode, immutable state snapshots. |
+| `DURABLE_ACTORS_OWNERSHIP_STORE` | Where actor ownership records live: `bucket` (default) or `postgres`. `bucket-to-postgres` moves a running installation's records into PostgreSQL; see [Actor ownership](../../charts/durable-actors/README.md#actor-ownership). The chart uses `storage.ownership`. |
+| `DURABLE_ACTORS_MANIFEST_STORE` | Where Rapid log manifests live: `bucket` (default) or `postgres`. `bucket-to-postgres` moves a running installation's manifests into PostgreSQL; see [Rapid log manifests](../../charts/durable-actors/README.md#rapid-log-manifests). The chart uses `storage.manifests`. |
 | `DURABLE_ACTORS_ARTIFACT_BUCKET` | Immutable compiled actor code. Defaults to `DURABLE_ACTORS_BUCKET` in Standard mode; the chart uses that bucket in both modes. |
-| `DURABLE_ACTORS_ARCHIVE_BUCKET` | Required only in Rapid mode: permanent Standard GCS manifests, checkpoints, and archived log segments. The chart uses `storage.bucket`. |
-| `DURABLE_ACTORS_RAPID_BUCKETS` | Required only in Rapid mode: JSON array of one or two `{ "bucket": "name", "zone": "us-west4-a" }` placements in distinct zones. Every configured zone must durably flush before acknowledgment. One zone has no second Rapid copy if that zone is lost before archival. |
+| `DURABLE_ACTORS_ARCHIVE_BUCKET` | Required only in Rapid mode: the Standard GCS bucket for sealed heads, SQLite bases and, unless `DURABLE_ACTORS_MANIFEST_STORE` is `postgres`, log manifests. The chart uses `storage.bucket`. |
+| `DURABLE_ACTORS_RAPID_BUCKETS` | Required only in Rapid mode: JSON array of one or two `{ "bucket": "name", "zone": "us-west4-a" }` placements in distinct zones. Every configured zone must durably flush before acknowledgment. With one zone, changes since an actor's last base are unavailable while that zone is down. |
 | `DURABLE_ACTORS_RAPID_PLACEMENT` | Rapid only: `all` (default) writes every configured zone. `nearest` needs two zones, usually in different regions: at assignment the host opens its log in both, keeps the first to open, and writes only there for the session. The chart uses `storage.rapid.placement`. |
-| `DURABLE_ACTORS_ARCHIVE_BATCH_BYTES` | Rapid archive batch target, default `16777216` bytes. |
-| `DURABLE_ACTORS_ARCHIVE_BATCH_INTERVAL_MS` | Rapid archive batch interval, default `10000` milliseconds. |
+| `DURABLE_ACTORS_ARCHIVE_BATCH_BYTES` | Largest byte range a restore reads at once from log batches older hosts archived, default `16777216`. |
+| `DURABLE_ACTORS_NODE_CACHE_BASE_BUCKET` | Node cache only: the Standard bucket it uploads parked databases to as bases when their hosts find one due, and downloads each restoring actor's newest base from with its own identity. Unset, it uploads nothing and restores read the base with the host's token. The chart sets it to `storage.bucket` in Rapid mode with `nodeCache.googleServiceAccount`. |
+| `DURABLE_ACTORS_SWEEP_MIN_AGE_HOURS` | Pool manager, Rapid mode: how old Rapid history, archived history and superseded bases must be before the sweeper deletes what a base covers, default `720`. The chart uses `historySweeper.minAgeHours`. |
+| `DURABLE_ACTORS_SWEEP_INTERVAL_SECONDS` | Pool manager, Rapid mode: time between passes, default `3600`. The chart uses `historySweeper.intervalSeconds`. |
+| `DURABLE_ACTORS_SWEEP_DRY_RUN` | Pool manager, Rapid mode: `true` logs what each pass would delete without deleting it. The default is `true`. The chart uses `historySweeper.dryRun`. |
 | `DURABLE_ACTORS_GKE_NAMESPACE` | Dedicated sandbox namespace; the chart defaults to `<release-namespace>-<release-name>`. |
 | `DURABLE_ACTORS_GKE_ZONE` | Actor placement zone, for example `us-west4-a`; the runtime infers the canonical compute region. The chart sets this from `placement.zone`. |
 | `DURABLE_ACTORS_GKE_ZONES` | Advanced alternative to `GKE_ZONE`: JSON map from canonical compute region to eligible Google zones, such as `{"north-america-west":["us-west4-a","us-west4-b"]}`. A single zone string per region is also accepted. Configure only one of the two placement variables. |
 | `DURABLE_ACTORS_GKE_RUNTIME_CLASS` | RuntimeClass of sandbox pods, default `gvisor` (the class GKE provides). gVisor's own memory counts against a pod's limit, and GKE's class declares no overhead for it. To add it on top of the limit, create a RuntimeClass with the `gvisor` handler, the same scheduling as GKE's class and an `overhead.podFixed.memory`, and name it here. Under any other class than `gvisor` the pods carry the volume mount annotations GKE adds only for its own. |
+| `DURABLE_ACTORS_GKE_POD_ANNOTATIONS` | JSON object of annotations added to every sandbox pod, for cluster tooling such as a log agent. The pool manager's own gVisor annotations take precedence. The chart sets it from `actors.podAnnotations`. |
 | `DURABLE_ACTORS_TYPESCRIPT_IMAGE` | TypeScript actor OCI image pinned by SHA-256 digest; selected for compiled `.mjs` artifacts. |
 | `DURABLE_ACTORS_PYTHON_IMAGE` | Python actor OCI image pinned by SHA-256 digest; selected for compiled `.pyz` artifacts. |
 | `DURABLE_ACTORS_EXECUTOR_RUNTIME` | Set by actor images to `typescript` or `python`; selects the executor before a warm spare is assigned. Native hosts infer it from the compiled entrypoint. |
@@ -157,9 +180,9 @@ Upgraded hosts report `started` after activation, `heartbeat` every 10 seconds, 
 
 The control plane derives project, actor, host, session, and region from the authenticated host token without reading ownership. This allows a stop report after ownership release. All dashboard inventory comes from lifecycle reports. Without ClickHouse, and in local development, inventory uses a bounded in-memory cache (10,000 actors, 24-hour idle expiry). This POC cache is local to each control-plane process, resets on restart, and contains only reports received by that replica. Use ClickHouse for shared, persistent inventory across replicas.
 
-With ClickHouse enabled, dashboard inventory and request analytics come from ClickHouse, deployed actor classes from the deployments the control plane reports, and WebSocket connections from the events gateways report. PostgreSQL stays the source of truth for running deployments. A connection without a recorded close is open while its gateway keeps reporting, and lost once it has been silent for 30 seconds. Inventory reads never fall back to GCS in any mode: an actor without a report is absent from lifecycle inventory, while a ClickHouse read error is returned to the dashboard. A report older than 35 seconds is shown as unknown unless it is a confirmed `stopped` report, which remains dormant. Explicit state inspection and authoritative ownership still use GCS.
+With ClickHouse enabled, dashboard inventory and request analytics come from ClickHouse, deployed actor classes from the deployments the control plane reports, and WebSocket connections from the events gateways report. PostgreSQL stays the source of truth for running deployments. A connection without a recorded close is open while its gateway keeps reporting, and lost once it has been silent for 30 seconds. Inventory reads never fall back to GCS in any mode: an actor without a report is absent from lifecycle inventory, while a ClickHouse read error is returned to the dashboard. A report older than 35 seconds is shown as unknown unless it is a confirmed `stopped` report, which remains dormant. Explicit state inspection reads GCS, and authoritative ownership reads the configured ownership store.
 
-Hosts register ownership immediately and renew on the configured lease schedule. Residency and waiting operations travel only in lifecycle reports, not in ownership records, so changes to them cause no GCS renewals. The dashboard applies each lifecycle report from its live event stream.
+The control plane claims an actor's ownership before it assigns a host, and concurrent requests for the same actor wait for that host instead of starting their own. Hosts renew and release their leases through the control plane on the configured lease schedule (60 seconds, renewed every 10). Residency and waiting operations travel only in lifecycle reports, not in ownership records, so changes to them cause no renewals. The dashboard applies each lifecycle report from its live event stream.
 
 `draining` and `stopped` reports also record routing hints in the configured Redis, independently of analytics persistence. Hints identify the actor, host, session, and ownership epoch; late heartbeats cannot clear them, and a late draining report cannot undo a stop. All control-plane replicas must use the same Redis. Hints expire after the configured maximum JWT lifetime plus 60 seconds. Without Redis, hints use a process-local cache capped at 100,000 sessions; a Redis error logs a warning and uses the existing lease and host checks.
 
@@ -217,9 +240,30 @@ Setting `DURABLE_ACTORS_EVENTS_TOPIC` publishes platform events to Pub/Sub for s
 }
 ```
 
-`eventId` is the SHA-256 of the recorded event, the same each time one event is reported; the Pub/Sub attributes `projectId`, `eventId` and `type` repeat the message's. Only `kill` is published today, with a `reason` of `out_of_memory`, `out_of_disk`, `evicted` or `killed`. Subscribers must ignore the types and fields they do not know.
+`eventId` is the SHA-256 of the recorded event, the same each time one event is reported; the Pub/Sub attributes `projectId`, `eventId` and `type` repeat the message's. Two types are published:
 
-The pool manager reports kills, and only for Kubernetes sandboxes. When it restarts it publishes the kills it still sees again under their original `eventId`, so subscribers must skip the IDs they have handled. Publishing is best effort: a failed publication, a pool manager that exits, or a kill whose actor takes over two seconds to read can lose an event.
+- `kill`, with a `reason` of `out_of_memory`, `out_of_disk`, `evicted` or `killed`.
+- `feedback`, what a developer sends with the MCP `send_feedback` tool: `{ "organizationId": "org-1", "atMs": 1700000000000, "message": "Deploys are slow" }`.
+
+Subscribers must ignore the types and fields they do not know.
+
+The pool manager reports kills, and only for Kubernetes sandboxes. When it restarts it publishes the kills it still sees again under their original `eventId`, so subscribers must skip the IDs they have handled. The control plane that serves the MCP request publishes its feedback. Publishing is best effort: a failed publication, a process that exits, or a kill whose actor takes over two seconds to read can lose an event.
+
+## Secrets
+
+The control plane reads a project's secrets from its store when an actor's host starts and sends them with the host's assignment, apart from the host's environment. Every store and cache keeps them encrypted at rest.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DURABLE_ACTORS_SECRET_STORE` | `sqlite` | `sqlite`, `postgres` or `google-secret-manager`. |
+| `DURABLE_ACTORS_DATA_DIR` | `.durable-actors` | Directory of the `sqlite` store. Local development uses its own data directory. |
+| `DURABLE_ACTORS_SECRET_KEY_FILE` | `sqlite`: `secret-key` in the data directory, created on first use; required otherwise | File holding exactly 32 random bytes, the AES-256-GCM key that encrypts stored and cached secrets. Every replica reads the same key. |
+| `DURABLE_ACTORS_SECRET_STORE_GCP_PROJECT` | Required for `google-secret-manager` | Google Cloud project that holds the secrets. |
+| `DURABLE_ACTORS_SECRET_STORE_SECRET_ID` | `project-{project_id}` | Secret Manager secret ID of a project's secrets. |
+
+With `sqlite` or `postgres`, `PUT /v1/projects/{project_id}/secrets` replaces a project's set and `DELETE` removes it, with the administrative secret; hosts that start afterwards receive the new set. With `google-secret-manager`, each project's secret holds a JSON object of names to values, read with Application Default Credentials (`roles/secretmanager.secretAccessor`). A deployment's `secretRefs` is the revision of the project's secret set: after writing a Google Secret Manager secret, change it, and actors that start afterwards receive the new set. Resolved sets are cached for five minutes per project and revision, in Redis when `DURABLE_ACTORS_REDIS_URL` is set and in memory otherwise; local development reads its store at every start. A store that cannot be read fails the start with `503` `secrets_unavailable` and logs `secret_store_unavailable`; for five seconds, starts for that project and revision fail the same way without reading the store.
+
+Names starting with `DURABLE_ACTORS_`, `DURABLE_OBJECT_`, `MODAL_`, `LD_` or `DYLD_`, and `NODE_OPTIONS`, `NODE_PATH` and `PATH`, are reserved.
 
 ## Modal data plane
 
@@ -243,8 +287,5 @@ Sandboxes run on GCP. Use a dedicated Modal App and PostgreSQL spare registry fo
 installation; sharing a registry between providers is unsupported. Runtime images must be
 accessible without private registry credentials.
 
-Deployment `secretRefs` use the same Kubernetes secrets as GKE. The control plane reads them
-from `DURABLE_ACTORS_GKE_NAMESPACE` (default `terse-sandboxes`) at assignment and requires
-Kubernetes credentials with permission to get those secrets. Secrets must carry the
-`terse.ai/customer-secret=true` label; duplicate environment keys and non-UTF-8 values are rejected.
-Deployments without secret references do not require Kubernetes access in Modal mode.
+Modal hosts receive a project's secrets from the configured [secret store](#secrets), like
+every other host.

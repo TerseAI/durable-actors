@@ -2,7 +2,7 @@ use std::{sync::Mutex, time::Duration};
 
 use super::super::{ActorTokenPurpose, admin::LocalAdminRegistry};
 use super::*;
-use crate::{actor_state::ActorStorageKey, placement::testing::LocalObjectPlacementStore};
+use crate::ownership::testing::TestOwnership;
 use aws_lc_rs::{rand::SystemRandom, signature::Ed25519KeyPair};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -13,18 +13,6 @@ mod lifecycle;
 #[path = "spare_tiers.rs"]
 mod spare_tiers;
 
-struct FakeSocketEventSink {
-    delivered: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
-}
-
-#[async_trait]
-impl super::super::event_sink::SocketMessageEventSink for FakeSocketEventSink {
-    async fn deliver(&self, event: super::super::event_sink::SocketMessageEvent) -> Result<()> {
-        self.delivered.send(serde_json::to_value(event)?)?;
-        Ok(())
-    }
-}
-
 fn test_lease(host: &HostId) -> HostLease {
     HostLease {
         id: host.clone(),
@@ -34,7 +22,7 @@ fn test_lease(host: &HostId) -> HostLease {
     }
 }
 
-struct UnavailableProvisioner;
+pub(crate) struct UnavailableProvisioner;
 
 #[async_trait]
 impl HostProvisioner for UnavailableProvisioner {
@@ -55,8 +43,8 @@ impl HostProvisioner for UnavailableProvisioner {
         _spec: &HostLaunchSpec,
         _region: &str,
         _actor: &ActorKey,
-        _new_actor: bool,
-        _owner_hint: Option<&crate::bucket::OwnershipHint>,
+        _claim: &crate::ownership::ActorClaim,
+        _node: Option<&str>,
         _: Option<&crate::sandbox::assignment::InitialOperation>,
     ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
         anyhow::bail!("host creation is outside this test")
@@ -95,8 +83,8 @@ impl HostProvisioner for FakeRetiringProvisioner {
         _spec: &HostLaunchSpec,
         _region: &str,
         _actor: &ActorKey,
-        _new_actor: bool,
-        _owner_hint: Option<&crate::bucket::OwnershipHint>,
+        _claim: &crate::ownership::ActorClaim,
+        _node: Option<&str>,
         _: Option<&crate::sandbox::assignment::InitialOperation>,
     ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
         anyhow::bail!("host creation is outside this test")
@@ -120,9 +108,8 @@ impl HostProvisioner for FakeRetiringProvisioner {
 }
 
 #[tokio::test]
-async fn gcs_routes_use_the_hosts_epoch_without_claiming_or_preparing_in_the_control_plane()
--> Result<()> {
-    struct Provisioner(HostLease);
+async fn a_cold_route_claims_the_actor_before_assigning_its_host() -> Result<()> {
+    struct Provisioner(String);
     #[async_trait]
     impl HostProvisioner for Provisioner {
         async fn prepare_deployment(
@@ -142,11 +129,15 @@ async fn gcs_routes_use_the_hosts_epoch_without_claiming_or_preparing_in_the_con
             _: &HostLaunchSpec,
             _: &str,
             _actor: &ActorKey,
-            _new_actor: bool,
-            _owner_hint: Option<&crate::bucket::OwnershipHint>,
+            claim: &crate::ownership::ActorClaim,
+            _node: Option<&str>,
             _: Option<&crate::sandbox::assignment::InitialOperation>,
         ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
-            Ok((self.0.clone(), 42, None))
+            Ok((
+                crate::ownership::testing::ready_lease(claim, &self.0),
+                claim.record.epoch,
+                None,
+            ))
         }
         async fn terminate_hosts(
             &self,
@@ -186,9 +177,9 @@ async fn gcs_routes_use_the_hosts_epoch_without_claiming_or_preparing_in_the_con
             secret_refs: vec![],
         })
         .await?;
-    let placements = Arc::new(LocalObjectPlacementStore::default());
+    let placements = TestOwnership::default();
     let service = ControlPlaneService::new(
-        placements.clone(),
+        placements.ownerships.clone(),
         ActorJwtVerifier::for_scope(
             issuer.verifier_keys_json()?,
             "issuer",
@@ -198,12 +189,7 @@ async fn gcs_routes_use_the_hosts_epoch_without_claiming_or_preparing_in_the_con
         )?,
         registry,
         issuer.clone(),
-        Arc::new(Provisioner(HostLease {
-            id: HostId::new("host.v3.revision.host"),
-            session_id: uuid::Uuid::new_v4().to_string(),
-            route: route.clone(),
-            expires_at_ms: crate::clock::Clock::now_ms(&crate::clock::SystemClock)? + 10,
-        })),
+        Arc::new(Provisioner(route.clone())),
     );
     let actor = ActorKey {
         project_id: "default".into(),
@@ -214,10 +200,23 @@ async fn gcs_routes_use_the_hosts_epoch_without_claiming_or_preparing_in_the_con
         .resolve_actor_route(&actor, None, None, None, None)
         .await?;
     assert_eq!(target.route, route);
-    assert_eq!(target.owner_epoch, 42);
-    assert!(placements.get(&actor.storage_key()).await?.is_none());
+    assert_eq!(target.owner_epoch, 1);
+    let recorded = async {
+        loop {
+            let owner = placements
+                .ownerships
+                .get_owner(&actor.storage_key())
+                .await?
+                .unwrap();
+            if owner.lease.route == route {
+                return anyhow::Ok(owner);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let owner = tokio::time::timeout(Duration::from_secs(5), recorded).await??;
+    assert_eq!(owner.owner_epoch, 1);
     let ownership_reads = placements.reads();
-    tokio::time::sleep(Duration::from_millis(20)).await;
     let warm = service
         .resolve_actor_route(&actor, None, None, None, None)
         .await?;
@@ -258,7 +257,7 @@ async fn deploying_replaces_running_hosts_even_when_configuration_is_unchanged()
         fail: std::sync::atomic::AtomicBool::new(true),
     });
     let service = ControlPlaneService::new(
-        Arc::new(LocalObjectPlacementStore::default()),
+        TestOwnership::default().ownerships,
         auth,
         registry,
         issuer,
@@ -286,7 +285,8 @@ async fn deploying_replaces_running_hosts_even_when_configuration_is_unchanged()
                 &admin,
                 admin.lock_deployment("default").await?.as_mut(),
                 &first,
-                None
+                None,
+                Default::default()
             )
             .await?
     );
@@ -297,7 +297,8 @@ async fn deploying_replaces_running_hosts_even_when_configuration_is_unchanged()
                 &admin,
                 admin.lock_deployment("default").await?.as_mut(),
                 &replacement,
-                None
+                None,
+                Default::default()
             )
             .await
             .is_err()
@@ -325,7 +326,8 @@ async fn deploying_replaces_running_hosts_even_when_configuration_is_unchanged()
                 &admin,
                 admin.lock_deployment("default").await?.as_mut(),
                 &replacement,
-                None
+                None,
+                Default::default()
             )
             .await?
     );
@@ -349,7 +351,8 @@ async fn deploying_replaces_running_hosts_even_when_configuration_is_unchanged()
                 &admin,
                 admin.lock_deployment("default").await?.as_mut(),
                 &replacement,
-                None
+                None,
+                Default::default()
             )
             .await?
     );
@@ -362,7 +365,8 @@ async fn deploying_replaces_running_hosts_even_when_configuration_is_unchanged()
                 &admin,
                 admin.lock_deployment("default").await?.as_mut(),
                 &secret_update,
-                None
+                None,
+                Default::default()
             )
             .await?
     );
@@ -393,59 +397,9 @@ async fn deploying_replaces_running_hosts_even_when_configuration_is_unchanged()
     Ok(())
 }
 
-#[tokio::test]
-async fn accepted_socket_messages_are_delivered_to_the_configured_event_sink() -> Result<()> {
-    let issuer = test_issuer()?;
-    let auth = ActorJwtVerifier::for_scope(
-        issuer.verifier_keys_json()?,
-        "issuer",
-        "invocation",
-        ActorTokenPurpose::Invocation,
-        Duration::from_secs(60),
-    )?;
-    let (delivered_tx, mut delivered_rx) = tokio::sync::mpsc::unbounded_channel();
-    let service = ControlPlaneService::new(
-        Arc::new(LocalObjectPlacementStore::default()),
-        auth,
-        Arc::new(LocalAdminRegistry::default()),
-        issuer,
-        Arc::new(UnavailableProvisioner),
-    )
-    .with_socket_event_sink(Some(Arc::new(FakeSocketEventSink {
-        delivered: delivered_tx,
-    })));
-    let actor = ActorKey {
-        project_id: "default".into(),
-        actor_name: "ChatRoom".into(),
-        actor_id: "room-1".into(),
-    };
-
-    service.deliver_socket_message_event(
-        &actor,
-        Some("trigger-1".into()),
-        &ActorSocketEvent::Message {
-            connection_id: "socket-1".into(),
-            message: crate::actor::ActorSocketMessage::Text {
-                data: "hello".into(),
-            },
-        },
-    );
-
-    let delivered = tokio::time::timeout(Duration::from_secs(1), delivered_rx.recv())
-        .await?
-        .context("socket event delivery task stopped")?;
-    assert_eq!(delivered["actorName"], "ChatRoom");
-    assert_eq!(delivered["actorId"], "room-1");
-    assert_eq!(delivered["triggerId"], "trigger-1");
-    assert_eq!(delivered["connectionId"], "socket-1");
-    assert_eq!(delivered["message"]["type"], "text");
-    assert_eq!(delivered["message"]["data"], "hello");
-    Ok(())
-}
-
 #[test]
 fn existing_actors_stay_pinned_to_the_assigned_region() -> Result<()> {
-    let actor = ActorStorageKey::new("object.v1.project.Counter.one");
+    let actor = crate::actor_state::ActorStorageKey::new("object.v1.project.Counter.one");
     let current = ObjectPlacement {
         lease: test_lease(&HostId::new("host.v3.revision.host")),
         object: actor,
@@ -513,7 +467,7 @@ async fn sandbox_regions_constrain_new_and_existing_actors() -> Result<()> {
     for (existing, assigned, failures, succeeds, attempts) in [
         (None, None, vec![], true, 1),
         (None, Some("canada"), vec![], true, 1),
-        (None, Some("europe-west"), vec![], false, 0),
+        (None, Some("europe-west"), vec![], true, 1),
         (Some("canada"), None, vec![], true, 1),
         (Some("europe-west"), None, vec![], false, 0),
         (None, None, vec!["north-america-east"], true, 2),
@@ -534,7 +488,7 @@ async fn sandbox_regions_constrain_new_and_existing_actors() -> Result<()> {
             "sandboxes":{"Counter":{"regions":["canada","north-america-east"]}}
         }))?;
         registry.register_test_deployment(&spec).await?;
-        let placements = Arc::new(LocalObjectPlacementStore::default());
+        let placements = TestOwnership::default();
         let actor = ActorKey {
             project_id: "default".into(),
             actor_name: "Counter".into(),
@@ -543,7 +497,10 @@ async fn sandbox_regions_constrain_new_and_existing_actors() -> Result<()> {
         if let Some(region) = existing {
             placements.set_owner(
                 &actor.storage_key(),
-                test_lease(&HostId::new("old-host")),
+                HostLease {
+                    expires_at_ms: 0,
+                    ..test_lease(&HostId::new("old-host"))
+                },
                 region,
             )?;
         }
@@ -551,8 +508,13 @@ async fn sandbox_regions_constrain_new_and_existing_actors() -> Result<()> {
             failed_regions: failures,
             calls: Mutex::new(vec![]),
         });
-        let mut service =
-            ControlPlaneService::new(placements, auth, registry, issuer, provisioner.clone());
+        let mut service = ControlPlaneService::new(
+            placements.ownerships.clone(),
+            auth,
+            registry,
+            issuer,
+            provisioner.clone(),
+        );
         service.region = Some("north-america-east".into());
         let result = service
             .route_actor(&actor, "north-america-east", assigned, None, None)
@@ -570,7 +532,7 @@ async fn sandbox_regions_constrain_new_and_existing_actors() -> Result<()> {
                 .all(|region| ["canada", "north-america-east"].contains(&region.as_str()))
         );
         if succeeds {
-            if let Some(region) = existing.or(assigned) {
+            if let Some(region) = existing.or(assigned.filter(|region| *region != "europe-west")) {
                 assert_eq!(calls[0], region);
             }
         }
@@ -613,7 +575,12 @@ fn sandbox_resources_override_only_the_configured_fields() -> Result<()> {
             actor_name: actor_name.into(),
             actor_id: "one".into(),
         };
-        let request = provisioner.request(&spec, "canada", &actor)?;
+        let request = provisioner.request(
+            &spec,
+            "canada",
+            &actor,
+            &crate::ownership::testing::new_claim(&actor, &spec.host_config_key()),
+        )?;
         assert_eq!(
             request.resources,
             crate::sandbox::ResourceLimits {
@@ -635,14 +602,192 @@ fn sandbox_resources_override_only_the_configured_fields() -> Result<()> {
     Ok(())
 }
 
-struct LosingActivation {
-    placements: Arc<LocalObjectPlacementStore>,
-    actor: ActorKey,
-    waited: std::sync::atomic::AtomicBool,
+#[tokio::test]
+async fn a_pending_claim_routes_to_its_host_once_ready() -> Result<()> {
+    let issuer = test_issuer()?;
+    let auth = ActorJwtVerifier::for_scope(
+        issuer.verifier_keys_json()?,
+        "issuer",
+        "invocation",
+        ActorTokenPurpose::Invocation,
+        Duration::from_secs(60),
+    )?;
+    let registry = Arc::new(LocalAdminRegistry::default());
+    let spec = HostLaunchSpec {
+        image_policy: Default::default(),
+        organization_id: "org-test".into(),
+        sandboxes: Default::default(),
+        project_id: "default".into(),
+        source: None,
+        image_ref: "im-runtime".into(),
+        code_snapshot: Some(crate::sandbox::testing::code_artifact(1)),
+        working_directory: "/customer".into(),
+        actor_entrypoint: None,
+        secret_refs: vec![],
+    };
+    registry.register_test_deployment(&spec).await?;
+    let placements = TestOwnership::default();
+    let actor = ActorKey {
+        project_id: "default".into(),
+        actor_name: "Counter".into(),
+        actor_id: "one".into(),
+    };
+    let claimed = placements
+        .ownerships
+        .claim(
+            &actor,
+            &HostId::new(format!("host.v3.{}.winner", spec.host_config_key())),
+            "winner",
+            "north-america-east",
+            None,
+        )
+        .await?;
+    let crate::ownership::Claim::Won(claim) = claimed else {
+        anyhow::bail!("the first claim must win");
+    };
+    let service = ControlPlaneService::new(
+        placements.ownerships.clone(),
+        auth,
+        registry,
+        issuer,
+        Arc::new(UnavailableProvisioner),
+    );
+    let ready = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        placements.adopt(&claim, "https://winner.example.com").await
+    };
+    let (target, ready) = tokio::join!(
+        service.route_actor_when_ready(&actor, "north-america-east", None, None, None),
+        ready
+    );
+    ready?;
+    assert_eq!(target?.placement.lease.route, "https://winner.example.com");
+    Ok(())
+}
+
+#[derive(Default)]
+struct DeferredRetirement(std::sync::atomic::AtomicBool);
+
+#[async_trait]
+impl HostProvisioner for DeferredRetirement {
+    async fn prepare_deployment(
+        &self,
+        source: &HostLaunchSpec,
+        _previous: Option<&HostLaunchSpec>,
+        _region: &str,
+    ) -> Result<(
+        HostLaunchSpec,
+        Option<crate::control_plane::contracts::PublicActorContract>,
+    )> {
+        Ok((source.clone(), None))
+    }
+
+    async fn retirement_deferred(&self, _host: &HostId) -> Result<bool> {
+        Ok(!self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    async fn ensure_actor_host(
+        &self,
+        _spec: &HostLaunchSpec,
+        _region: &str,
+        _actor: &ActorKey,
+        _claim: &crate::ownership::ActorClaim,
+        _node: Option<&str>,
+        _: Option<&crate::sandbox::assignment::InitialOperation>,
+    ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
+        anyhow::bail!("host creation is outside this test")
+    }
+
+    async fn terminate_hosts(
+        &self,
+        _spec: &HostLaunchSpec,
+        _regions: &[String],
+    ) -> Result<HostTermination> {
+        anyhow::bail!("host termination is outside this test")
+    }
+}
+
+#[tokio::test]
+async fn an_actor_on_replaced_code_keeps_its_host_until_that_host_retires() -> Result<()> {
+    let issuer = test_issuer()?;
+    let auth = ActorJwtVerifier::for_scope(
+        issuer.verifier_keys_json()?,
+        "issuer",
+        "invocation",
+        ActorTokenPurpose::Invocation,
+        Duration::from_secs(60),
+    )?;
+    let registry = Arc::new(LocalAdminRegistry::default());
+    let previous = HostLaunchSpec {
+        image_policy: Default::default(),
+        organization_id: "org-test".into(),
+        sandboxes: Default::default(),
+        project_id: "default".into(),
+        source: None,
+        image_ref: "im-runtime".into(),
+        code_snapshot: Some(crate::sandbox::testing::code_artifact(1)),
+        working_directory: "/customer".into(),
+        actor_entrypoint: None,
+        secret_refs: vec![],
+    };
+    let current = HostLaunchSpec {
+        code_snapshot: Some(crate::sandbox::testing::code_artifact(2)),
+        ..previous.clone()
+    };
+    registry.register_test_deployment(&current).await?;
+    let placements = TestOwnership::default();
+    let actor = ActorKey {
+        project_id: "default".into(),
+        actor_name: "Counter".into(),
+        actor_id: "one".into(),
+    };
+    let crate::ownership::Claim::Won(claim) = placements
+        .ownerships
+        .claim(
+            &actor,
+            &HostId::new(format!("host.v3.{}.old", previous.host_config_key())),
+            "old",
+            "north-america-east",
+            None,
+        )
+        .await?
+    else {
+        anyhow::bail!("the first claim must win");
+    };
+    placements.adopt(&claim, "https://old.example.com").await?;
+    let provisioner = Arc::new(DeferredRetirement::default());
+    let service = ControlPlaneService::new(
+        placements.ownerships.clone(),
+        auth,
+        registry,
+        issuer,
+        provisioner.clone(),
+    );
+
+    let routed = service
+        .route_actor(&actor, "north-america-east", None, None, None)
+        .await?;
+    assert_eq!(routed.placement.lease.route, "https://old.example.com");
+    assert_eq!(routed.host_config_key, previous.host_config_key());
+
+    provisioner
+        .0
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let waiting = service
+        .route_actor(&actor, "north-america-east", None, None, None)
+        .await;
+    assert!(waiting.is_err_and(|error| error.is::<OwnershipHeld>()));
+    Ok(())
+}
+
+/// Fails every host it starts.
+struct FailingProvisioner {
+    failure: fn() -> anyhow::Error,
+    hosts: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
-impl HostProvisioner for LosingActivation {
+impl HostProvisioner for FailingProvisioner {
     async fn prepare_deployment(
         &self,
         source: &HostLaunchSpec,
@@ -657,31 +802,149 @@ impl HostProvisioner for LosingActivation {
 
     async fn ensure_actor_host(
         &self,
-        spec: &HostLaunchSpec,
-        region: &str,
+        _spec: &HostLaunchSpec,
+        _region: &str,
         _actor: &ActorKey,
-        _new_actor: bool,
-        _owner_hint: Option<&crate::bucket::OwnershipHint>,
+        _claim: &crate::ownership::ActorClaim,
+        _node: Option<&str>,
         _: Option<&crate::sandbox::assignment::InitialOperation>,
     ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
-        let host = HostId::new(format!("host.v3.{}.winner", spec.host_config_key()));
-        let mut lease = test_lease(&host);
-        lease.route = "https://winner.example.com".into();
-        self.placements
-            .set_owner(&self.actor.storage_key(), lease, region)?;
-        anyhow::bail!("another activation won ownership")
+        self.hosts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err((self.failure)())
     }
-    async fn wait_ready(&self, _: &HostId) -> Result<()> {
-        self.waited.store(true, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
-    }
-    async fn terminate_hosts(&self, _: &HostLaunchSpec, _: &[String]) -> Result<HostTermination> {
+
+    async fn terminate_hosts(
+        &self,
+        _spec: &HostLaunchSpec,
+        _regions: &[String],
+    ) -> Result<HostTermination> {
         unreachable!()
     }
 }
 
 #[tokio::test]
-async fn a_losing_activation_routes_to_the_ready_winner() -> Result<()> {
+async fn a_request_starts_few_hosts_for_an_actor_whose_hosts_fail() -> Result<()> {
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await?
+        .local_addr()?;
+    let unreachable = reqwest::get(format!("http://{closed}")).await.unwrap_err();
+    assert!(crate::sandbox::assignment::worth_another_sandbox(
+        &anyhow::Error::new(unreachable).context(HostFailed)
+    ));
+
+    let declined: fn() -> anyhow::Error = || {
+        use crate::sandbox::assignment::{AssignmentDecline, DeclineReason};
+        AssignmentDecline::new(DeclineReason::CodeLoadFailed, "Error: boom").into()
+    };
+    let retired: fn() -> anyhow::Error = || SandboxRetired.into();
+    for (failure, hosts) in [(declined, 1), (retired, MAX_HOSTS_PER_REQUEST as usize)] {
+        let issuer = test_issuer()?;
+        let auth = ActorJwtVerifier::for_scope(
+            issuer.verifier_keys_json()?,
+            "issuer",
+            "invocation",
+            ActorTokenPurpose::Invocation,
+            Duration::from_secs(60),
+        )?;
+        let registry = Arc::new(LocalAdminRegistry::default());
+        registry
+            .register_test_deployment(&HostLaunchSpec {
+                image_policy: Default::default(),
+                organization_id: "org-test".into(),
+                sandboxes: Default::default(),
+                project_id: "default".into(),
+                source: None,
+                code_snapshot: None,
+                image_ref: "image".into(),
+                working_directory: "/app".into(),
+                actor_entrypoint: None,
+                secret_refs: vec![],
+            })
+            .await?;
+        let placements = TestOwnership::default();
+        let actor = ActorKey {
+            project_id: "default".into(),
+            actor_name: "Counter".into(),
+            actor_id: "one".into(),
+        };
+        let provisioner = Arc::new(FailingProvisioner {
+            failure,
+            hosts: Default::default(),
+        });
+        let service = ControlPlaneService::new(
+            placements.ownerships.clone(),
+            auth,
+            registry,
+            issuer,
+            provisioner.clone(),
+        );
+
+        let failed = service
+            .route_actor_when_ready(&actor, "north-america-east", None, None, None)
+            .await
+            .err()
+            .context("an actor whose hosts fail must not be routed")?;
+        assert!(failed.is::<ActorStartFailed>());
+        let reply = crate::control_plane::public_api::ApiError::routing(failed).into_outcome();
+        assert_eq!(reply["code"], "unavailable");
+        let told = (hosts == 1).then_some("Error: boom");
+        assert_eq!(reply["details"]["message"].as_str(), told);
+        assert_eq!(
+            reply["details"]["reason"].as_str(),
+            told.map(|_| "code_load_failed")
+        );
+        assert_eq!(
+            provisioner.hosts.load(std::sync::atomic::Ordering::SeqCst),
+            hosts
+        );
+    }
+    Ok(())
+}
+
+/// Fails every host for want of its project's secrets.
+#[derive(Default)]
+struct SecretlessProvisioner {
+    hosts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl HostProvisioner for SecretlessProvisioner {
+    async fn prepare_deployment(
+        &self,
+        source: &HostLaunchSpec,
+        _previous: Option<&HostLaunchSpec>,
+        _region: &str,
+    ) -> Result<(
+        HostLaunchSpec,
+        Option<crate::control_plane::contracts::PublicActorContract>,
+    )> {
+        Ok((source.clone(), None))
+    }
+
+    async fn ensure_actor_host(
+        &self,
+        _spec: &HostLaunchSpec,
+        _region: &str,
+        _actor: &ActorKey,
+        _claim: &crate::ownership::ActorClaim,
+        _node: Option<&str>,
+        _: Option<&crate::sandbox::assignment::InitialOperation>,
+    ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
+        self.hosts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(anyhow::Error::new(SecretsUnavailable).context(Unassigned))
+    }
+
+    async fn terminate_hosts(
+        &self,
+        _spec: &HostLaunchSpec,
+        _regions: &[String],
+    ) -> Result<HostTermination> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn a_wake_without_its_secrets_fails_at_once_and_keeps_no_claim() -> Result<()> {
     let issuer = test_issuer()?;
     let auth = ActorJwtVerifier::for_scope(
         issuer.verifier_keys_json()?,
@@ -698,30 +961,43 @@ async fn a_losing_activation_routes_to_the_ready_winner() -> Result<()> {
             sandboxes: Default::default(),
             project_id: "default".into(),
             source: None,
-            image_ref: "im-runtime".into(),
-            code_snapshot: Some(crate::sandbox::testing::code_artifact(1)),
-            working_directory: "/customer".into(),
+            code_snapshot: None,
+            image_ref: "image".into(),
+            working_directory: "/app".into(),
             actor_entrypoint: None,
-            secret_refs: vec![],
+            secret_refs: vec!["revision".into()],
         })
         .await?;
-    let placements = Arc::new(LocalObjectPlacementStore::default());
+    let placements = TestOwnership::default();
     let actor = ActorKey {
         project_id: "default".into(),
         actor_name: "Counter".into(),
         actor_id: "one".into(),
     };
-    let provisioner = Arc::new(LosingActivation {
-        placements: placements.clone(),
-        actor: actor.clone(),
-        waited: false.into(),
-    });
-    let service = ControlPlaneService::new(placements, auth, registry, issuer, provisioner.clone());
-    let target = service
-        .route_actor(&actor, "north-america-east", None, None, None)
-        .await?;
-    assert_eq!(target.placement.lease.route, "https://winner.example.com");
-    assert!(provisioner.waited.load(std::sync::atomic::Ordering::SeqCst));
+    let provisioner = Arc::new(SecretlessProvisioner::default());
+    let service = ControlPlaneService::new(
+        placements.ownerships.clone(),
+        auth,
+        registry,
+        issuer,
+        provisioner.clone(),
+    );
+
+    for _ in 0..2 {
+        let failed = service
+            .route_actor_when_ready(&actor, "north-america-east", None, None, None)
+            .await
+            .err()
+            .context("a wake without secrets must fail")?;
+        assert!(failed.is::<SecretsUnavailable>());
+        let reply = crate::control_plane::public_api::ApiError::routing(failed).into_outcome();
+        assert_eq!(reply["code"], "secrets_unavailable");
+    }
+
+    assert_eq!(
+        provisioner.hosts.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
     Ok(())
 }
 
@@ -746,26 +1022,20 @@ impl HostProvisioner for FakeRoutingProvisioner {
 
     async fn ensure_actor_host(
         &self,
-        spec: &HostLaunchSpec,
+        _spec: &HostLaunchSpec,
         region: &str,
         _actor: &ActorKey,
-        _new_actor: bool,
-        _owner_hint: Option<&crate::bucket::OwnershipHint>,
+        claim: &crate::ownership::ActorClaim,
+        _node: Option<&str>,
         _: Option<&crate::sandbox::assignment::InitialOperation>,
     ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
         self.calls.lock().unwrap().push(region.to_owned());
-        ensure!(
-            !self.failed_regions.contains(&region),
-            "host unavailable in {region}"
-        );
+        if self.failed_regions.contains(&region) {
+            return Err(anyhow::anyhow!("host unavailable in {region}").context(Unassigned));
+        }
         Ok((
-            HostLease {
-                id: HostId::new(format!("host.v3.{}.{region}", spec.host_config_key())),
-                session_id: uuid::Uuid::new_v4().to_string(),
-                route: "https://host.example.com".into(),
-                expires_at_ms: u64::MAX,
-            },
-            1,
+            crate::ownership::testing::ready_lease(claim, "https://host.example.com"),
+            claim.record.epoch,
             None,
         ))
     }
@@ -833,7 +1103,7 @@ async fn provisioning_never_changes_the_assigned_region() -> Result<()> {
                 secret_refs: vec![],
             })
             .await?;
-        let placements = Arc::new(LocalObjectPlacementStore::default());
+        let placements = TestOwnership::default();
         let actor = ActorKey {
             project_id: "default".into(),
             actor_name: "Counter".into(),
@@ -842,17 +1112,23 @@ async fn provisioning_never_changes_the_assigned_region() -> Result<()> {
         if existing {
             placements.set_owner(
                 &actor.storage_key(),
-                test_lease(&HostId::new("old-host")),
+                HostLease {
+                    expires_at_ms: 0,
+                    ..test_lease(&HostId::new("old-host"))
+                },
                 south,
             )?;
         }
-        let before = placements.get(&actor.storage_key()).await?;
+        let before = placements
+            .ownerships
+            .get_owner(&actor.storage_key())
+            .await?;
         let provisioner = Arc::new(FakeRoutingProvisioner {
             failed_regions,
             calls: Mutex::new(vec![]),
         });
         let service = ControlPlaneService::new(
-            placements.clone(),
+            placements.ownerships.clone(),
             auth,
             registry.clone(),
             issuer,
@@ -877,14 +1153,12 @@ async fn provisioning_never_changes_the_assigned_region() -> Result<()> {
         if let Some(region) = expected_region {
             let selected = result?;
             assert_eq!(selected.placement.home_region, region);
-            assert_eq!(placements.get(&actor.storage_key()).await?, before);
         } else {
             assert!(result.is_err());
             if expected_calls.len() == 2 {
                 let error = format!("{:#}", result.err().unwrap());
                 assert!(error.contains(south) && error.contains(central), "{error}");
             }
-            assert_eq!(placements.get(&actor.storage_key()).await?, before);
         }
     }
     Ok(())
@@ -925,7 +1199,7 @@ async fn application_credentials_work_without_postgres() -> Result<()> {
         )),
         issuer.clone(),
     )?;
-    let placements = Arc::new(LocalObjectPlacementStore::default());
+    let placements = TestOwnership::default();
     let host_id = fixture_host("fixture");
     let actor = ActorKey {
         project_id: "default".into(),
@@ -938,7 +1212,7 @@ async fn application_credentials_work_without_postgres() -> Result<()> {
         "north-america-east",
     )?;
     let service = ControlPlaneService::new(
-        placements,
+        placements.ownerships.clone(),
         auth,
         registry,
         issuer.clone(),
@@ -1007,7 +1281,7 @@ async fn socket_ticket_issuance_requires_api_key_and_cannot_delegate_backend_acc
     )?;
     let registry = Arc::new(LocalAdminRegistry::default());
     let admin = AdminService::new(Some("api-key".into()), registry.clone(), issuer.clone())?;
-    let placements = Arc::new(LocalObjectPlacementStore::default());
+    let placements = TestOwnership::default();
     let host_id = HostId::new(format!(
         "host.v3.{}.fixture",
         HostLaunchSpec {
@@ -1035,7 +1309,7 @@ async fn socket_ticket_issuance_requires_api_key_and_cannot_delegate_backend_acc
         "north-america-east",
     )?;
     let service = ControlPlaneService::new(
-        placements,
+        placements.ownerships.clone(),
         auth,
         registry,
         issuer.clone(),
@@ -1145,7 +1419,7 @@ async fn actor_discovery_authenticates_and_validates_each_request_contract() -> 
     )?;
     let registry = Arc::new(LocalAdminRegistry::default());
     let admin = AdminService::new(Some("api-key".into()), registry.clone(), issuer.clone())?;
-    let placements = Arc::new(LocalObjectPlacementStore::default());
+    let placements = TestOwnership::default();
     {
         let host = HostId::new(format!(
             "host.v3.{}.fixture",
@@ -1170,12 +1444,15 @@ async fn actor_discovery_authenticates_and_validates_each_request_contract() -> 
         };
         placements.set_owner(
             &actor.storage_key(),
-            test_lease(&host),
+            HostLease {
+                expires_at_ms: 0,
+                ..test_lease(&host)
+            },
             "north-america-east",
         )?;
     }
     let service = ControlPlaneService::new(
-        placements,
+        placements.ownerships.clone(),
         auth,
         registry,
         issuer.clone(),
@@ -1198,8 +1475,11 @@ async fn actor_discovery_authenticates_and_validates_each_request_contract() -> 
         .send()
         .await?;
     assert_eq!(registered.status(), reqwest::StatusCode::OK);
-    for suffix in ["find-actor", "find-websocket"] {
-        let url = format!("{origin}/v1/projects/default/actors/Counter/one/{suffix}");
+    for url in ["find-actor", "find-websocket"]
+        .map(|suffix| format!("{origin}/v1/projects/default/actors/Counter/one/{suffix}"))
+        .into_iter()
+        .chain([format!("{origin}/internal/socket-events")])
+    {
         for key in ["", "wrong-key"] {
             assert_eq!(
                 client
@@ -1285,7 +1565,7 @@ async fn deployment_reads_and_deletion_require_the_api_key() -> Result<()> {
         .await?;
     let (retired, _retired_rx) = tokio::sync::mpsc::unbounded_channel();
     let service = ControlPlaneService::new(
-        Arc::new(LocalObjectPlacementStore::default()),
+        TestOwnership::default().ownerships,
         auth,
         registry,
         issuer,
@@ -1373,7 +1653,7 @@ async fn contract_api_returns_the_current_deployments_contract() -> Result<()> {
         .token;
     let (retired, _retired_rx) = tokio::sync::mpsc::unbounded_channel();
     let service = ControlPlaneService::new(
-        Arc::new(LocalObjectPlacementStore::default()),
+        TestOwnership::default().ownerships,
         auth,
         registry,
         issuer,
@@ -1510,7 +1790,7 @@ async fn project_http_deployments_only_replace_and_retire_their_own_hosts() -> R
     let admin = AdminService::new(Some("api-key".into()), registry.clone(), issuer.clone())?;
     let (retired, mut retired_rx) = tokio::sync::mpsc::unbounded_channel();
     let service = ControlPlaneService::new(
-        Arc::new(LocalObjectPlacementStore::default()),
+        TestOwnership::default().ownerships,
         auth,
         registry,
         issuer,
@@ -1627,7 +1907,7 @@ async fn regional_discovery_allows_omitted_home_region() -> Result<()> {
                     .await?;
                 let admin =
                     AdminService::new(Some("api-key".into()), registry.clone(), issuer.clone())?;
-                let placements = Arc::new(LocalObjectPlacementStore::default());
+                let placements = TestOwnership::default();
                 let actor = ActorKey {
                     project_id: project.into(),
                     actor_name: "Room".into(),
@@ -1636,7 +1916,10 @@ async fn regional_discovery_allows_omitted_home_region() -> Result<()> {
                 if existing {
                     placements.set_owner(
                         &actor.storage_key(),
-                        test_lease(&HostId::new("old-host")),
+                        HostLease {
+                            expires_at_ms: 0,
+                            ..test_lease(&HostId::new("old-host"))
+                        },
                         "north-america-east",
                     )?;
                 }
@@ -1645,7 +1928,7 @@ async fn regional_discovery_allows_omitted_home_region() -> Result<()> {
                     calls: Mutex::new(vec![]),
                 });
                 let mut service = ControlPlaneService::new(
-                    placements,
+                    placements.ownerships.clone(),
                     auth,
                     registry,
                     issuer.clone(),
@@ -1706,29 +1989,18 @@ async fn regional_discovery_allows_omitted_home_region() -> Result<()> {
                     server.abort();
                     continue;
                 }
-                body["homeRegion"] = "north-america-east".into();
-                assert_eq!(
-                    client
+                for requested in ["north-america-east", "north-america-west"] {
+                    body["homeRegion"] = requested.into();
+                    let grant: serde_json::Value = client
                         .post(&url)
                         .bearer_auth("api-key")
                         .json(&body)
                         .send()
                         .await?
-                        .status(),
-                    reqwest::StatusCode::CONFLICT
-                );
-                if existing {
-                    body["homeRegion"] = "north-america-west".into();
-                    assert_eq!(
-                        client
-                            .post(&url)
-                            .bearer_auth("api-key")
-                            .json(&body)
-                            .send()
-                            .await?
-                            .status(),
-                        reqwest::StatusCode::CONFLICT
-                    );
+                        .error_for_status()?
+                        .json()
+                        .await?;
+                    assert_eq!(grant["homeRegion"], expected_region);
                 }
                 server.abort();
             }
@@ -1746,49 +2018,25 @@ fn local_document(digest: &str) -> serde_json::Value {
 
 #[test]
 fn socket_authorization_uses_actor_scope_without_reading_ownership() -> Result<()> {
-    struct RenewingPlacement(std::sync::atomic::AtomicU64, ObjectPlacement);
-    #[async_trait]
-    impl ObjectPlacementStore for RenewingPlacement {
-        async fn get_owner_with_hint(
-            &self,
-            object: &ActorStorageKey,
-        ) -> Result<(Option<ObjectPlacement>, Option<OwnershipHint>)> {
-            Ok((self.get(object).await?, None))
-        }
-        async fn get(&self, _: &ActorStorageKey) -> Result<Option<ObjectPlacement>> {
-            let mut placement = self.1.clone();
-            placement.lease.expires_at_ms +=
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(Some(placement))
-        }
-    }
     let actor = ActorKey {
         project_id: "p".into(),
         actor_name: "Room".into(),
         actor_id: "one".into(),
     };
     let host = HostId::new("host.v3.test.one");
-    let mut lease = test_lease(&host);
-    lease.expires_at_ms = crate::clock::Clock::now_ms(&crate::clock::SystemClock)? + 60_000;
+    let lease = test_lease(&host);
     let principal = ActorPrincipal {
         organization_id: Some("org-test".into()),
         actor: actor.clone(),
-        host_id: host.clone(),
+        host_id: host,
         session_id: lease.session_id.clone(),
         region: "us-east".into(),
         host_config_key: None,
         invocation: None,
+        slot: None,
     };
-    let placement = ObjectPlacement {
-        object: actor.storage_key(),
-        owner: host,
-        owner_epoch: 1,
-        home_region: principal.region.clone(),
-        state_version: 0,
-        state_object: None,
-        last_request_id: None,
-        lease,
-    };
+    let placements = TestOwnership::default();
+    placements.set_owner(&actor.storage_key(), lease, &principal.region)?;
     let issuer = test_issuer()?;
     let auth = ActorJwtVerifier::for_scope(
         issuer.verifier_keys_json()?,
@@ -1797,9 +2045,8 @@ fn socket_authorization_uses_actor_scope_without_reading_ownership() -> Result<(
         ActorTokenPurpose::ControlPlane,
         Duration::from_secs(60),
     )?;
-    let placement = Arc::new(RenewingPlacement(Default::default(), placement));
     let service = ControlPlaneService::new(
-        placement.clone(),
+        placements.ownerships.clone(),
         auth,
         Arc::new(LocalAdminRegistry::default()),
         issuer,
@@ -1809,7 +2056,7 @@ fn socket_authorization_uses_actor_scope_without_reading_ownership() -> Result<(
     let mut stale = principal.clone();
     stale.session_id = "other-session".into();
     service.authorize_socket_host(&stale, &actor)?;
-    assert_eq!(placement.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(placements.reads(), 0);
     stale.actor.actor_id = "another-actor".into();
     assert!(service.authorize_socket_host(&stale, &actor).is_err());
     Ok(())

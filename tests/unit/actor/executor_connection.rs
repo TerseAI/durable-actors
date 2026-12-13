@@ -55,7 +55,7 @@ async fn generic_executor_connects_before_code_and_hydrates_after_assignment() -
     let connection = warm
         .load(
             "/customer/actors.mjs",
-            &HashMap::from([("CUSTOMER_KEY".into(), "value".into())]),
+            serde_json::from_value(json!({"CUSTOMER_KEY": "value"}))?,
         )
         .await?;
     connection
@@ -1054,6 +1054,7 @@ fn invocation(id: &str, method: &str) -> ActorMethodInvocation {
         request_id: id.into(),
         method: method.into(),
         args: Default::default(),
+        caller: None,
     }
 }
 

@@ -2,7 +2,12 @@ use super::*;
 
 #[tokio::test]
 async fn memory_routes_follow_host_lifecycle() {
-    routes_follow_host_lifecycle(&MemoryRoutes::default()).await;
+    let routes = MemoryRoutes::default();
+    assert_eq!(
+        routes.sealed.policy().time_to_live(),
+        Some(Duration::from_secs(72 * 60 * 60))
+    );
+    routes_follow_host_lifecycle(&routes).await;
 }
 
 #[tokio::test]
@@ -52,7 +57,7 @@ async fn routes_follow_host_lifecycle(routes: &dyn RouteStore) {
         Some(RouteEntry::Draining(identity))
     );
 
-    let sealed = crate::placement::testing::sealed_owner(&actor, "north-america-east");
+    let sealed = crate::ownership::testing::sealed_owner(&actor, "north-america-east");
     routes.keep_sealed_owner(&actor, &sealed).await;
     let taken = routes
         .take_sealed_owner(&actor)
@@ -60,6 +65,10 @@ async fn routes_follow_host_lifecycle(routes: &dyn RouteStore) {
         .map(|owner| owner.placement());
     assert_eq!(taken, Some(sealed.placement()));
     assert!(routes.take_sealed_owner(&actor).await.is_none());
+
+    routes.keep_last_node(&actor, "node-a").await;
+    assert_eq!(routes.last_node(&actor).await.as_deref(), Some("node-a"));
+    assert_eq!(routes.last_node(&actor).await.as_deref(), Some("node-a"));
 }
 
 fn route(actor: &ActorKey, epoch: u64) -> CachedRoute {

@@ -21,6 +21,19 @@ pub(crate) enum ControlPlaneCommand {
     InvokeActor {
         call: crate::actor::ActorCall,
     },
+    RenewLease {
+        request: crate::host_leases::HostLeaseRequest,
+    },
+    ReleaseLease {
+        checkpoint: Option<crate::ownership::SessionCheckpoint>,
+    },
+    PublishLogManifest {
+        manifest: crate::bucket::LogManifest,
+    },
+    ListLogManifests {
+        actor: crate::actor::ActorKey,
+        epochs: Vec<u64>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -38,6 +51,15 @@ pub(crate) enum ControlPlaneCommandReply {
     },
     Invocation {
         outcome: serde_json::Value,
+    },
+    Lease {
+        lease: crate::host_leases::HostLease,
+    },
+    LogManifestPublished {
+        stored: bool,
+    },
+    LogManifests {
+        epochs: Vec<crate::bucket::EpochListing>,
     },
     Unit,
 }

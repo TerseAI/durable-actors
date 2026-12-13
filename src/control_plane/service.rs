@@ -1,6 +1,7 @@
 use crate::payload::JsonText;
 use crate::request_tracking::HostState;
-use crate::sandbox::assignment::{AssignmentOutcomeUnknown, InitialOperation};
+use crate::sandbox::assignment::{AssignmentDecline, AssignmentOutcomeUnknown, InitialOperation};
+use crate::sandbox::secrets::SecretsUnavailable;
 use std::{sync::Arc, time::Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -10,7 +11,6 @@ use tracing::{info, warn};
 
 use crate::{
     actor::{ActorKey, ActorSocketEvent},
-    bucket::OwnershipHint,
     clock::{Clock, SystemClock},
     grpc::proto::{
         ControlPlaneReply, ControlPlaneRequest,
@@ -20,40 +20,49 @@ use crate::{
     },
     host::HostId,
     host_leases::HostLease,
+    ownership::{ActorClaim, Claim, OwnershipHint, Ownerships},
     placement::{ObjectPlacement, ObjectPlacementStore},
-    platform_events::{NoPlatformEvents, PlatformEvents, deployments::DeploymentEvent},
+    platform_events::{
+        NoPlatformEvents, PlatformEvents, deployments::DeploymentEvent, sessions::SessionRevocation,
+    },
     sandbox::{
         EnsureHostRequest, HostSandboxRuntimeConfig, HostTermination, SandboxProvider,
-        TerminateHostsRequest,
+        SandboxRetired, TerminateHostsRequest,
     },
 };
 
 use super::{
-    MAX_CONTROL_PLANE_MESSAGE_BYTES,
+    DEFAULT_MAX_INVOKE_BYTES, MAX_CONTROL_PLANE_MESSAGE_BYTES,
     admin::{AdminRegistry, AdminService, HostLaunchSpec},
     auth::{ActorJwtVerifier, ActorPrincipal},
+    code_update::CodeUpdate,
     issuer::ActorJwtIssuer,
     protocol::{ControlPlaneCommand, ControlPlaneCommandReply, decode_command, encode_reply},
     routes::{RouteEntry, RouteIdentity},
 };
 
 const FALLBACK_REGION: &str = "north-america-central";
+/// The most owner epochs one manifest listing may ask for: a restore lists 64 at a time.
+const MAX_LISTED_EPOCHS: usize = 64;
 
 #[derive(Clone)]
 pub struct ControlPlaneService {
     pub(super) lifecycle: crate::actor_lifecycle::LifecycleStore,
     pub(super) region: Option<String>,
+    /// The largest call a client or actor may send: the invoke body, or an actor call's arguments.
+    pub(super) max_invoke_bytes: usize,
     runtime_access: Option<Arc<crate::bucket::access::RuntimeAccess>>,
     pub(super) routes: Arc<dyn super::routes::RouteStore>,
     pub(super) gateway: Option<super::gateway::Gateway>,
-    placements: Arc<dyn ObjectPlacementStore>,
+    ownerships: Arc<Ownerships>,
+    log_manifests: Option<Arc<dyn crate::bucket::ManifestStore>>,
     pub(super) auth: ActorJwtVerifier,
     host_token_issuer: ActorJwtIssuer,
     pub(super) registry: Arc<dyn AdminRegistry>,
     provisioner: Arc<dyn HostProvisioner>,
     alarms: Arc<dyn super::alarms::AlarmStore>,
-    socket_events: Option<Arc<dyn super::event_sink::SocketMessageEventSink>>,
     deployments: Arc<dyn PlatformEvents<DeploymentEvent>>,
+    session_events: Arc<dyn PlatformEvents<SessionRevocation>>,
     local_builds: Option<Arc<super::local_build::LocalBuilds>>,
     hosts: reqwest::Client,
 }
@@ -67,6 +76,14 @@ impl ControlPlaneService {
         self
     }
 
+    pub(crate) fn with_log_manifests(
+        mut self,
+        manifests: Option<Arc<dyn crate::bucket::ManifestStore>>,
+    ) -> Self {
+        self.log_manifests = manifests;
+        self
+    }
+
     pub(crate) fn with_runtime_access(
         mut self,
         access: Arc<crate::bucket::access::RuntimeAccess>,
@@ -76,7 +93,7 @@ impl ControlPlaneService {
     }
 
     pub(crate) fn new(
-        placements: Arc<dyn ObjectPlacementStore>,
+        ownerships: Arc<Ownerships>,
         auth: ActorJwtVerifier,
         registry: Arc<dyn AdminRegistry>,
         issuer: ActorJwtIssuer,
@@ -88,14 +105,16 @@ impl ControlPlaneService {
             gateway: None,
             routes: Arc::new(super::routes::MemoryRoutes::default()),
             region: None,
-            placements,
+            max_invoke_bytes: DEFAULT_MAX_INVOKE_BYTES,
+            ownerships,
+            log_manifests: None,
             auth,
             host_token_issuer: issuer,
             registry,
             provisioner,
             alarms: Arc::new(super::alarms::MemoryAlarmStore::default()),
-            socket_events: None,
             deployments: Arc::new(NoPlatformEvents),
+            session_events: Arc::new(NoPlatformEvents),
             local_builds: None,
             hosts: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -125,6 +144,14 @@ impl ControlPlaneService {
         self
     }
 
+    pub(super) fn with_session_events(
+        mut self,
+        events: Arc<dyn PlatformEvents<SessionRevocation>>,
+    ) -> Self {
+        self.session_events = events;
+        self
+    }
+
     /// Republishes every current deployment, covering those made before the analytics store
     /// received deployments and any whose event was lost.
     pub(super) async fn republish_deployments(&self) -> Result<()> {
@@ -141,20 +168,34 @@ impl ControlPlaneService {
         Ok(())
     }
 
+    /// Closes the actor's sockets opened with the subject's sessions, or every subject's, issued
+    /// before the returned Unix milliseconds.
+    pub(super) async fn revoke_sessions(
+        &self,
+        actor: &ActorKey,
+        subject: Option<&str>,
+    ) -> Result<i64> {
+        let at_ms = SystemClock.now_ms()?;
+        let revoked_before_ms = i64::try_from(at_ms)?;
+        if let Some(gateway) = &self.gateway {
+            let bus = &gateway.connections.bus;
+            bus.close_sessions(actor, subject, revoked_before_ms)
+                .await?;
+        }
+        self.session_events.record(SessionRevocation {
+            actor: actor.clone(),
+            subject: subject.map(str::to_owned),
+            at_ms,
+        });
+        Ok(revoked_before_ms)
+    }
+
     pub(crate) fn start_alarm_scheduler(
         &self,
         poll_interval: std::time::Duration,
         stop: tokio_util::sync::CancellationToken,
     ) {
         super::alarms::start(self.clone(), self.alarms.clone(), poll_interval, stop);
-    }
-
-    pub(crate) fn with_socket_event_sink(
-        mut self,
-        sink: Option<Arc<dyn super::event_sink::SocketMessageEventSink>>,
-    ) -> Self {
-        self.socket_events = sink;
-        self
     }
 
     pub fn into_internal_service(self) -> ActorControlPlaneServiceServer<Self> {
@@ -183,12 +224,14 @@ impl ControlPlaneService {
         update: &mut dyn super::admin::DeploymentUpdate,
         spec: &HostLaunchSpec,
         contract: Option<&super::contracts::PublicActorContract>,
+        code_update: CodeUpdate,
     ) -> Result<bool> {
         let previous = admin.current_deployment(&spec.project_id).await?;
         spec.validate()?;
         let replacing = previous.is_some();
         if let Some(previous) = previous {
-            self.terminate_deployment_hosts(&previous).await?;
+            self.replace_deployment_hosts(&previous, code_update)
+                .await?;
         }
         let changed = update.register(spec, contract).await?;
         self.deployments.record(DeploymentEvent::Published {
@@ -205,8 +248,10 @@ impl ControlPlaneService {
         admin: &AdminService,
         source: &HostLaunchSpec,
         supplied_contract: Option<&super::contracts::PublicActorContract>,
+        code_update: CodeUpdate,
     ) -> Result<bool> {
         source.validate()?;
+        code_update.validate()?;
         let mut update = admin.lock_deployment(&source.project_id).await?;
         self.ensure_project_access(&source.project_id).await?;
         self.ensure_organization_access(Some(&source.organization_id))
@@ -251,7 +296,7 @@ impl ControlPlaneService {
             .unwrap_or_default();
         self.provisioner.check_sandboxes(&prepared)?;
         let changed = self
-            .register_deployment(admin, update.as_mut(), &prepared, contract)
+            .register_deployment(admin, update.as_mut(), &prepared, contract, code_update)
             .await?;
         if let Some(build) = local_build {
             build.commit().await;
@@ -276,6 +321,28 @@ impl ControlPlaneService {
         });
         self.routes.remove_project(project_id).await;
         Ok(true)
+    }
+
+    async fn replace_deployment_hosts(
+        &self,
+        previous: &HostLaunchSpec,
+        code_update: CodeUpdate,
+    ) -> Result<()> {
+        if let Some(delay) = code_update.max_delay()
+            && self
+                .provisioner
+                .defer_host_retirement(previous, delay)
+                .await?
+        {
+            info!(
+                event = "actor_hosts_retirement_deferred",
+                project_id = %previous.project_id,
+                max_delay_ms = delay.as_millis() as u64,
+                "previous deployment hosts retire when idle"
+            );
+            return Ok(());
+        }
+        self.terminate_deployment_hosts(previous).await
     }
 
     pub(super) async fn terminate_deployment_hosts(&self, spec: &HostLaunchSpec) -> Result<()> {
@@ -322,6 +389,20 @@ impl ControlPlaneService {
             .await
     }
 
+    pub(super) async fn served_home_region(
+        &self,
+        actor: &ActorKey,
+        requested: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(requested) = requested else {
+            return Ok(None);
+        };
+        let spec = self.runtime_deployment(&actor.project_id).await?;
+        Ok(spec
+            .is_some_and(|spec| served_region(&spec, actor, self.region.as_deref(), requested))
+            .then(|| requested.into()))
+    }
+
     pub(super) fn validate_home_region(&self, assignment: Option<&str>) -> Result<()> {
         if let Some(assignment) = assignment {
             crate::placement::validate_region(assignment)?;
@@ -329,12 +410,7 @@ impl ControlPlaneService {
         Ok(())
     }
 
-    pub(super) fn deliver_socket_message_event(
-        &self,
-        actor: &ActorKey,
-        trigger_id: Option<String>,
-        event: &ActorSocketEvent,
-    ) {
+    pub(super) fn log_committed_socket_message(&self, actor: &ActorKey, event: &ActorSocketEvent) {
         let ActorSocketEvent::Message {
             connection_id,
             message,
@@ -342,19 +418,6 @@ impl ControlPlaneService {
         else {
             return;
         };
-        if let Some(sink) = self.socket_events.clone() {
-            let event = super::event_sink::SocketMessageEvent::new(
-                actor,
-                trigger_id,
-                connection_id,
-                message,
-            );
-            tokio::spawn(async move {
-                if let Err(error) = sink.deliver(event).await {
-                    warn!(error = %format!("{error:#}"), "actor socket message trigger delivery failed");
-                }
-            });
-        }
         info!(
             event = "actor_socket_message_committed",
             actor_name = %actor.actor_name,
@@ -379,16 +442,6 @@ impl ControlPlaneService {
         actor.validate()?;
         self.validate_home_region(home_region)?;
         if let Some(RouteEntry::Active(cached)) = self.routes.get(actor).await {
-            if let Some(assigned) = home_region
-                && (assigned != cached.placement.home_region
-                    || (!cached.overrides_regions
-                        && self
-                            .region
-                            .as_deref()
-                            .is_some_and(|region| region != assigned)))
-            {
-                return Err(RegionConflict.into());
-            }
             return self.issue_actor_target(
                 actor,
                 RoutedActor {
@@ -419,6 +472,18 @@ impl ControlPlaneService {
                     error
                 }
             })
+    }
+
+    /// Whether the actor has ever been activated, read without waking or creating it.
+    pub(super) async fn actor_exists(&self, actor: &ActorKey) -> Result<bool> {
+        if let Some(RouteEntry::Active(_)) = self.routes.get(actor).await {
+            return Ok(true);
+        }
+        Ok(self
+            .ownerships
+            .get_owner(&actor.storage_key())
+            .await?
+            .is_some())
     }
 
     fn issue_actor_target(
@@ -576,6 +641,40 @@ impl ControlPlaneService {
                 let outcome = super::invocation::invoke_from_host(self, &invocation).await;
                 Ok(ControlPlaneCommandReply::Invocation { outcome })
             }
+            ControlPlaneCommand::RenewLease { request } => {
+                ensure!(
+                    request.id == principal.host_id && request.session_id == principal.session_id,
+                    "host lease scope mismatch"
+                );
+                validate_host_route(&request.route)?;
+                let lease = self.ownerships.renew(&principal.actor, &request).await?;
+                Ok(ControlPlaneCommandReply::Lease { lease })
+            }
+            ControlPlaneCommand::ReleaseLease { checkpoint } => {
+                self.ownerships
+                    .release(
+                        &principal.actor,
+                        &principal.host_id,
+                        &principal.session_id,
+                        checkpoint,
+                    )
+                    .await?;
+                Ok(ControlPlaneCommandReply::Unit)
+            }
+            ControlPlaneCommand::PublishLogManifest { manifest } => {
+                ensure!(
+                    manifest.written_by(&principal.actor, &principal.session_id),
+                    "log manifest scope mismatch"
+                );
+                let stored = self.log_manifests()?.publish(&manifest).await?;
+                Ok(ControlPlaneCommandReply::LogManifestPublished { stored })
+            }
+            ControlPlaneCommand::ListLogManifests { actor, epochs } => {
+                ensure!(actor == principal.actor, "log manifest scope mismatch");
+                ensure!(epochs.len() <= MAX_LISTED_EPOCHS, "too many epochs listed");
+                let epochs = self.log_manifests()?.list(&actor, &epochs).await?;
+                Ok(ControlPlaneCommandReply::LogManifests { epochs })
+            }
             ControlPlaneCommand::RefreshStorageAccess => {
                 self.require_active_host(principal).await?;
                 let spec = self
@@ -583,10 +682,6 @@ impl ControlPlaneService {
                     .launch_spec(&principal.actor.project_id)
                     .await?
                     .context("deployment removed")?;
-                ensure!(
-                    principal.host_config_key.as_deref() == Some(spec.host_config_key().as_str()),
-                    "host deployment changed"
-                );
                 let tokens = self
                     .runtime_access
                     .as_ref()
@@ -595,7 +690,7 @@ impl ControlPlaneService {
                     .await?;
                 let replacement_token = self
                     .host_token_issuer
-                    .issue_host(
+                    .issue_host_in_slot(
                         &spec.organization_id,
                         &principal.host_id,
                         &principal.session_id,
@@ -605,6 +700,7 @@ impl ControlPlaneService {
                             .context("host configuration missing")?,
                         &principal.region,
                         &principal.actor,
+                        principal.slot.as_deref(),
                     )?
                     .token;
                 Ok(ControlPlaneCommandReply::StorageAccess {
@@ -628,9 +724,13 @@ impl ControlPlaneService {
         };
         let actor = &principal.actor;
         match report.kind {
-            LifecycleKind::Started | LifecycleKind::Heartbeat => {
-                self.routes.renew(actor, &identity).await
+            LifecycleKind::Started => {
+                self.routes.renew(actor, &identity).await;
+                if let Some(node) = self.provisioner.host_node(&principal.host_id).await {
+                    self.routes.keep_last_node(actor, &node).await;
+                }
             }
+            LifecycleKind::Heartbeat => self.routes.renew(actor, &identity).await,
             LifecycleKind::Draining => self.routes.put(actor, RouteEntry::Draining(identity)).await,
             LifecycleKind::Stopped => {
                 self.routes.put(actor, RouteEntry::Stopped(identity)).await;
@@ -643,7 +743,7 @@ impl ControlPlaneService {
     async fn keep_sealed_owner(&self, principal: &ActorPrincipal) {
         let actor = &principal.actor;
         match self
-            .placements
+            .ownerships
             .get_owner_with_hint(&actor.storage_key())
             .await
         {
@@ -677,6 +777,7 @@ impl ControlPlaneService {
         operation: Option<&InitialOperation>,
     ) -> Result<RoutedActor> {
         let deadline = tokio::time::Instant::now() + super::CONTROL_PLANE_REQUEST_TIMEOUT;
+        let mut failed = FailedHosts::default();
         loop {
             match self
                 .route_actor(
@@ -696,6 +797,13 @@ impl ControlPlaneService {
                     .await
                     .context("actor host is still shutting down; retry discovery")??;
                 }
+                Err(error) if error.is::<ClaimPending>() || error.is::<OwnershipHeld>() => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(failed.give_up(actor));
+                    }
+                    tokio::time::sleep(CLAIM_POLL_INTERVAL).await;
+                }
+                Err(error) if error.is::<HostFailed>() => failed.add(actor, error, deadline)?,
                 result => return result,
             }
         }
@@ -722,28 +830,26 @@ impl ControlPlaneService {
     ) -> Result<RoutedActor> {
         self.validate_home_region(home_region)?;
         let generation = self.routes.generation(&actor.project_id).await;
-        let spec = self
-            .runtime_deployment(&actor.project_id)
-            .await?
-            .context("project has no registered actor code")?;
+        let (spec, owner) = tokio::join!(
+            self.runtime_deployment(&actor.project_id),
+            self.current_owner(actor)
+        );
+        let spec = spec?.context("project has no registered actor code")?;
         let overrides_regions = spec
             .sandboxes
             .get(&actor.actor_name)
             .is_some_and(|options| options.regions.is_some());
-        if !overrides_regions && let (Some(default), Some(assigned)) = (&self.region, home_region) {
-            if default != assigned {
-                return Err(RegionConflict.into());
-            }
-        }
+        let home_region = home_region
+            .filter(|assigned| served_region(&spec, actor, self.region.as_deref(), assigned));
         if let Some(timings) = timings.as_deref_mut() {
             timings.deployment_loaded_at_ms = Some(timings.elapsed_ms());
         }
-        let (current, owner_hint) = self.current_owner(actor).await?;
-        if let (Some(assigned), Some(placement)) = (home_region, current.as_ref())
-            && assigned != placement.home_region
-        {
-            return Err(RegionConflict.into());
-        }
+        let (current, owner_hint) = owner?;
+        let home_region = home_region.filter(|assigned| {
+            current
+                .as_ref()
+                .is_none_or(|placement| placement.home_region == *assigned)
+        });
         let regions =
             placement_regions(&spec, actor, storage_region, home_region, current.as_ref())?;
         if let Some(timings) = timings.as_deref_mut() {
@@ -791,9 +897,14 @@ impl ControlPlaneService {
         if let Some(owner) = self.routes.take_sealed_owner(actor).await {
             return Ok((Some(owner.placement()), Some(owner)));
         }
-        self.placements
-            .get_owner_with_hint(&actor.storage_key())
-            .await
+        // A wake between the host sealing and its `Stopped` report finds no sealed owner yet.
+        let key = actor.storage_key();
+        let (owner, node) = tokio::join!(
+            self.ownerships.get_owner_with_hint(&key),
+            self.routes.last_node(actor)
+        );
+        let (placement, owner) = owner?;
+        Ok((placement, owner.map(|owner| owner.on_node(node))))
     }
 
     async fn provision_in_regions(
@@ -814,15 +925,24 @@ impl ControlPlaneService {
                 Ok(target) => return Ok(target),
                 Err(error)
                     if error.is::<AssignmentOutcomeUnknown>()
-                        || error.is::<super::organization_limits::AdmissionFailure>() =>
+                        || error.is::<super::organization_limits::AdmissionFailure>()
+                        || error.is::<HostFailed>()
+                        || error.is::<SecretsUnavailable>() =>
                 {
                     return Err(error);
                 }
                 Err(error) => {
-                    let current = self.placements.get_owner(&actor.storage_key()).await?;
+                    let now = SystemClock.now_ms()?;
+                    let current = self
+                        .ownerships
+                        .get_owner(&actor.storage_key())
+                        .await?
+                        .filter(|placement| placement.lease.expires_at_ms > now);
                     if let Some(placement) = &current {
                         if !regions.contains(&placement.home_region) {
-                            return Err(RegionConflict.into());
+                            return Err(
+                                RegionConflict::new(&placement.home_region, &regions).into()
+                            );
                         }
                         if let Some(mut target) = self.active_target(actor, &current, spec).await? {
                             target.host_state = HostState::Cold;
@@ -837,6 +957,8 @@ impl ControlPlaneService {
         Err(last_error.context("actor has no eligible sandbox region")?)
     }
 
+    /// Claims the actor for a new host before assigning one, so concurrent activations wait on the
+    /// claim instead of starting hosts that race for it.
     async fn ensure_actor_host(
         &self,
         actor: &ActorKey,
@@ -849,21 +971,48 @@ impl ControlPlaneService {
         let region = current
             .map(|p| p.home_region.clone())
             .unwrap_or_else(|| requested_region.to_owned());
-        let (lease, owner_epoch, initial_reply) = self
+        let host = new_host_id(&spec.host_config_key());
+        let session = uuid::Uuid::new_v4().to_string();
+        let claim = match self
+            .ownerships
+            .claim(actor, &host, &session, &region, owner_hint.cloned())
+            .await?
+        {
+            Claim::Won(claim) => claim,
+            Claim::Held => return Err(OwnershipHeld.into()),
+        };
+        let node = owner_hint.and_then(OwnershipHint::node);
+        let (lease, owner_epoch, initial_reply) = match self
             .provisioner
-            .ensure_actor_host(
-                spec,
-                &region,
-                actor,
-                current.is_none(),
-                owner_hint,
-                operation,
-            )
-            .await?;
+            .ensure_actor_host(spec, &region, actor, &claim, node, operation)
+            .await
+        {
+            Ok(ready) => ready,
+            Err(error) if error.is::<Unassigned>() => {
+                self.release_claim(&claim).await;
+                return Err(error);
+            }
+            Err(error) if error.is::<AssignmentOutcomeUnknown>() => return Err(error),
+            Err(error) if crate::sandbox::assignment::worth_another_sandbox(&error) => {
+                // The sandbox ran nothing and is retired, so the next host need not wait out its lease.
+                self.release_claim(&claim).await;
+                return Err(error.context(HostFailed));
+            }
+            Err(error) => return Err(error.context(HostFailed)),
+        };
         ensure!(
-            owner_epoch > 0,
-            "host readiness returned no ownership epoch"
+            owner_epoch == claim.record.epoch
+                && lease.id == claim.record.lease.id
+                && lease.session_id == claim.record.lease.session_id,
+            "host readiness does not match its ownership claim"
         );
+        let ownerships = self.ownerships.clone();
+        let (routed, ready) = (actor.clone(), lease.clone());
+        tokio::spawn(async move {
+            if let Err(error) = ownerships.record_route(&routed, &ready).await {
+                warn!(error = %format!("{error:#}"), "claimed host route left to its first renewal");
+            }
+        });
         Ok(RoutedActor {
             initial_reply,
             host_state: HostState::Cold,
@@ -879,6 +1028,33 @@ impl ControlPlaneService {
             },
             host_config_key: spec.host_config_key(),
         })
+    }
+
+    /// Gives back a claim no host received, leaving the record as its predecessor sealed it.
+    async fn release_claim(&self, claim: &ActorClaim) {
+        let unchanged = crate::ownership::SessionCheckpoint {
+            snapshot: claim.record.base.clone(),
+            progress: claim.progress,
+        };
+        let lease = &claim.record.lease;
+        if let Err(error) = self
+            .ownerships
+            .release(
+                &claim.record.actor,
+                &lease.id,
+                &lease.session_id,
+                Some(unchanged),
+            )
+            .await
+        {
+            warn!(error = %format!("{error:#}"), "unassigned ownership claim left to expire");
+        }
+    }
+
+    fn log_manifests(&self) -> Result<&Arc<dyn crate::bucket::ManifestStore>> {
+        self.log_manifests
+            .as_ref()
+            .context("Rapid log manifests are not configured")
     }
 
     async fn require_active_host(&self, principal: &ActorPrincipal) -> Result<HostLease> {
@@ -902,7 +1078,7 @@ impl ControlPlaneService {
     }
 
     async fn current_placement(&self, actor: &ActorKey) -> Result<ObjectPlacement> {
-        self.placements
+        self.ownerships
             .get_owner(&actor.storage_key())
             .await?
             .context("actor has no current placement")
@@ -917,9 +1093,10 @@ impl ControlPlaneService {
         let Some(placement) = current else {
             return Ok(None);
         };
-        if !host_matches_config(&placement.owner, &spec.host_config_key()) {
+        let Some(config_key) = host_config_key(&placement.owner) else {
             return Ok(None);
-        }
+        };
+        let current_code = config_key == spec.host_config_key();
         let lease = &placement.lease;
         if lease.id != placement.owner
             || lease.expires_at_ms <= crate::clock::Clock::now_ms(&crate::clock::SystemClock)?
@@ -927,9 +1104,10 @@ impl ControlPlaneService {
             return Ok(None);
         }
         let identity = RouteIdentity::of(placement);
+        let route = self.routes.get(actor).await;
         if let Some(RouteEntry::Draining(shutting_down) | RouteEntry::Stopped(shutting_down)) =
-            self.routes.get(actor).await
-            && shutting_down == identity
+            &route
+            && *shutting_down == identity
         {
             return Err(ShuttingDownHost {
                 lease: lease.clone(),
@@ -937,12 +1115,36 @@ impl ControlPlaneService {
             }
             .into());
         }
+        if lease.route.is_empty() {
+            // A claim's route is published once its host is ready, and stored by its first renewal.
+            return match route {
+                Some(RouteEntry::Active(route))
+                    if RouteIdentity::of(&route.placement) == identity =>
+                {
+                    Ok(Some(RoutedActor {
+                        initial_reply: None,
+                        host_state: HostState::Warm,
+                        placement: route.placement,
+                        host_config_key: config_key.into(),
+                    }))
+                }
+                _ => Err(ClaimPending.into()),
+            };
+        }
+        if !current_code
+            && !self
+                .provisioner
+                .retirement_deferred(&placement.owner)
+                .await?
+        {
+            return Ok(None);
+        }
         self.provisioner.wait_ready(&placement.owner).await?;
         Ok(Some(RoutedActor {
             initial_reply: None,
             host_state: HostState::Warm,
             placement: placement.clone(),
-            host_config_key: spec.host_config_key(),
+            host_config_key: config_key.into(),
         }))
     }
 }
@@ -960,6 +1162,124 @@ impl std::fmt::Display for ShuttingDownHost {
 }
 
 impl std::error::Error for ShuttingDownHost {}
+
+const CLAIM_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Another host's lease on the actor is live.
+#[derive(Debug)]
+struct OwnershipHeld;
+
+impl std::fmt::Display for OwnershipHeld {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("another host holds the actor")
+    }
+}
+
+impl std::error::Error for OwnershipHeld {}
+
+/// The actor is claimed for a host that is not ready yet.
+#[derive(Debug)]
+struct ClaimPending;
+
+impl std::fmt::Display for ClaimPending {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("actor host is still starting")
+    }
+}
+
+impl std::error::Error for ClaimPending {}
+
+/// The hosts one request may start for its actor before it fails.
+const MAX_HOSTS_PER_REQUEST: u32 = 3;
+
+/// The hosts a request started for its actor that did not become ready.
+#[derive(Default)]
+struct FailedHosts {
+    count: u32,
+    last: Option<anyhow::Error>,
+}
+
+impl FailedHosts {
+    /// Counts a failed host. Fails the request unless another host may fare better in time.
+    fn add(
+        &mut self,
+        actor: &ActorKey,
+        error: anyhow::Error,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        self.count += 1;
+        let another = self.count < MAX_HOSTS_PER_REQUEST
+            && tokio::time::Instant::now() < deadline
+            && crate::sandbox::assignment::worth_another_sandbox(&error);
+        self.last = Some(error);
+        if another {
+            Ok(())
+        } else {
+            Err(self.give_up(actor))
+        }
+    }
+
+    /// Why the request stops waiting for a host: the cause is logged here, once, and the caller
+    /// is told that the actor did not start, with the reason its host gave if it gave one.
+    fn give_up(&self, actor: &ActorKey) -> anyhow::Error {
+        let Some(error) = &self.last else {
+            return anyhow::anyhow!("actor host is still starting; retry discovery");
+        };
+        let decline = error.downcast_ref::<AssignmentDecline>();
+        warn!(
+            event = "actor_start_failed",
+            project_id = %actor.project_id,
+            actor_name = %actor.actor_name,
+            actor_id = %actor.actor_id,
+            hosts = self.count,
+            reason = decline.map(|decline| decline.reason.as_str()),
+            reason_message = decline.map(|decline| decline.message.as_str()),
+            error = %format!("{error:#}"),
+            "actor could not be started"
+        );
+        ActorStartFailed(decline.cloned()).into()
+    }
+}
+
+/// Every host the request started for the actor failed before running anything.
+#[derive(Debug)]
+pub(crate) struct ActorStartFailed(pub Option<AssignmentDecline>);
+
+impl std::fmt::Display for ActorStartFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the actor could not be started; its call did not run")
+    }
+}
+
+impl std::error::Error for ActorStartFailed {}
+
+/// Provisioning failed before any host received the claim, so the claim can be given back.
+#[derive(Debug)]
+pub(crate) struct Unassigned;
+
+impl std::fmt::Display for Unassigned {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("no host was assigned the actor")
+    }
+}
+
+impl std::error::Error for Unassigned {}
+
+/// A host that may have received the claim did not become ready, and ran nothing.
+#[derive(Debug)]
+struct HostFailed;
+
+impl std::fmt::Display for HostFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the actor's host did not become ready")
+    }
+}
+
+impl std::error::Error for HostFailed {}
+
+pub(crate) fn new_host_id(config_key: &str) -> HostId {
+    HostId::new(format!("host.v3.{config_key}.{}", uuid::Uuid::new_v4()))
+}
 
 fn select_target_region(current: Option<&ObjectPlacement>, requested: &str) -> Result<String> {
     if let Some(placement) = current {
@@ -984,8 +1304,10 @@ fn placement_regions(
     if let Some(region) =
         assignment.or_else(|| current.map(|placement| placement.home_region.as_str()))
     {
-        if allowed.is_some_and(|regions| !regions.iter().any(|allowed| allowed == region)) {
-            return Err(RegionConflict.into());
+        if let Some(regions) = allowed
+            && !regions.iter().any(|allowed| allowed == region)
+        {
+            return Err(RegionConflict::new(region, regions).into());
         }
         return Ok(vec![region.into()]);
     }
@@ -1003,13 +1325,46 @@ fn placement_regions(
     Ok(regions)
 }
 
+/// A requested homeRegion is a hint: one this deployment cannot serve falls back to the actor's
+/// owner region, then the class's allowed regions, then the control-plane region.
+fn served_region(
+    spec: &HostLaunchSpec,
+    actor: &ActorKey,
+    control_plane: Option<&str>,
+    region: &str,
+) -> bool {
+    match spec
+        .sandboxes
+        .get(&actor.actor_name)
+        .and_then(|options| options.regions.as_ref())
+    {
+        Some(allowed) => allowed.iter().any(|allowed| allowed == region),
+        None => control_plane.is_none_or(|served| served == region),
+    }
+}
+
 #[derive(Debug)]
-pub(super) struct RegionConflict;
+pub(super) struct RegionConflict {
+    region: String,
+    allowed: Vec<String>,
+}
+
+impl RegionConflict {
+    fn new(region: &str, allowed: &[String]) -> Self {
+        Self {
+            region: region.into(),
+            allowed: allowed.to_vec(),
+        }
+    }
+}
 
 impl std::fmt::Display for RegionConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "homeRegion conflicts with the control-plane region, allowed sandbox regions, or existing actor ownership",
+        write!(
+            f,
+            "actor home region {} is not among the allowed regions {}",
+            self.region,
+            self.allowed.join(", ")
         )
     }
 }
@@ -1035,6 +1390,21 @@ pub(crate) trait HostProvisioner: Send + Sync {
         Ok(())
     }
 
+    /// Leaves `spec`'s hosts serving until idle or `delay`; `false` means the caller must
+    /// terminate them now.
+    async fn defer_host_retirement(
+        &self,
+        _spec: &HostLaunchSpec,
+        _delay: std::time::Duration,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Whether `host`, on replaced code, may keep serving until its deferred retirement.
+    async fn retirement_deferred(&self, _host: &HostId) -> Result<bool> {
+        Ok(false)
+    }
+
     async fn host_node(&self, _host: &HostId) -> Option<String> {
         None
     }
@@ -1044,8 +1414,8 @@ pub(crate) trait HostProvisioner: Send + Sync {
         spec: &HostLaunchSpec,
         region: &str,
         actor: &ActorKey,
-        new_actor: bool,
-        owner_hint: Option<&OwnershipHint>,
+        claim: &ActorClaim,
+        node: Option<&str>,
         operation: Option<&InitialOperation>,
     ) -> Result<(HostLease, u64, Option<JsonText>)>;
     async fn terminate_hosts(
@@ -1172,6 +1542,26 @@ impl HostProvisioner for SandboxHostProvisioner {
         }
     }
 
+    async fn defer_host_retirement(
+        &self,
+        spec: &HostLaunchSpec,
+        delay: std::time::Duration,
+    ) -> Result<bool> {
+        let Some(pool) = &self.pool else {
+            return Ok(false);
+        };
+        pool.retire_config_after(&spec.host_config_key(), delay)
+            .await?;
+        Ok(true)
+    }
+
+    async fn retirement_deferred(&self, host: &HostId) -> Result<bool> {
+        match &self.pool {
+            Some(pool) => pool.retirement_deferred(host.as_str()).await,
+            None => Ok(false),
+        }
+    }
+
     async fn host_node(&self, host: &HostId) -> Option<String> {
         let pool = self.pool.as_ref()?;
         pool.host_node(host.as_str())
@@ -1186,11 +1576,11 @@ impl HostProvisioner for SandboxHostProvisioner {
         spec: &HostLaunchSpec,
         region: &str,
         actor: &ActorKey,
-        new_actor: bool,
-        owner_hint: Option<&OwnershipHint>,
+        claim: &ActorClaim,
+        node: Option<&str>,
         operation: Option<&InitialOperation>,
     ) -> Result<(HostLease, u64, Option<JsonText>)> {
-        self.launch(spec, region, actor, new_actor, owner_hint, operation)
+        self.launch(spec, region, actor, claim, node, operation)
             .await
     }
 
@@ -1202,7 +1592,9 @@ impl HostProvisioner for SandboxHostProvisioner {
         if let Some(pool) = &self.pool {
             return Ok(HostTermination {
                 provider: "gke".into(),
-                resource_ids: pool.retire_config(&spec.host_config_key()).await?,
+                resource_ids: pool
+                    .retire_config(&spec.host_config_key(), &spec.project_id)
+                    .await?,
             });
         }
         self.provider
@@ -1220,16 +1612,13 @@ impl SandboxHostProvisioner {
         spec: &HostLaunchSpec,
         region: &str,
         actor: &ActorKey,
-        new_actor: bool,
-        owner_hint: Option<&OwnershipHint>,
+        claim: &ActorClaim,
+        node: Option<&str>,
         operation: Option<&InitialOperation>,
     ) -> Result<(HostLease, u64, Option<JsonText>)> {
         let started_at = Instant::now();
-        let mut request = self.request(spec, region, actor)?;
+        let mut request = self.request(spec, region, actor, claim)?;
         request.initial_operation = operation.cloned();
-        request.actor_is_new = new_actor;
-        request.owner_hint = owner_hint.map(serde_json::to_string).transpose()?;
-        let node = owner_hint.and_then(OwnershipHint::node);
         let Some(admission) = &self.admission else {
             return self
                 .provision(spec, region, actor, request, node, started_at)
@@ -1239,7 +1628,8 @@ impl SandboxHostProvisioner {
         let organization = &spec.organization_id;
         admission
             .reserve(organization, actor, &host, &session)
-            .await?;
+            .await
+            .context(Unassigned)?;
         let launched = self
             .provision(spec, region, actor, request, node, started_at)
             .await;
@@ -1251,6 +1641,40 @@ impl SandboxHostProvisioner {
         launched
     }
 
+    /// Signs the host's token naming a slot, the pod UID the node cache finds its database by.
+    fn slot_token(
+        &self,
+        spec: &HostLaunchSpec,
+        region: &str,
+        actor: &ActorKey,
+        request: &EnsureHostRequest,
+    ) -> crate::sandbox::SlotToken {
+        let issuer = self.issuer.clone();
+        let (organization, host, session) = (
+            spec.organization_id.clone(),
+            request.host_id.clone(),
+            request.session_id.clone(),
+        );
+        let (config, region, actor) = (
+            request.host_config_key.clone(),
+            region.to_owned(),
+            actor.clone(),
+        );
+        crate::sandbox::SlotToken(std::sync::Arc::new(move |slot| {
+            Ok(issuer
+                .issue_host_in_slot(
+                    &organization,
+                    &host,
+                    &session,
+                    &config,
+                    &region,
+                    &actor,
+                    Some(slot),
+                )?
+                .token)
+        }))
+    }
+
     async fn provision(
         &self,
         spec: &HostLaunchSpec,
@@ -1260,6 +1684,8 @@ impl SandboxHostProvisioner {
         node: Option<&str>,
         started_at: Instant,
     ) -> Result<(HostLease, u64, Option<JsonText>)> {
+        // The sandbox is the actor's from here, so its startup and database restore count as the actor's usage.
+        let claimed_at_ms = SystemClock.now_ms()?;
         let token = async {
             match &self.runtime_access {
                 Some(access) => Ok(Some(
@@ -1287,7 +1713,21 @@ impl SandboxHostProvisioner {
             }
         };
         let (runtime_config, spare) = tokio::join!(token, spare);
-        request.spare = spare?;
+        request.spare = spare.context(Unassigned)?;
+        let spare_miss = match (&self.pool, &request.spare) {
+            (Some(pool), None) => Some(pool.miss(spec, &request.resources).as_str()),
+            _ => None,
+        };
+        let in_slot = self.slot_token(spec, region, actor, &request);
+        // A sandbox created for this host has no pod UID yet, so its provider names the slot.
+        match request
+            .spare
+            .as_ref()
+            .and_then(|spare| crate::sandbox::slot_of(&spare.resource_id))
+        {
+            Some(slot) => request.host_token = (in_slot.0)(slot).context(Unassigned)?,
+            None => request.slot_token = Some(in_slot),
+        }
         if let Some(pool) = &self.pool {
             if request.spare.is_none() {
                 pool.reserve_host(
@@ -1296,7 +1736,8 @@ impl SandboxHostProvisioner {
                     &spec.host_config_key(),
                     Some(actor),
                 )
-                .await?;
+                .await
+                .context(Unassigned)?;
             }
         }
         request.runtime_config = match runtime_config {
@@ -1305,23 +1746,28 @@ impl SandboxHostProvisioner {
                 if let Some(pool) = &self.pool {
                     let _ = pool.failed(request.host_id.as_str()).await;
                 }
-                return Err(error);
+                return Err(error.context(Unassigned));
             }
         };
         if let Some(operation) = &mut request.initial_operation {
             operation.routing_ms += elapsed_ms(started_at);
         }
-        let handle = match self.provider.ensure_host(&request).await {
+        let handle = match self.ensure_host(&request).await {
             Ok(handle) => handle,
             Err(error) => {
                 if let Some(pool) = &self.pool {
                     let _ = pool.failed(request.host_id.as_str()).await;
+                }
+                // Reported where the read failed; no host received the claim.
+                if error.is::<SecretsUnavailable>() {
+                    return Err(error.context(Unassigned));
                 }
                 warn!(
                     event = "actor_host_provisioning",
                     project_id = %spec.project_id,
                     region,
                     host_id = %request.host_id,
+                    spare_miss,
                     started_at_ms = 0,
                     completed_at_ms = elapsed_ms(started_at),
                     outcome = "provider_failed",
@@ -1349,28 +1795,38 @@ impl SandboxHostProvisioner {
                 let provisioning = provisioning
                     .as_ref()
                     .context("provider did not identify the assigned sandbox")?;
-                pool.remember(
-                    lease.id.as_str(),
-                    &spec.host_config_key(),
-                    &crate::sandbox::SpareHandle {
-                        node: request
-                            .spare
-                            .as_ref()
-                            .map(|spare| spare.node.clone())
-                            .unwrap_or_default(),
-                        control_route: String::new(),
-                        control_token: String::new(),
-                        name: request
-                            .spare
-                            .as_ref()
-                            .map(|spare| spare.name.clone())
-                            .unwrap_or_else(|| format!("do-actor-{}", request.session_id)),
-                        resource_id: provisioning.resource_id.clone(),
-                        route: lease.route.clone(),
-                        canonical_region: region.into(),
-                    },
-                )
-                .await?;
+                let sandbox = request
+                    .spare
+                    .as_ref()
+                    .map(|spare| spare.name.clone())
+                    .unwrap_or_else(|| format!("do-actor-{}", request.session_id));
+                let remembered = pool
+                    .remember(
+                        lease.id.as_str(),
+                        &spec.host_config_key(),
+                        &crate::sandbox::SpareHandle {
+                            node: request
+                                .spare
+                                .as_ref()
+                                .map(|spare| spare.node.clone())
+                                .unwrap_or_default(),
+                            control_route: String::new(),
+                            control_token: String::new(),
+                            name: sandbox.clone(),
+                            resource_id: provisioning.resource_id.clone(),
+                            route: lease.route.clone(),
+                            canonical_region: region.into(),
+                        },
+                    )
+                    .await;
+                match remembered {
+                    // The operation ran on a host that is now stopping; its caller still gets the reply.
+                    Err(error) if handle.initial_reply.is_some() && error.is::<SandboxRetired>() => {
+                        info!(event = "actor_host_retired_during_assignment", host_id = %lease.id, "actor host was retired while its first operation ran");
+                    }
+                    remembered => remembered?,
+                }
+                pool.record_claim(actor, &sandbox, &request.resources, claimed_at_ms);
             }
             anyhow::Ok(lease)
         }
@@ -1397,6 +1853,7 @@ impl SandboxHostProvisioner {
             provider = provisioning.as_ref().map(|value| value.provider.as_str()).unwrap_or("unknown"),
             provider_resource_id = provisioning.as_ref().map(|value| value.resource_id.as_str()).unwrap_or(""),
             provider_reused = provisioning.as_ref().is_some_and(|value| value.reused),
+            spare_miss,
             preferred_node = node.unwrap_or(""),
             spare_node = request.spare.as_ref().map(|spare| spare.node.as_str()).unwrap_or(""),
             started_at_ms = 0,
@@ -1412,6 +1869,7 @@ impl SandboxHostProvisioner {
             provider_host_ready_observed_at_ms = provisioning.as_ref().and_then(|value| value.host_ready_observed_at_ms),
             provider_route_read_at_ms = provisioning.as_ref().and_then(|value| value.route_read_at_ms),
             provider_provider_completed_at_ms = provisioning.as_ref().map(|value| value.completed_at_ms),
+            secrets_ms = provisioning.as_ref().and_then(|value| value.secrets_ms),
             lease_validated_at_ms,
             completed_at_ms = elapsed_ms(started_at),
             outcome = "ready",
@@ -1420,11 +1878,27 @@ impl SandboxHostProvisioner {
         Ok((lease, owner_epoch, handle.initial_reply))
     }
 
+    /// Assigns the host, holding the claim on its sandbox for as long as the assignment takes.
+    async fn ensure_host(
+        &self,
+        request: &EnsureHostRequest,
+    ) -> Result<crate::sandbox::ActorHostHandle> {
+        let assignment = self.provider.ensure_host(request);
+        match &self.pool {
+            Some(pool) => {
+                pool.while_claimed(request.host_id.as_str(), assignment)
+                    .await
+            }
+            None => assignment.await,
+        }
+    }
+
     fn request(
         &self,
         spec: &HostLaunchSpec,
         region: &str,
         actor: &ActorKey,
+        claim: &ActorClaim,
     ) -> Result<EnsureHostRequest> {
         let options = spec
             .sandboxes
@@ -1433,8 +1907,8 @@ impl SandboxHostProvisioner {
             .unwrap_or_default();
         options.validate()?;
         let config_key = spec.host_config_key();
-        let host_id = HostId::new(format!("host.v3.{}.{}", config_key, uuid::Uuid::new_v4()));
-        let session_id = uuid::Uuid::new_v4().to_string();
+        let host_id = claim.record.lease.id.clone();
+        let session_id = claim.record.lease.session_id.clone();
         let host_token = self
             .issuer
             .issue_host(
@@ -1448,8 +1922,7 @@ impl SandboxHostProvisioner {
             .token;
         Ok(EnsureHostRequest {
             initial_operation: None,
-            actor_is_new: false,
-            owner_hint: None,
+            ownership_claim: Some(serde_json::to_string(claim)?),
             actor: Some(actor.clone()),
             code_snapshot: spec.code_snapshot.clone(),
             spare: None,
@@ -1460,6 +1933,7 @@ impl SandboxHostProvisioner {
             host_id,
             session_id,
             host_token,
+            slot_token: None,
             jwt_public_keys: self.issuer.verifier_keys_json()?,
             control_plane_url: self.runtime.control_plane_url.clone(),
             otlp_endpoint: self.runtime.otlp_endpoint.clone(),
@@ -1534,7 +2008,12 @@ fn elapsed_ms(started_at: Instant) -> f64 {
 }
 
 fn host_matches_config(host: &HostId, config_key: &str) -> bool {
-    host.as_str().starts_with(&format!("host.v3.{config_key}."))
+    host_config_key(host) == Some(config_key)
+}
+
+fn host_config_key(host: &HostId) -> Option<&str> {
+    let (config_key, _) = host.as_str().strip_prefix("host.v3.")?.rsplit_once('.')?;
+    Some(config_key)
 }
 
 fn validate_host_route(route: &str) -> Result<()> {

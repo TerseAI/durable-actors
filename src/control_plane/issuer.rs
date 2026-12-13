@@ -112,7 +112,12 @@ impl ActorJwtIssuer {
         project_id: String,
         subject: String,
         deadline_ms: i64,
+        scope: super::session::SessionScope,
     ) -> Result<IssuedActorToken> {
+        ensure!(
+            subject != super::session::INVOKE_KEY_SUBJECT,
+            "session subject {subject} is reserved"
+        );
         let now = unix_millis()? / 1000;
         let expires_at = (deadline_ms / 1000).min(self.session_deadline(now)?);
         let session = super::session::ActorSession {
@@ -125,6 +130,9 @@ impl ActorJwtIssuer {
             iat: now,
             nbf: now,
             expires_at,
+            actor_name: scope.actor_name,
+            actor_id: scope.actor_id,
+            metadata: scope.metadata,
         };
         session.validate(now)?;
         let token = self.sign(&session)?;
@@ -152,6 +160,9 @@ impl ActorJwtIssuer {
             iat: now,
             nbf: now,
             expires_at: self.session_deadline(now)?,
+            actor_name: None,
+            actor_id: None,
+            metadata: None,
         };
         session.validate(now)?;
         Ok(session)
@@ -234,6 +245,30 @@ impl ActorJwtIssuer {
         region: &str,
         actor: &ActorKey,
     ) -> Result<IssuedActorToken> {
+        self.issue_host_in_slot(
+            organization_id,
+            host_id,
+            session_id,
+            host_config_key,
+            region,
+            actor,
+            None,
+        )
+    }
+
+    /// A host token that also names the node slot of the sandbox the host runs in, so the node
+    /// cache moves databases only through the slot the control plane assigned.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn issue_host_in_slot(
+        &self,
+        organization_id: &str,
+        host_id: &HostId,
+        session_id: &str,
+        host_config_key: &str,
+        region: &str,
+        actor: &ActorKey,
+        slot: Option<&str>,
+    ) -> Result<IssuedActorToken> {
         actor.validate()?;
         let now_ms = unix_millis()?;
         let expires_at_ms =
@@ -256,6 +291,7 @@ impl ActorJwtIssuer {
             nbf: now_ms / 1000,
             exp: expires_at_ms / 1000,
             invocation: None,
+            slot: slot.map(str::to_owned),
             telemetry: Some(TelemetryClaims {
                 project_id: actor.project_id.clone(),
                 actor_name: actor.actor_name.clone(),
@@ -308,6 +344,7 @@ impl ActorJwtIssuer {
             exp: expires_at,
             actor: actor.clone(),
             telemetry: None,
+            slot: None,
             invocation: Some(ActorInvocationCapability {
                 route: super::gateway::backend_origin(route)?.to_string(),
                 actor: actor.clone(),
@@ -361,6 +398,8 @@ struct ActorJwtClaims {
     exp: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     invocation: Option<ActorInvocationCapability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot: Option<String>,
     // Top-level copies of the actor key so the telemetry collector can read them as flat claims.
     #[serde(flatten)]
     telemetry: Option<TelemetryClaims>,

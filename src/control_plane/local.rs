@@ -21,7 +21,7 @@ use tracing::{Span, info, info_span};
 
 use crate::{
     bucket::{
-        Bucket, FileBucket, GcsBucket, RuntimeStorage,
+        Bucket, FileBucket, GcsBucket, RuntimeStorageReader,
         access::{BucketLocation, RuntimeAccess},
     },
     clock::SystemClock,
@@ -49,6 +49,16 @@ pub struct DevOptions {
     pub project: PathBuf,
     #[arg(long, env = "DURABLE_ACTORS_PORT", default_value_t = 7100)]
     pub port: u16,
+    /// Address to listen on. Anything beyond loopback requires DURABLE_ACTORS_SECRET.
+    #[arg(
+        long,
+        env = "DURABLE_ACTORS_LISTEN_ADDRESS",
+        default_value = "127.0.0.1"
+    )]
+    pub listen_address: std::net::IpAddr,
+    /// Origin clients reach this server at, for WebSocket and export URLs.
+    #[arg(long, env = "DURABLE_ACTORS_PUBLIC_URL")]
+    pub public_url: Option<String>,
     #[arg(long, env = "DURABLE_ACTORS_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
     #[arg(long, env = "DURABLE_ACTORS_ENTRYPOINT")]
@@ -60,6 +70,9 @@ pub struct DevOptions {
         default_value = "local"
     )]
     pub storage: DevStorage,
+    /// Keeps actor ownership and alarms in PostgreSQL instead of the bucket and a local file.
+    #[arg(long, env = "DURABLE_ACTORS_POSTGRES_URL")]
+    pub postgres_url: Option<String>,
     #[arg(long, env = "DURABLE_ACTORS_LOCAL_HOST_BINARY")]
     pub host_binary: Option<PathBuf>,
     #[arg(
@@ -126,10 +139,23 @@ pub async fn serve_local(
         .clone()
         .unwrap_or_else(|| project.join(".durable-actors"));
     let _lock = prepare_directory(&directory)?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, options.port))
+    ensure!(
+        options.listen_address.is_loopback() || options.api_key.is_some(),
+        "listening beyond loopback requires DURABLE_ACTORS_SECRET"
+    );
+    let listener = TcpListener::bind((options.listen_address, options.port))
         .await
         .context("bind local runtime; use --port to select another port")?;
-    let origin = format!("http://{}", listener.local_addr()?);
+    let origin = local_origin(listener.local_addr()?);
+    options.public_url = options
+        .public_url
+        .as_deref()
+        .map(|url| {
+            super::process::validated_http_url(url, "DURABLE_ACTORS_PUBLIC_URL")
+                .map(|url| url.trim_end_matches('/').to_owned())
+        })
+        .transpose()?;
+    let public_origin = options.public_url.clone().unwrap_or_else(|| origin.clone());
     let storage = local_storage(&options, &directory).await?;
     let abandoned_leases = abandoned_leases(&options, &storage).await?;
     let host_binary = match &options.host_binary {
@@ -142,11 +168,15 @@ pub async fn serve_local(
         LocalSandboxProvider::new(
             host_binary,
             project.clone(),
-            storage.runtime.clone(),
+            storage.ownerships.clone(),
             abandoned_leases,
             options.sdk_host.clone(),
             directory.join("local-hosts.sqlite3"),
             Duration::from_millis(options.host_ready_timeout_ms),
+            Some(directory.canonicalize()?.join("slots")),
+            Arc::new(crate::sandbox::secrets::StoredSecrets(
+                storage.secrets.clone(),
+            )),
         )
         .await?,
     );
@@ -178,7 +208,7 @@ pub async fn serve_local(
         anstream::println!(
             "{}",
             styled_local_ready_message(
-                &origin,
+                &public_origin,
                 &directory,
                 &options.project_id,
                 options.api_key.as_deref()
@@ -302,9 +332,11 @@ struct LocalState {
         Arc<crate::request_traces::persistence::sqlite::SqliteTracePersistence>,
         crate::request_traces::live::InProcessFeed,
     ),
-    runtime: Arc<RuntimeStorage>,
+    ownerships: Arc<crate::ownership::Ownerships>,
+    database: Option<crate::postgres::PostgresDatabase>,
     access: Arc<RuntimeAccess>,
     region: String,
+    secrets: Arc<crate::sandbox::secrets::sqlite::SqliteSecrets>,
 }
 
 async fn local_storage(options: &DevOptions, directory: &Path) -> Result<LocalState> {
@@ -323,8 +355,26 @@ async fn local_storage(options: &DevOptions, directory: &Path) -> Result<LocalSt
         BucketLocation::File { directory } => Arc::new(FileBucket::new(directory.clone())?),
         BucketLocation::Gcs { bucket, .. } => Arc::new(GcsBucket::new(bucket).await?),
     };
-    let runtime = Arc::new(RuntimeStorage::new(bucket, Arc::new(SystemClock))?);
-    let bootstrap = Arc::new(RuntimeAccess::new(location, runtime.persistence.clone())?);
+    let reader = Arc::new(RuntimeStorageReader::new(
+        bucket.clone(),
+        Arc::new(SystemClock),
+    )?);
+    let database = options
+        .postgres_url
+        .as_deref()
+        .map(|url| {
+            crate::postgres::PostgresDatabase::lazy_with_max_connections(
+                url,
+                crate::postgres::DEFAULT_MAX_CONNECTIONS,
+            )
+        })
+        .transpose()?;
+    let store: Arc<dyn crate::ownership::OwnershipStore> = match &database {
+        Some(database) => Arc::new(crate::ownership::PostgresOwnership::new(database.clone())),
+        None => Arc::new(crate::ownership::BucketOwnership::new(bucket)),
+    };
+    let ownerships = Arc::new(crate::ownership::Ownerships::new(store, reader.clone()));
+    let bootstrap = Arc::new(RuntimeAccess::new(location, reader.persistence.clone())?);
     let telemetry = Arc::new(
         crate::request_traces::persistence::sqlite::SqliteTracePersistence::new(
             directory.join("request-traces.sqlite3"),
@@ -334,9 +384,22 @@ async fn local_storage(options: &DevOptions, directory: &Path) -> Result<LocalSt
     Ok(LocalState {
         traces: crate::request_traces::TraceStore::new(telemetry.clone(), Arc::new(live.clone())),
         telemetry: (telemetry, live),
-        runtime,
+        ownerships,
+        database,
         access: bootstrap,
         region: "north-america-east".into(),
+        secrets: Arc::new(
+            crate::sandbox::secrets::sqlite::SqliteSecrets::open(
+                directory,
+                Arc::new(
+                    crate::sandbox::secrets::SecretKey::load_or_create(
+                        &directory.join("secret-key"),
+                    )
+                    .await?,
+                ),
+            )
+            .await?,
+        ),
     })
 }
 
@@ -351,9 +414,9 @@ async fn abandoned_leases(
         return Ok(None);
     }
     if matches!(options.storage, DevStorage::Local) {
-        storage.runtime.release_leases().await?;
+        storage.ownerships.release_leases().await?;
     }
-    Ok(Some(storage.runtime.clone()))
+    Ok(Some(storage.ownerships.clone()))
 }
 
 async fn local_routes(
@@ -399,6 +462,7 @@ async fn local_routes(
         crate::sockets::max_connections(&mut |name| std::env::var(name).ok())?;
     let admission =
         super::organization_limits::local_admission(&mut |name| std::env::var(name).ok())?;
+    let max_invoke_bytes = super::process::max_invoke_bytes(&mut |name| std::env::var(name).ok())?;
     let mut provisioner = SandboxHostProvisioner::new(provider, runtime, issuer.clone(), None)
         .with_runtime_access(storage.access.clone());
     if let Some(admission) = &admission {
@@ -415,9 +479,10 @@ async fn local_routes(
         crate::sandbox::connections::HostConnections::new()?.client,
         platform_events.clone(),
     )?;
-    let gateway = super::gateway::Gateway::new(&issuer, origin.to_owned(), socket_gateway)?;
+    let public_origin = options.public_url.as_deref().unwrap_or(origin);
+    let gateway = super::gateway::Gateway::new(&issuer, public_origin.to_owned(), socket_gateway)?;
     let mut service = ControlPlaneService::new(
-        storage.runtime.clone(),
+        storage.ownerships.clone(),
         auth,
         registry.clone(),
         issuer.clone(),
@@ -425,9 +490,8 @@ async fn local_routes(
     )
     .with_runtime_access(storage.access.clone())
     .with_deployment_events(platform_events.clone())
-    .with_alarm_store(Arc::new(
-        super::alarms::SqliteAlarmStore::open(directory.join("alarms.sqlite3")).await?,
-    ))
+    .with_session_events(platform_events.clone())
+    .with_alarm_store(alarm_store(storage, directory).await?)
     .with_local_builds(Arc::new(super::local_build::LocalBuilds::new(
         project.to_owned(),
         directory.canonicalize()?.join("code"),
@@ -440,6 +504,7 @@ async fn local_routes(
         service.lifecycle = service.lifecycle.with_observer(admission);
     }
     service.gateway = Some(gateway);
+    service.max_invoke_bytes = max_invoke_bytes;
     service.start_access_reconciliation(stop.clone());
     let telemetry_keys = issuer.verifier_keys_json()?;
     let admin = AdminService::new(options.api_key.clone(), registry, issuer)?
@@ -448,8 +513,8 @@ async fn local_routes(
         Arc::new(service.lifecycle.clone()),
         storage.traces.clone(),
     ));
-    let inspector = super::inspection::ActorInspector::new(inventory, storage.runtime.clone())
-        .with_traces(storage.traces.clone());
+    let inspector =
+        super::inspection::ActorInspector::new(inventory).with_traces(storage.traces.clone());
     let reload = LocalReload {
         service: service.clone(),
         admin: admin.clone(),
@@ -457,11 +522,44 @@ async fn local_routes(
         stop,
         alarms: std::sync::Once::new(),
     };
+    let node_cache = crate::node_cache::local_router(
+        directory.canonicalize()?.join("node-cache"),
+        directory.canonicalize()?.join("slots"),
+        ActorJwtVerifier::for_scope(
+            telemetry_keys.clone(),
+            "durable-actors-control-plane",
+            "durable-actors-authority",
+            ActorTokenPurpose::ControlPlane,
+            Duration::from_secs(86_400),
+        )?,
+    )
+    .await?;
+    let exports = Arc::new(super::data::Exports::local(
+        directory.canonicalize()?.join("exports"),
+        origin.to_owned(),
+        public_origin.to_owned(),
+    ));
+    let observe = super::inspection::local_router(inspector).merge(super::data::local_router(
+        service.clone(),
+        Some(exports.clone()),
+    ));
+    // Observing reads actor data, so beyond loopback it needs the secret like the admin API.
+    let observe = if options.listen_address.is_loopback() {
+        observe
+    } else {
+        public_api::admin_only(observe, admin.clone())
+    };
     let public = public_api::router(service.clone(), admin.clone())
-        .merge(super::inspection::local_router(inspector));
+        .merge(super::secrets_api::router(
+            admin.clone(),
+            storage.secrets.clone(),
+        ))
+        .merge(observe)
+        .merge(super::data::local_export_router(Some(&exports)))
+        .nest("/node-cache", node_cache);
     let public = public
         .clone()
-        .merge(super::mcp::local_router(public, admin));
+        .merge(super::mcp::local_router(public, admin, platform_events));
     let telemetry = super::local_telemetry::LocalTelemetrySink::new(
         ActorJwtVerifier::for_scope(
             telemetry_keys,
@@ -479,6 +577,18 @@ async fn local_routes(
         ),
         reload,
     ))
+}
+
+async fn alarm_store(
+    storage: &LocalState,
+    directory: &Path,
+) -> Result<Arc<dyn super::alarms::AlarmStore>> {
+    Ok(match &storage.database {
+        Some(database) => Arc::new(super::alarms::PostgresAlarmStore::new(database.clone())),
+        None => {
+            Arc::new(super::alarms::SqliteAlarmStore::open(directory.join("alarms.sqlite3")).await?)
+        }
+    })
 }
 
 struct LocalReload {
@@ -503,7 +613,12 @@ impl LocalReload {
 
     async fn deploy(&self) -> Result<()> {
         self.service
-            .deploy_source(&self.admin, &self.spec, None)
+            .deploy_source(
+                &self.admin,
+                &self.spec,
+                None,
+                super::code_update::CodeUpdate::Immediate {},
+            )
             .await?;
         // Restored alarms would exhaust their retries and be dropped before the code is deployed.
         self.alarms.call_once(|| {
@@ -525,6 +640,16 @@ fn local_issuer() -> Result<ActorJwtIssuer> {
         "durable-actors-invoke",
         Duration::from_secs(86_400),
     )
+}
+
+/// Where this machine's hosts reach the server: loopback when it listens on every address.
+fn local_origin(address: std::net::SocketAddr) -> String {
+    let ip = match address.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    format!("http://{}", std::net::SocketAddr::new(ip, address.port()))
 }
 
 fn notify_launcher(

@@ -109,6 +109,68 @@ async fn project_sessions_discover_all_published_actors_but_never_grant_admin_ac
 }
 
 #[tokio::test]
+async fn scoped_sessions_discover_only_their_actor() -> Result<()> {
+    let (service, admin, expiry, _verifier) = fixture(Some("admin-secret")).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let router = super::super::super::public_api::router(service, admin);
+    let server = tokio::spawn(async { axum::serve(listener, router).await });
+    let client = reqwest::Client::new();
+    let session: Value = client
+        .post(format!("{origin}/v1/projects/default/sessions"))
+        .bearer_auth("admin-secret")
+        .json(&json!({"subject":"user-7", "expiresAtMs":expiry * 1000,
+            "actorName":"ChatRoom", "actorId":"room", "metadata":{"role":"viewer"}}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let token = session["token"].as_str().unwrap();
+    for (actor_id, status) in [
+        ("room", reqwest::StatusCode::OK),
+        ("another-room", reqwest::StatusCode::FORBIDDEN),
+    ] {
+        let response = client
+            .post(format!(
+                "{origin}/v1/projects/default/actors/ChatRoom/{actor_id}/find-actor"
+            ))
+            .bearer_auth(token)
+            .json(&json!({}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), status, "{actor_id}");
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+    }
+    for route in ["find-actor", "invoke"] {
+        let preflight = client
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{origin}/v1/projects/default/actors/ChatRoom/room/{route}"),
+            )
+            .header("origin", "https://app.example")
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization,content-type,x-request-id",
+            )
+            .send()
+            .await?;
+        assert!(preflight.status().is_success(), "{route}");
+        assert_eq!(preflight.headers()["access-control-allow-origin"], "*");
+    }
+    let response = client
+        .post(format!("{origin}/v1/projects/default/sessions"))
+        .bearer_auth("admin-secret")
+        .json(&json!({"subject":"user-7", "expiresAtMs":expiry * 1000, "actorId":"room"}))
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn session_issuance_requires_configured_administrative_authentication() -> Result<()> {
     let (_, admin, _, _) = fixture(None).await?;
     assert!(admin.authorize_session_issuance("").is_err());
@@ -240,7 +302,7 @@ async fn fixture(
     let contract = crate::control_plane::contracts::PublicActorContract::new(document)?;
     admin.register_deployment(&spec, Some(&contract)).await?;
     let service = ControlPlaneService::new(
-        Arc::new(LocalObjectPlacementStore::default()),
+        TestOwnership::default().ownerships,
         auth,
         registry,
         issuer,
@@ -252,4 +314,75 @@ async fn fixture(
     let now = unix_seconds()?;
     let expiry = now + 25;
     Ok((service, admin, expiry, verifier))
+}
+
+#[tokio::test]
+async fn admin_only_routes_need_the_admin_secret() -> Result<()> {
+    let (_service, admin, _expiry, _verifier) = fixture(Some("admin-secret")).await?;
+    let router = super::super::super::public_api::admin_only(
+        axum::Router::new().route("/observe", axum::routing::get(|| async { "data" })),
+        admin,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let observe = format!("http://{}/observe", listener.local_addr()?);
+    let server = tokio::spawn(async { axum::serve(listener, router).await });
+    let client = reqwest::Client::new();
+    assert_eq!(client.get(&observe).send().await?.status(), 401);
+    let authorized = client
+        .get(&observe)
+        .bearer_auth("admin-secret")
+        .send()
+        .await?;
+    assert_eq!(authorized.status(), 200);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn sessions_cannot_use_the_reserved_invoke_key_subject() -> Result<()> {
+    let (service, admin, expiry, _verifier) = fixture(Some("admin-secret")).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let router = super::super::super::public_api::router(service, admin);
+    let server = tokio::spawn(async { axum::serve(listener, router).await });
+    let reserved = reqwest::Client::new()
+        .post(format!("{origin}/v1/projects/default/sessions"))
+        .bearer_auth("admin-secret")
+        .json(&json!({"subject": "invoke-api-key", "expiresAtMs": expiry * 1000}))
+        .send()
+        .await?;
+    assert_eq!(reserved.status(), 400);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoking_sessions_needs_the_admin_secret() -> Result<()> {
+    let (service, admin, _expiry, _verifier) = fixture(Some("admin-secret")).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!(
+        "http://{}/v1/projects/default/actors/ChatRoom/room/revoke-sessions",
+        listener.local_addr()?
+    );
+    let router = super::super::super::public_api::router(service, admin);
+    let server = tokio::spawn(async { axum::serve(listener, router).await });
+    let client = reqwest::Client::new();
+    let revoke = async |token: &str| {
+        let body = json!({"subject": "alice"});
+        client
+            .post(&url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+    };
+    assert_eq!(revoke("invalid").await?.status(), 401);
+    let reply: Value = revoke("admin-secret")
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(reply["revokedBeforeMs"].as_i64().unwrap() <= unix_seconds()? * 1000 + 1000);
+    server.abort();
+    Ok(())
 }

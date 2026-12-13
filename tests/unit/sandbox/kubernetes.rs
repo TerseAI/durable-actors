@@ -28,7 +28,9 @@ fn customer_pod_enforces_isolation_and_allows_node_scale_down() -> Result<()> {
         ],
         "test-token",
         Some("http://node-cache:7103"),
+        None,
         GKE_RUNTIME_CLASS,
+        &BTreeMap::new(),
     )?;
     assert_eq!(
         pod.metadata
@@ -63,9 +65,6 @@ fn customer_pod_enforces_isolation_and_allows_node_scale_down() -> Result<()> {
             .unwrap(),
         &["us-west4-a", "us-west4-b", "us-west4-c"]
     );
-    let spread = &spec.topology_spread_constraints.as_ref().unwrap()[0];
-    assert_eq!(spread.topology_key, "topology.kubernetes.io/zone");
-    assert_eq!(spread.when_unsatisfiable, "ScheduleAnyway");
     assert_eq!(
         spec.containers[0]
             .resources
@@ -122,6 +121,58 @@ async fn retirement_recovers_a_lost_create_reply_and_uses_a_uid_precondition() -
     assert_eq!(
         deleted.lock().unwrap().as_ref().unwrap()["preconditions"]["uid"],
         "created-uid"
+    );
+    Ok(())
+}
+
+#[test]
+fn each_pool_spreads_its_spares_across_nodes() -> Result<()> {
+    let pool = |pod: &Pod| pod.metadata.labels.as_ref().unwrap()[SPARE_POOL].clone();
+    let small = spare_under(GKE_RUNTIME_CLASS);
+    let mut request = spare_request("large");
+    request.resources.memory_mib = 512;
+    let large = spare_pod(
+        &request,
+        &["us-west4-a".into()],
+        "token",
+        None,
+        None,
+        GKE_RUNTIME_CLASS,
+        &BTreeMap::new(),
+    )?;
+    assert_eq!(pool(&small), pool(&spare_under(GKE_RUNTIME_CLASS)));
+    assert_ne!(pool(&small), pool(&large));
+    let spread = &small.spec.unwrap().topology_spread_constraints.unwrap()[0];
+    assert_eq!(spread.topology_key, "kubernetes.io/hostname");
+    assert_eq!(spread.when_unsatisfiable, "ScheduleAnyway");
+    assert_eq!(spread.match_label_keys, Some(vec![SPARE_POOL.to_owned()]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_claimed_spare_leaves_its_pool() -> Result<()> {
+    use axum::{Json, Router, routing::patch};
+    let (sent, mut patched) = tokio::sync::mpsc::unbounded_channel();
+    let routes = Router::new().route(
+        "/api/v1/namespaces/sandboxes/pods/warm-a",
+        patch(move |Json(body): Json<serde_json::Value>| {
+            sent.send(body).unwrap();
+            async { Json(pod("warm-a", "Running")) }
+        }),
+    );
+    let (cluster, _server) = fake_cluster(routes).await?;
+    cluster.claimed(&SpareHandle {
+        node: String::new(),
+        name: "warm-a".into(),
+        resource_id: "sandboxes/warm-a/warm-a-uid".into(),
+        route: String::new(),
+        canonical_region: String::new(),
+        control_route: String::new(),
+        control_token: String::new(),
+    });
+    assert_eq!(
+        patched.recv().await.unwrap(),
+        json!({"metadata": {"labels": {SPARE_POOL: null}}})
     );
     Ok(())
 }
@@ -506,7 +557,9 @@ async fn reporting_cluster(
             zones: BTreeMap::from([("north-america-west".into(), vec!["us-west4-a".into()])]),
             reap_concurrency: 4,
             node_cache_url: None,
+            sqlite_slot_gib: None,
             runtime_class: GKE_RUNTIME_CLASS.into(),
+            pod_annotations: BTreeMap::new(),
         },
         kills,
     );
@@ -560,7 +613,7 @@ fn temporary_storage_is_disk_backed_and_bounded() {
     let pod = spare_json();
     let resources = &pod["spec"]["containers"][0]["resources"];
     assert_eq!(resources["requests"]["ephemeral-storage"], "256Mi");
-    assert_eq!(resources["limits"]["ephemeral-storage"], "8Gi");
+    assert_eq!(resources["limits"]["ephemeral-storage"], "16Gi");
     for volume in pod["spec"]["volumes"].as_array().unwrap() {
         assert!(volume["emptyDir"]["medium"].is_null());
         assert!(volume["emptyDir"]["sizeLimit"].is_string());
@@ -591,6 +644,30 @@ fn spare_pod_manifest_only_uses_fields_kubernetes_knows() {
     assert_eq!(serde_json::to_value(parsed).unwrap(), written);
 }
 
+#[test]
+fn operator_annotations_reach_spares_without_replacing_gvisor_annotations() -> Result<()> {
+    let annotations = BTreeMap::from([
+        ("ad.datadoghq.com/runtime.logs".to_owned(), "[]".to_owned()),
+        (
+            "dev.gvisor.spec.mount.slot.share".to_owned(),
+            "exclusive".to_owned(),
+        ),
+    ]);
+    let pod = spare_pod(
+        &spare_request("actor"),
+        &["us-west4-a".into()],
+        "token",
+        Some("http://node-cache:7103"),
+        Some(8),
+        "gvisor-with-overhead",
+        &annotations,
+    )?;
+    let annotations = pod.metadata.annotations.unwrap();
+    assert_eq!(annotations["ad.datadoghq.com/runtime.logs"], "[]");
+    assert_eq!(annotations["dev.gvisor.spec.mount.slot.share"], "shared");
+    Ok(())
+}
+
 fn spare_json() -> serde_json::Value {
     serde_json::to_value(spare_under(GKE_RUNTIME_CLASS)).unwrap()
 }
@@ -601,9 +678,46 @@ fn spare_under(runtime_class: &str) -> Pod {
         &["us-west4-a".into()],
         "token",
         None,
+        None,
         runtime_class,
+        &BTreeMap::new(),
     )
     .unwrap()
+}
+
+#[test]
+fn a_spare_gets_a_sized_database_slot_the_node_cache_can_reach() -> Result<()> {
+    let pod = spare_pod(
+        &spare_request("actor"),
+        &["us-west4-a".into()],
+        "token",
+        Some("http://node-cache:7103"),
+        Some(8),
+        "gvisor-with-overhead",
+        &BTreeMap::new(),
+    )?;
+    let annotations = pod.metadata.annotations.unwrap();
+    assert_eq!(annotations["dev.gvisor.spec.mount.slot.share"], "shared");
+    let spec = pod.spec.unwrap();
+    let slot = spec
+        .volumes
+        .unwrap()
+        .into_iter()
+        .find(|volume| volume.name == "slot")
+        .unwrap();
+    assert_eq!(
+        slot.empty_dir.unwrap().size_limit,
+        Some(Quantity("8Gi".into()))
+    );
+    assert!(
+        spec.containers[0]
+            .volume_mounts
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|mount| mount.name == "slot" && mount.mount_path == "/slot")
+    );
+    Ok(())
 }
 
 /// The expected values are what GKE writes on a spare under its own class.

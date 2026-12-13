@@ -9,7 +9,7 @@ from fixtures.host_database import HostDatabase
 from fixtures.runtime import ActorRuntime
 from pydantic import BaseModel
 
-from durable_actors import Actor, AsyncActor, ephemeral, interleave, persisted
+from durable_actors import Actor, ActorAlarmInfo, AsyncActor, ephemeral, interleave, persisted
 
 
 class Value(BaseModel):
@@ -237,6 +237,21 @@ async def test_async_actors_can_schedule_and_handle_alarms():
     assert (await runtime.handle(command("fired_at")))["result"] == [True, None]
 
 
+async def test_alarm_hooks_can_read_their_delivery():
+    class Reminder(Actor):
+        last: int = persisted(-1)
+
+        def on_alarm(self, alarm: ActorAlarmInfo) -> None:
+            self.last = alarm.retry_count if alarm.is_retry else 0
+
+        def read(self) -> int:
+            return self.last
+
+    runtime = ActorRuntime(Reminder, Effects())
+    await runtime.handle(command("onAlarm", [{"isRetry": True, "retryCount": 3}]))
+    assert (await runtime.handle(command("read")))["result"] == 3
+
+
 async def test_replaced_and_evicted_instances_are_released():
     runtime = ActorRuntime(Counter, Effects())
     instances = []
@@ -426,3 +441,23 @@ async def test_async_actor_persists_results_across_awaits():
     for expected in [6, 7, 8]:
         assert (await runtime.handle(command()))["result"] == expected
     assert runtime.host.fields() == {"count": 8}
+
+
+async def test_scoped_session_calls_see_their_caller():
+    def describe(caller) -> str:
+        return "none" if caller is None else f"{caller.subject}:{caller.metadata}"
+
+    class Canvas(Actor):
+        def who(self) -> str:
+            return describe(self.caller)
+
+    class AsyncCanvas(AsyncActor):
+        async def who(self) -> str:
+            return describe(self.caller)
+
+    caller = {"subject": "user-7", "metadata": {"role": "editor"}}
+    for actor in [Canvas, AsyncCanvas]:
+        runtime = ActorRuntime(actor, Effects())
+        reply = await runtime.handle(command("who", caller=caller))
+        assert reply["result"] == "user-7:{'role': 'editor'}"
+        assert (await runtime.handle(command("who")))["result"] == "none"

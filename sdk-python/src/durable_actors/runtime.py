@@ -10,10 +10,10 @@ from functools import partial
 from typing import Any
 
 from .actor import Actor
-from .actor_base import ActorBase
+from .actor_base import ActorBase, ActorCaller, caller_context
 from .async_actor import AsyncActor
 from .contract import Document, Method, decode, describe_actor, encode
-from .database import RuntimeActorContext, actor_database_invocation
+from .database import ActorAlarmInfo, RuntimeActorContext, actor_database_invocation
 from .socket import Effects, SocketScope, scope_context
 from .sqlite import DatabaseCommitError, DatabaseProxy
 from .threads import run_in_thread
@@ -109,6 +109,10 @@ class ActorRuntime:
             not connecting,
         )
         token = scope_context.set(scope)
+        caller = command.get("caller")
+        caller_token = caller_context.set(
+            ActorCaller(caller["subject"], caller.get("metadata")) if caller else None
+        )
         try:
             if not self.definition.reentrant_methods:
                 await self.database.begin()
@@ -119,8 +123,9 @@ class ActorRuntime:
                     await invoke_handler(scope, getattr(instance, name), *args)
                 result = None
             elif alarm_event:
+                handler = getattr(instance, name)
                 admit()
-                await invoke_handler(scope, getattr(instance, name))
+                await invoke_handler(scope, handler, *alarm_arguments(handler, command["args"]))
                 result = None
             else:
                 method = self.definition.methods[name]
@@ -178,6 +183,7 @@ class ActorRuntime:
             )
         finally:
             scope.active = False
+            caller_context.reset(caller_token)
             scope_context.reset(token)
 
     def state_updates(self, before: Document, after: Document, command: Document) -> list[Document]:
@@ -267,6 +273,13 @@ class ActorRuntime:
             for name, field in self.definition.fields.items()
             if field.persisted
         }
+
+
+def alarm_arguments(handler: Callable[..., Any], args: list[Document]) -> list[ActorAlarmInfo]:
+    if not inspect.signature(handler).parameters:
+        return []
+    delivery: Document = args[0] if args else {}
+    return [ActorAlarmInfo(bool(delivery.get("isRetry")), int(delivery.get("retryCount", 0)))]
 
 
 async def invoke_handler(

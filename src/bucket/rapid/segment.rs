@@ -54,16 +54,9 @@ impl Segment {
             writers.push(writer);
         }
         let zones = storage.replica_zones(&manifest)?;
-        let key = manifest.key()?;
         let open_ms = started.elapsed().as_secs_f64() * 1000.0;
         ensure!(
-            bounded(replace(
-                storage.archive.as_ref(),
-                &key,
-                None,
-                crate::payload::encode(&manifest)?
-            ))
-            .await?,
+            bounded(storage.manifests.publish(&manifest)).await?,
             "conflicting log manifest"
         );
         tracing::info!(
@@ -88,23 +81,23 @@ impl Segment {
         }))
     }
 
-    pub async fn append(&mut self, version: u64, state: Bytes) -> Result<Bytes> {
+    pub async fn append(&mut self, version: u64, state: Payload) -> Result<Frame> {
         ensure!(
             self.healthy,
             "uncertain log append requires activation recovery"
         );
-        let frame = Record { version, state }.encode()?;
+        let frame = Record { version, state }.frame()?;
         let expected = self
             .offset
             .checked_add(frame.len() as u64)
             .context("log offset overflow")?;
         // An interrupted flush may have persisted bytes; this pair must never be reused.
         self.healthy = false;
-        let flushed = bounded(async {
+        let flushed = bounded_transfer(frame.len() as u64, async {
             Ok(futures_util::future::join_all(
-                self.writers
-                    .iter_mut()
-                    .map(|writer| writer.append_and_flush(frame.clone())),
+                self.writers.iter_mut().map(|writer| {
+                    writer.append_and_flush(frame.header.clone(), frame.state.clone())
+                }),
             )
             .await)
         })

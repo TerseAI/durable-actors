@@ -8,6 +8,14 @@ interface ActorAlarm {
     delete(): void
 }
 
+/** Describes the delivery that runs `onAlarm`. */
+interface ActorAlarmInfo {
+    /** Whether an earlier attempt to deliver this alarm failed. */
+    readonly isRetry: boolean
+    /** How many attempts failed before this one. */
+    readonly retryCount: number
+}
+
 interface ActorAlarmState {
     readonly timestampMs: number | null
 }
@@ -18,4 +26,4 @@ interface ActorAlarmStorage {
     deleteAlarm(): void
 }
 
-export type { ActorAlarm, ActorAlarmState, ActorAlarmStorage }
+export type { ActorAlarm, ActorAlarmInfo, ActorAlarmState, ActorAlarmStorage }

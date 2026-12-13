@@ -46,6 +46,8 @@ async fn lifecycle_inventory_is_shared_and_tracks_activation_handoffs() -> Resul
             resources: Default::default(),
             resident: Some(true),
             last_active_at_ms: None,
+            active_ms: None,
+            database_bytes: None,
             waiting: Vec::new(),
         },
     };
@@ -89,6 +91,54 @@ async fn lifecycle_inventory_is_shared_and_tracks_activation_handoffs() -> Resul
             );
         }
     }
+    let mut query =
+        serde_json::from_value::<crate::placement::InstancePageQuery>(serde_json::json!({
+            "actorName": "Counter", "sort": "sockets", "limit": 1, "offset": 1,
+            "search": "O", "status": "dormant"
+        }))?;
+    let sockets = [("socket-only".to_owned(), 2)].into();
+    let page = reader
+        .read_instance_page(&project, &query, &sockets)
+        .await?;
+    assert_eq!(
+        (page.live, page.dormant, page.unknown, page.total),
+        (0, 2, 0, 2)
+    );
+    assert_eq!(page.instances[0].actor_id, "one");
+    query.offset = 0;
+    let page = reader
+        .read_instance_page(&project, &query, &sockets)
+        .await?;
+    assert_eq!(page.instances[0].actor_id, "socket-only");
+    assert_eq!(page.instances[0].socket_count, 2);
+    query.offset = 100;
+    let page = reader
+        .read_instance_page(&project, &query, &sockets)
+        .await?;
+    assert!(page.instances.is_empty());
+    assert_eq!(page.total, 2);
+    let overview = reader
+        .read_actor_types_page(
+            &project,
+            &crate::placement::ActorTypesQuery {
+                offset: 1,
+                limit: 1,
+            },
+            &[(("Counter".into(), "socket-only".into()), 2)].into(),
+            &["Deployed".into()],
+        )
+        .await?;
+    assert_eq!(
+        (
+            overview.total,
+            overview.live,
+            overview.dormant,
+            overview.largest
+        ),
+        (2, 0, 2, 2)
+    );
+    assert_eq!(overview.actors.len(), 1);
+    assert_eq!(overview.actors[0].actor_name, "Deployed");
     let stopped = event.clone();
     event.event_id = "next-session:1".into();
     event.host_id = "next-host".into();
@@ -220,7 +270,7 @@ async fn residency_runs_from_sql_match_the_rust_reference() -> Result<()> {
 async fn read_collector_rows(store: &ClickHouseTracePersistence, project: &str) -> Result<()> {
     use crate::actor::LogLevel;
     use crate::request_traces::{
-        history::HistoryQuery,
+        history::{HistoryQuery, RequestCounts, RequestHistogramQuery},
         logs::{LogHistogramQuery, LogQuery},
         metrics::{QueueWaitQuery, TimeRange},
         persistence::TraceQueries,
@@ -241,6 +291,7 @@ async fn read_collector_rows(store: &ClickHouseTracePersistence, project: &str) 
              'durable-actors-host', '', map('durable_actors.request_id', 'request-1', \
              'durable_actors.kind', 'websocket', 'durable_actors.connection_id', 'socket-1', \
              'durable_actors.outcome', 'completed', 'durable_actors.queue_wait_ms', '2.5', \
+             'durable_actors.routing_ms', '3.5', \
              'durable_actors.metadata', '{{\"userId\":\"alice\"}}'), 12500000, 'Unset', '', \
              [], [], [], [], [], [], [])"
         ))
@@ -300,6 +351,41 @@ async fn read_collector_rows(store: &ClickHouseTracePersistence, project: &str) 
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis(),
     )?;
+    let requests = store
+        .request_histogram(
+            project,
+            &RequestHistogramQuery {
+                actor_name: Some("Room".into()),
+                actor_id: Some("lobby".into()),
+                kind: Some(RequestKind::Websocket),
+                from_ms: now - 3_600_000,
+                to_ms: now + 60_000,
+                bucket_ms: 60_000,
+            },
+        )
+        .await?;
+    let total = requests
+        .buckets
+        .iter()
+        .fold(RequestCounts::default(), |mut total, bucket| {
+            total.ok += bucket.ok;
+            total.queue_wait_ms += bucket.queue_wait_ms;
+            total.queue_waits += bucket.queue_waits;
+            total.run_ms += bucket.run_ms;
+            total.routing_ms += bucket.routing_ms;
+            total
+        });
+    assert_eq!(
+        total,
+        RequestCounts {
+            ok: 1,
+            queue_wait_ms: 2.5,
+            queue_waits: 1,
+            run_ms: 10.0,
+            routing_ms: 3.5,
+            ..Default::default()
+        }
+    );
     let histogram = store
         .log_histogram(
             project,
@@ -504,7 +590,9 @@ async fn socket_events_from_the_collector_assemble_connections_and_heartbeats() 
         ))
         .execute()
         .await?;
-    let records = store.socket_records(&project, u64::MAX, false, 10).await?;
+    let records = store
+        .socket_records(&project, u64::MAX, false, 10, None)
+        .await?;
     let ids: Vec<_> = records
         .iter()
         .map(|record| record.connection_id.as_str())
@@ -529,13 +617,16 @@ async fn socket_events_from_the_collector_assemble_connections_and_heartbeats() 
     );
     assert_eq!(
         store
-            .socket_records(&project, u64::MAX, true, 10)
+            .socket_records(&project, u64::MAX, true, 10, None)
             .await?
             .len(),
         1
     );
     assert_eq!(
-        store.socket_records(&project, 1500, false, 10).await?.len(),
+        store
+            .socket_records(&project, 1500, false, 10, None)
+            .await?
+            .len(),
         1
     );
     assert_eq!(
@@ -687,5 +778,150 @@ async fn stored_platform_events_read_back_by_name_once_each() -> Result<()> {
         assert_eq!(latest.string(attribute).as_deref(), Some(value));
     }
     assert!(store.platform_events("other", &kills).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn resources_count_only_samples_from_the_actors_claimed_sandboxes() -> Result<()> {
+    use crate::{
+        actor_lifecycle::{LifecycleKind, testing::report},
+        platform_events::{PlatformEvent, sandboxes::SandboxClaim},
+        request_traces::resources::{DatabaseBucket, ResourceQuery, SandboxResources, UsageBucket},
+        sandbox::ResourceLimits,
+    };
+    let Ok(url) = std::env::var("DURABLE_ACTORS_TEST_CLICKHOUSE_URL") else {
+        return Ok(());
+    };
+    let stop = CancellationToken::new();
+    let _guard = stop.clone().drop_guard();
+    let store = ClickHouseTracePersistence::start(config(url), Duration::from_secs(86400), stop)?;
+    schema::initialize(&store.client, 86400).await?;
+    let project = format!("resources-{}", uuid::Uuid::new_v4());
+    let actor = |actor_id: &str| crate::actor::ActorKey {
+        project_id: project.clone(),
+        actor_name: "Room".into(),
+        actor_id: actor_id.into(),
+    };
+    let resources = ResourceLimits {
+        cpu_millis: 500,
+        memory_mib: 512,
+        memory_limit_mib: Some(512),
+        ..Default::default()
+    };
+    let (pod, other_pod) = (format!("{project}-a"), format!("{project}-b"));
+    for (actor_id, sandbox_id) in [("room-0", &pod), ("room-1", &other_pod)] {
+        let record = SandboxClaim {
+            actor: actor(actor_id),
+            sandbox_id: sandbox_id.clone(),
+            resources: resources.clone(),
+            at_ms: 10_000,
+        }
+        .to_record();
+        store
+            .client
+            .query(
+                "INSERT INTO platform_events (Timestamp, EventName, LogAttributes, Body) VALUES \
+                 (fromUnixTimestamp64Milli(?), ?, map('durable_actors.project_id', ?, \
+                 'durable_actors.actor_name', 'Room', 'durable_actors.actor_id', ?, \
+                 'durable_actors.sandbox_id', ?), ?)",
+            )
+            .bind(record.at_ms)
+            .bind(record.name)
+            .bind(&project)
+            .bind(actor_id)
+            .bind(sandbox_id)
+            .bind(record.body.unwrap_or_default())
+            .execute()
+            .await?;
+    }
+    // A spare's sample before its claim, two of the actor's, and another actor's.
+    let samples = [
+        (&pod, 5, "container.cpu.usage", 0.9),
+        (&pod, 12, "container.cpu.usage", 0.25),
+        (&pod, 13, "container.cpu.usage", 0.5),
+        (
+            &pod,
+            13,
+            "container.memory.working_set",
+            200.0 * 1024.0 * 1024.0,
+        ),
+        (&other_pod, 13, "container.cpu.usage", 2.0),
+    ];
+    for (pod_name, at_seconds, metric, value) in samples {
+        store
+            .client
+            .query(
+                "INSERT INTO sandbox_usage (ResourceAttributes, MetricName, TimeUnix, Value) \
+                 VALUES (map('k8s.pod.name', ?), ?, toDateTime(?), ?)",
+            )
+            .bind(pod_name)
+            .bind(metric)
+            .bind(at_seconds)
+            .bind(value)
+            .execute()
+            .await?;
+    }
+    let sized = |sequence: u64, occurred_at_ms: u64, database_bytes: u64| {
+        let kind = LifecycleKind::Heartbeat;
+        let mut event = report(&project, 0, 1, sequence, occurred_at_ms, kind, Some(true));
+        event.report.database_bytes = Some(database_bytes);
+        event
+    };
+    collect_all(&store, &[sized(1, 11_000, 4096), sized(2, 14_000, 8192)]).await?;
+    let usage = store
+        .read_resources(
+            &project,
+            &ResourceQuery {
+                actor_name: "Room".into(),
+                actor_id: "room-0".into(),
+                from_ms: 0,
+                to_ms: 20_000,
+                bucket_ms: 10_000,
+            },
+        )
+        .await?;
+    let claimed = SandboxResources {
+        claimed_at_ms: 10_000,
+        resources: resources.clone(),
+    };
+    assert_eq!(usage.sandboxes, [claimed]);
+    assert_eq!(
+        usage.usage,
+        [UsageBucket {
+            at_ms: 10_000,
+            cpu_cores: Some(0.5),
+            memory_bytes: Some(200 * 1024 * 1024),
+        }]
+    );
+    assert_eq!(
+        usage.database,
+        [DatabaseBucket {
+            at_ms: 10_000,
+            bytes: 8192,
+        }]
+    );
+    assert_eq!(usage.database_bytes, Some(8192));
+    // The sandbox claimed before the range is the one in force when it starts.
+    let later = store
+        .read_resources(
+            &project,
+            &ResourceQuery {
+                actor_name: "Room".into(),
+                actor_id: "room-0".into(),
+                from_ms: 12_000,
+                to_ms: 20_000,
+                bucket_ms: 8_000,
+            },
+        )
+        .await?;
+    assert_eq!(later.sandboxes.len(), 1);
+    assert_eq!(
+        later.usage,
+        [UsageBucket {
+            at_ms: 12_000,
+            cpu_cores: Some(0.5),
+            memory_bytes: Some(200 * 1024 * 1024),
+        }]
+    );
     Ok(())
 }

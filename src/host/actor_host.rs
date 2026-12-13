@@ -14,7 +14,8 @@ use tracing::{error, info, warn};
 use crate::actor::{
     ActorDatabase, ActorExecutionResult, ActorExecutor, ActorInvocation, ActorInvocationFailure,
     ActorKey, ActorMethodInvocation, ActorMethodOutcome, ActorSocketEffect, ActorSocketEvent,
-    ActorSocketInvocation, ActorSocketOutcome, ActorSocketPublisher, validate_socket_effects,
+    ActorSocketInvocation, ActorSocketOutcome, ActorSocketPublisher, InvocationCaller,
+    validate_socket_effects,
 };
 use crate::host_leases::WaitingOperation;
 use crate::payload::JsonPayload;
@@ -47,6 +48,14 @@ pub(crate) struct ActorStatus {
     pub idle_since: Option<tokio::time::Instant>,
     pub waiting: Vec<WaitingOperation>,
     pub last_active_at_ms: Option<u64>,
+    pub active: ActiveTime,
+}
+
+/// Time with work running or queued; idle time between calls is not counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ActiveTime {
+    total: Duration,
+    since: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +72,7 @@ impl Default for ActorStatus {
             idle_since: Some(tokio::time::Instant::now()),
             waiting: Vec::new(),
             last_active_at_ms: None,
+            active: ActiveTime::default(),
         }
     }
 }
@@ -70,6 +80,27 @@ impl Default for ActorStatus {
 impl ActorStatus {
     fn drained(&self) -> bool {
         self.phase == ActorPhase::Stopped
+    }
+}
+
+impl ActiveTime {
+    pub(crate) fn update(self, busy: bool, now: tokio::time::Instant) -> Self {
+        match (self.since, busy) {
+            (None, true) => Self {
+                since: Some(now),
+                ..self
+            },
+            (Some(since), false) => Self {
+                total: self.total + now.saturating_duration_since(since),
+                since: None,
+            },
+            _ => self,
+        }
+    }
+
+    pub(crate) fn millis(&self) -> u64 {
+        let running = self.since.map(|since| since.elapsed()).unwrap_or_default();
+        u64::try_from((self.total + running).as_millis()).unwrap_or(u64::MAX)
     }
 }
 
@@ -140,12 +171,13 @@ impl ActorHost {
     pub(crate) async fn invoke_actor(
         &self,
         invocation: ActorInvocation,
+        caller: Option<InvocationCaller>,
         owner_epoch: u64,
         host_state: HostState,
         routing_ms: f64,
     ) -> (Result<ActorExecutionResult>, Option<RequestMetadata>) {
         self.submit_traced(
-            ActorOperation::Method(invocation),
+            ActorOperation::Method(invocation, caller),
             owner_epoch,
             Instant::now(),
             host_state,
@@ -171,6 +203,14 @@ impl ActorHost {
         )
         .await
         .0
+    }
+
+    /// Keeps the host from idling or finishing a drain until the returned guard drops, for work
+    /// outside actor calls such as reading the database.
+    pub(crate) fn hold(&self) -> oneshot::Sender<()> {
+        let (guard, released) = oneshot::channel();
+        let _ = self.mailbox.send(ActorMessage::Hold(released));
+        guard
     }
 
     pub(crate) async fn drain(&self, timeout: Duration) -> Result<()> {
@@ -227,7 +267,7 @@ impl ActorHost {
         let tracer = self.traces.as_ref()?.clone();
         let (kind, connection, metadata) = match operation {
             ActorOperation::Activate { .. } => return None,
-            ActorOperation::Method(_) => (RequestKind::Method, None, None),
+            ActorOperation::Method(..) => (RequestKind::Method, None, None),
             ActorOperation::Socket(invocation) => match &invocation.event {
                 ActorSocketEvent::Connect { connection } => (
                     RequestKind::Websocket,
@@ -311,6 +351,7 @@ impl Actor {
                 }
                 message = self.requests.recv(), if open => match message {
                     Some(ActorMessage::Request(request)) => self.receive(*request),
+                    Some(ActorMessage::Hold(released)) => self.transfers.push(released),
                     Some(ActorMessage::Drain) => self.draining = true,
                     None => open = false,
                 },
@@ -491,6 +532,7 @@ impl Actor {
                 idle_since,
                 waiting,
                 last_active_at_ms: status.last_active_at_ms,
+                active: status.active.update(busy, tokio::time::Instant::now()),
             };
             let changed = *status != next;
             *status = next;
@@ -504,6 +546,7 @@ impl Drop for Actor {
         self.status.send_modify(|status| {
             status.phase = ActorPhase::Stopped;
             status.waiting.clear();
+            status.active = status.active.update(false, tokio::time::Instant::now());
         });
         self.requests.close();
         for queued in self.pending.drain(..) {
@@ -574,12 +617,15 @@ async fn run_request(
         let ActorOperation::Activate { actor, reply } = request.operation else {
             unreachable!()
         };
-        request.operation = ActorOperation::Method(ActorInvocation {
-            actor: actor.clone(),
-            request_id: "activate".into(),
-            method: "activate".into(),
-            args: Default::default(),
-        });
+        request.operation = ActorOperation::Method(
+            ActorInvocation {
+                actor: actor.clone(),
+                request_id: "activate".into(),
+                method: "activate".into(),
+                args: Default::default(),
+            },
+            None,
+        );
         let result = activate(actor, &executor, &database).await;
         let recovery = match &result {
             Ok(activation) => {
@@ -611,7 +657,7 @@ async fn run_request(
     let _guard = ScopeGuard(scope.clone());
     let prepared = scope
         .prepare(
-            matches!(request.operation, ActorOperation::Method(_)),
+            matches!(request.operation, ActorOperation::Method(..)),
             &mut request.tracker,
         )
         .await;
@@ -655,6 +701,7 @@ async fn run_request(
         .tracker
         .mark(RequestStage::StatePublicationCompleted);
     request.tracker.state_version(database.state_version());
+    request.tracker.rows_written(scope.rows_written());
     Completion {
         id,
         request,
@@ -709,13 +756,14 @@ async fn execute(
     database: Arc<dyn ActorDatabase>,
 ) -> Result<ActorMethodOutcome> {
     match operation {
-        ActorOperation::Method(invocation) => {
+        ActorOperation::Method(invocation, caller) => {
             executor
                 .invoke(
                     ActorMethodInvocation {
                         request_id: invocation.request_id.clone(),
                         method: invocation.method.clone(),
                         args: invocation.args.clone(),
+                        caller: caller.clone(),
                     },
                     database,
                 )
@@ -869,6 +917,7 @@ fn failed(code: &str, message: impl Into<String>) -> ActorExecutionResult {
 
 enum ActorMessage {
     Request(Box<ActorRequest>),
+    Hold(oneshot::Receiver<()>),
     Drain,
 }
 
@@ -897,7 +946,7 @@ enum ActorOperation {
         actor: ActorKey,
         reply: oneshot::Sender<Result<ActorActivation>>,
     },
-    Method(ActorInvocation),
+    Method(ActorInvocation, Option<InvocationCaller>),
     Socket(ActorSocketInvocation),
 }
 
@@ -931,7 +980,7 @@ impl ActorOperation {
                 method: "activate".into(),
                 args: Default::default(),
             }),
-            Self::Method(invocation) => Cow::Borrowed(invocation),
+            Self::Method(invocation, _) => Cow::Borrowed(invocation),
             Self::Socket(invocation) => Cow::Owned(ActorInvocation {
                 request_id: invocation.request_id.clone(),
                 actor: invocation.actor.clone(),
@@ -987,7 +1036,7 @@ fn log_invocation_result(
     info!(
             event = "actor_host_invocation",
             request_id = %invocation.request_id,
-
+            project_id = %invocation.actor.project_id,
             actor_name = %invocation.actor.actor_name,
             actor_id = %invocation.actor.actor_id,
             method = %invocation.method,
@@ -1003,6 +1052,7 @@ fn log_invocation_result(
             actor_execution_completed_at_ms = completion.checkpoints.actor_execution_completed_at_ms,
             state_publication_completed_at_ms = completion.checkpoints.state_publication_completed_at_ms,
             completed_at_ms = completion.timings.duration_ms,
+            rows_written = completion.rows_written,
             outcome,
             failure_code,
             error,

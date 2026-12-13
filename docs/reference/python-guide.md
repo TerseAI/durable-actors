@@ -237,7 +237,7 @@ Each actor has one alarm. Setting it again replaces the previous timestamp. When
 ```python
 import time
 
-from durable_actors import Actor, persisted
+from durable_actors import Actor, ActorAlarmInfo, persisted
 
 
 class Reminder(Actor):
@@ -246,9 +246,16 @@ class Reminder(Actor):
     def schedule(self, delay_ms: int) -> None:
         self.alarm.set(time.time_ns() // 1_000_000 + delay_ms)
 
-    def on_alarm(self) -> None:
+    def on_alarm(self, alarm: ActorAlarmInfo) -> None:
+        if alarm.retry_count > 3:
+            print("reminder keeps failing")
         self.sent = True
 ```
+
+- `on_alarm` may run for up to 15 minutes. It may also take no argument.
+- If `on_alarm` raises or does not finish, the runtime retries it up to 6 times with exponential backoff, starting 2 seconds after the first failure. `alarm.is_retry` and `alarm.retry_count` describe the attempt. After the last retry, the alarm is cleared.
+- Setting a new alarm cancels the retries of the previous one.
+- An alarm can run more than once, for example when an attempt times out after its writes were saved. Make `on_alarm` safe to repeat.
 
 ## Activation and shutdown
 
@@ -271,7 +278,9 @@ Use `on_sleep` for last-seen timestamps or flushing buffered state. Socket broad
 
 ## Interleaving calls
 
-An actor runs one call at a time by default. Python methods run in a worker thread, and an `@interleave` method does not hold the actor while it runs: other calls can start at any point during it, not only while it waits on I/O. Protect state that overlapping calls share, for example with a `threading.Lock` in an `ephemeral()` field.
+An actor runs one call at a time by default, in the order calls reach it. Method calls, socket events and alarms share one queue, and a socket's messages reach `on_message` in the order the client sent them, each after the previous one finishes. Two clients updating the same state therefore never overlap.
+
+Python methods run in a worker thread, and an `@interleave` method does not hold the actor while it runs: other calls can start at any point during it, not only while it waits on I/O. Protect state that overlapping calls share, for example with a `threading.Lock` in an `ephemeral()` field.
 
 Add a second actor for wire transfers to `src/actors.py`:
 
@@ -304,6 +313,18 @@ class Wire(Actor):
 
 Interleaving changes failure handling for the whole class. A failed call normally rolls back its field and SQLite changes. Once any method in a class uses `@interleave`, no call in that class rolls back, because overlapping calls may already have used the changes.
 
+## Knowing the caller
+
+A browser can call an actor directly with a session your backend issues from `POST /v1/projects/{project_id}/sessions`, narrowed to one actor with `actorName` and `actorId`. A method reads that session's `subject` and `metadata` from `self.caller`, which is `None` for calls from your backend:
+
+```python
+last_reader: str = persisted("")
+
+def get_balance(self) -> int:
+    self.last_reader = self.caller.subject if self.caller else "backend"
+    return self.balance
+```
+
 ## Using SQLite
 
 Each actor has its own SQLite database at `self.db`. `self.db.exec(sql, *bindings)` runs one statement and returns its rows as dictionaries. Here, `deposit` records each deposit in a ledger table:
@@ -326,6 +347,7 @@ class BankAccount(Actor):
 - Bind values with `?` placeholders. Values can be `str`, `int`, `float`, `bytes`, or `None`.
 - `self.db` is available only while a method or socket hook runs.
 - The runtime owns transactions and the database file, so `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ATTACH`, `DETACH`, and `VACUUM` are rejected.
+- Each actor's database holds up to 10 GB. A write that would grow it further fails with `database or disk is full`, and the actor keeps running; delete rows to make room.
 - The only allowed PRAGMAs are `table_info`, `table_xinfo`, `index_info`, `index_xinfo`, `index_list`, `foreign_key_list`, `foreign_key_check`, `integrity_check`, `quick_check`, and `user_version`.
 - Names beginning with `__terse_` or `_litestream_` are reserved.
 

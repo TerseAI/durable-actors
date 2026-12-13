@@ -12,6 +12,7 @@
 
 ## Hosting
 
+- [Self-host on one machine](self-hosting-one-machine.md)
 - [Self-host on GCP](self-hosting.md)
 
 ## Reference

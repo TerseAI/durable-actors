@@ -4,6 +4,12 @@
 {{- define "actors.collectorName" -}}
 {{- printf "%s-collector" (include "actors.name" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
+{{- define "actors.nodeCollectorName" -}}
+{{- printf "%s-node-collector" (include "actors.name" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- define "actors.nodeCollectorClusterName" -}}
+{{- printf "%s-%s" .Release.Namespace (include "actors.nodeCollectorName" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
 {{- define "actors.nodeCacheName" -}}
 {{- printf "%s-node-cache" (include "actors.name" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
@@ -16,6 +22,8 @@
 {{- define "actors.validate" -}}
 {{- if eq (include "actors.sandboxNamespace" .) .Release.Namespace }}{{ fail "sandbox namespace must differ from the control-plane namespace" }}{{ end -}}
 {{- if and (gt (int .Values.replicaCount) 1) (not .Values.redis.urlSecretKey) }}{{ fail "replicaCount above 1 requires redis.urlSecretKey" }}{{ end -}}
+{{- if not .Values.secrets.keySecretKey }}{{ fail "secrets.keySecretKey is required" }}{{ end -}}
+{{- if and (eq .Values.secrets.store "google-secret-manager") (not .Values.secrets.googleSecretManager.project) }}{{ fail "secrets.store=google-secret-manager requires secrets.googleSecretManager.project" }}{{ end -}}
 {{- if and .Values.actors.tiers (gt (int .Values.actors.warm) 0) }}{{ fail "actors.tiers replaces actors.warm; set warm on each tier" }}{{ end -}}
 {{- $sizes := dict -}}{{- $warm := 0 -}}
 {{- range .Values.actors.tiers -}}
@@ -32,6 +40,12 @@
 {{- if .Values.telemetry.collector.enabled -}}
 {{- if ne .Values.analytics.backend "clickhouse" }}{{ fail "telemetry.collector requires analytics.backend=clickhouse" }}{{ end -}}
 {{- if not .Values.redis.urlSecretKey }}{{ fail "telemetry.collector requires redis.urlSecretKey for live updates" }}{{ end -}}
+{{- end -}}
+{{- if and (eq .Values.storage.mode "rapid") (not (and .Values.nodeCache.enabled .Values.nodeCache.sqliteSlots.enabled)) -}}
+{{ fail "storage.mode=rapid requires nodeCache.enabled and nodeCache.sqliteSlots.enabled: the node cache restores Rapid databases" }}
+{{- end -}}
+{{- if and .Values.telemetry.nodeCollector.enabled (not (and .Values.telemetry.collector.enabled .Values.telemetry.collector.platform.issuer)) -}}
+{{ fail "telemetry.nodeCollector requires telemetry.collector with platform.issuer" }}
 {{- end -}}
 {{- if .Values.ingress.enabled -}}
 {{- if or (empty .Values.ingress.className) (empty .Values.ingress.tlsSecret) }}{{ fail "ingress requires className and tlsSecret" }}{{ end -}}

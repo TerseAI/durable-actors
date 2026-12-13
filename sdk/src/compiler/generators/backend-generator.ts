@@ -48,6 +48,30 @@ function actorDescriptor(actorName: string, rpc: string): string {
         dependencies: import("./runtime/index.js").SocketProxyDependencies = {}
     ): Promise<import("./runtime/index.js").SocketGrant> {
         return new ActorProxy(options, dependencies).handle({ ...authorization, actorName: ${JSON.stringify(actorName)} })
+    },
+    ${usageComment("Let a browser call one actor directly for a few minutes after your backend checks the user's access.", `const session = await actors.${actorName}.prepareSession({ actorId: "actor-id", subject: "user-id" })`)}
+    prepareSession(
+        authorization: {
+            actorId: string
+            subject: string
+            metadata?: unknown
+            ttlMs?: number
+        },
+        options: import("./runtime/index.js").SocketProxyOptions = {},
+        dependencies: import("./runtime/index.js").SocketProxyDependencies = {}
+    ): Promise<import("./runtime/index.js").ActorSession> {
+        return new ActorProxy(options, dependencies).prepareSession({ ...authorization, actorName: ${JSON.stringify(actorName)} })
+    },
+    ${usageComment("Close a user's open sockets on an actor.", `await actors.${actorName}.revokeSessions({ actorId: "actor-id", subject: "user-id" })`)}
+    revokeSessions(
+        revocation: {
+            actorId: string
+            subject?: string
+        },
+        options: import("./runtime/index.js").SocketProxyOptions = {},
+        dependencies: import("./runtime/index.js").SocketProxyDependencies = {}
+    ): Promise<{ revokedBeforeMs: number }> {
+        return new ActorProxy(options, dependencies).revokeSessions({ ...revocation, actorName: ${JSON.stringify(actorName)} })
     }
 }`
 }

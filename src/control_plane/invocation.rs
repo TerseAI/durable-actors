@@ -35,9 +35,13 @@ pub(super) async fn invoke_alarm(
         .context("could not route alarm")?;
     let invocation = ActorInvocation {
         actor: alarm.actor.clone(),
-        request_id: format!("alarm-{}", alarm.revision),
+        // Each attempt has its own ID, or the host would replay the failed attempt's stored result.
+        request_id: format!("alarm-{}-{}", alarm.revision, alarm.retry_count),
         method: "onAlarm".into(),
-        args: ActorArgs::default(),
+        args: ActorArgs::from(vec![serde_json::json!({
+            "isRetry": alarm.retry_count > 0,
+            "retryCount": alarm.retry_count,
+        })]),
     };
     let outcome = dispatch(
         service,
@@ -52,6 +56,9 @@ pub(super) async fn invoke_alarm(
     if !outcome.ran {
         let reply = outcome.text.into_text().await?;
         anyhow::bail!("alarm was not executed: {}", reply.get());
+    }
+    if let Some(code) = outcome.failure {
+        anyhow::bail!("onAlarm failed: {code}");
     }
     Ok(())
 }
@@ -72,9 +79,18 @@ pub(super) async fn invoke(
     };
     invocation.validate().map_err(ApiError::bad_request)?;
     let outcome = resolve_and_dispatch(&state, &headers, request.home_region, &invocation).await?;
+    let failure = outcome.failure.clone();
     let body =
         JsonBody::with_field(&json!({}), "outcome", outcome.text).map_err(ApiError::internal)?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], body).into_response())
+    let mut response = ([(header::CACHE_CONTROL, "no-store")], body).into_response();
+    if let Some(code) = failure {
+        let failure = super::request_outcome::Failure {
+            code,
+            message: None,
+        };
+        response.extensions_mut().insert(failure);
+    }
+    Ok(response)
 }
 
 pub(super) async fn invoke_from_host(
@@ -94,11 +110,56 @@ pub(super) async fn invoke_from_host(
         .unwrap_or_else(ApiError::into_outcome)
 }
 
+/// Runs a method call a browser made on its socket, authorized like an HTTP call with `token`.
+pub(super) async fn invoke_for_socket(
+    state: &PublicApiState,
+    token: &str,
+    home_region: Option<String>,
+    invocation: &ActorInvocation,
+) -> Value {
+    let outcome = async {
+        invocation.validate().map_err(ApiError::bad_request)?;
+        if invocation.args.text().get().len() > state.invocations.max_invoke_bytes {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                format!(
+                    "arguments exceed {} bytes",
+                    state.invocations.max_invoke_bytes
+                ),
+            ));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}")
+                .parse()
+                .map_err(|_| ApiError::unauthorized("actor session was rejected"))?,
+        );
+        let reply = resolve_and_dispatch(state, &headers, home_region, invocation).await?;
+        let text = reply
+            .text
+            .into_text()
+            .await
+            .map_err(|_| outcome_unknown())?;
+        text.decode().map_err(ApiError::internal)
+    }
+    .await;
+    outcome.unwrap_or_else(ApiError::into_outcome)
+}
+
 async fn resolve_and_dispatch_from_host(
     service: &super::ControlPlaneService,
     invocation: &ActorInvocation,
 ) -> Result<HostReply, ApiError> {
     invocation.validate().map_err(ApiError::bad_request)?;
+    if invocation.args.text().get().len() > service.max_invoke_bytes {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!("arguments exceed {} bytes", service.max_invoke_bytes),
+        ));
+    }
     let started = Instant::now();
     let deadline = started + super::CONTROL_PLANE_REQUEST_TIMEOUT;
     let resolve = || async {
@@ -299,13 +360,17 @@ async fn send_invocation(
         Ok(response) => response,
         Err(error) if error.is_connect() => {
             return Ok(HostReply::not_run(
+                "upstream_not_reached",
                 json!({"type":"not_executed", "reason":"upstream_not_reached"}),
             ));
         }
         Err(_) => return Err(outcome_unknown()),
     };
     if response.status() == StatusCode::UNAUTHORIZED {
-        return Ok(HostReply::not_run(json!({"type":"unauthenticated"})));
+        return Ok(HostReply::not_run(
+            "host_unauthenticated",
+            json!({"type":"unauthenticated"}),
+        ));
     }
     if !response.status().is_success() {
         return Err(outcome_unknown());
@@ -316,13 +381,16 @@ async fn send_invocation(
 /// An invocation's outcome as the host's text, which the caller receives unchanged.
 pub(super) struct HostReply {
     ran: bool,
+    /// The failure code, or why the invocation did not run.
+    failure: Option<String>,
     text: JsonPayload,
 }
 
 impl HostReply {
-    fn not_run(reply: Value) -> Self {
+    fn not_run(failure: &str, reply: Value) -> Self {
         Self {
             ran: false,
+            failure: Some(failure.to_owned()),
             text: reply.into(),
         }
     }
@@ -341,6 +409,7 @@ impl HostReply {
             let chunks = response.bytes_stream().map(|chunk| Ok(chunk?));
             return Ok(Self {
                 ran: true,
+                failure: None,
                 text: JsonStream::new(chunks, len).into(),
             });
         }
@@ -372,6 +441,7 @@ impl HostReply {
         };
         Ok(Self {
             ran,
+            failure: head.code.or(head.reason),
             text: text.into(),
         })
     }
@@ -411,9 +481,14 @@ fn outcome_unknown() -> ApiError {
     )
 }
 
+fn generated_request_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct InvokeRequest {
+    #[serde(default = "generated_request_id")]
     request_id: String,
     method: String,
     #[serde(deserialize_with = "ActorArgs::deserialize_text")]

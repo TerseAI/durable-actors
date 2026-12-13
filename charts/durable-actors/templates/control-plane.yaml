@@ -15,7 +15,6 @@ metadata:
 spec:
   replicas: {{ $workload.replicas }}
   {{- if eq $workload.role "pool_manager" }}
-  # Exactly one pool manager: the old pod stops before its replacement starts.
   strategy: {type: Recreate}
   {{- end }}
   selector:
@@ -61,6 +60,9 @@ spec:
             {{- if and $.Values.telemetry.collector.enabled $.Values.telemetry.collector.platform.issuer }}
             - {name: platform-telemetry, mountPath: /var/run/secrets/durable-actors/platform-telemetry, readOnly: true}
             {{- end }}
+            {{- if eq $workload.role "control_plane" }}
+            - {name: secret-key, mountPath: /var/run/secrets/durable-actors/secret-key, readOnly: true}
+            {{- end }}
           {{- if eq $workload.role "control_plane" }}
           startupProbe:
             httpGet: {path: /healthz, port: http}
@@ -70,7 +72,6 @@ spec:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 2
           {{- end }}
-          # The pool manager reports unhealthy once its housekeeping loop stops completing passes.
           livenessProbe:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 10
@@ -80,6 +81,21 @@ spec:
             - {name: DURABLE_ACTORS_ALARM_POLL_INTERVAL_MS, value: {{ $.Values.alarms.pollIntervalMs | quote }}}
             - {name: DURABLE_ACTORS_POSTGRES_MAX_CONNECTIONS, value: {{ $.Values.postgres.maxConnections | quote }}}
             - {name: DURABLE_ACTORS_ANALYTICS_BACKEND, value: {{ $.Values.analytics.backend | quote }}}
+            {{- if eq $workload.role "control_plane" }}
+            - {name: DURABLE_ACTORS_SECRET_STORE, value: {{ $.Values.secrets.store | quote }}}
+            - {name: DURABLE_ACTORS_SECRET_KEY_FILE, value: /var/run/secrets/durable-actors/secret-key/key}
+            {{- if eq $.Values.secrets.store "google-secret-manager" }}
+            - {name: DURABLE_ACTORS_SECRET_STORE_GCP_PROJECT, value: {{ $.Values.secrets.googleSecretManager.project | quote }}}
+            {{- with $.Values.secrets.googleSecretManager.secretId }}
+            - {name: DURABLE_ACTORS_SECRET_STORE_SECRET_ID, value: {{ . | quote }}}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if and (eq $workload.role "pool_manager") (eq $.Values.storage.mode "rapid") }}
+            - {name: DURABLE_ACTORS_SWEEP_MIN_AGE_HOURS, value: {{ $.Values.historySweeper.minAgeHours | quote }}}
+            - {name: DURABLE_ACTORS_SWEEP_INTERVAL_SECONDS, value: {{ $.Values.historySweeper.intervalSeconds | quote }}}
+            - {name: DURABLE_ACTORS_SWEEP_DRY_RUN, value: {{ $.Values.historySweeper.dryRun | quote }}}
+            {{- end }}
             {{- if $.Values.telemetry.collector.enabled }}
             - name: DURABLE_ACTORS_OTLP_ENDPOINT
               value: {{ printf "http://%s.%s.svc.cluster.local:4317" (include "actors.collectorName" $) $.Release.Namespace | quote }}
@@ -114,11 +130,19 @@ spec:
             - {name: DURABLE_ACTORS_PYTHON_IMAGE, value: {{ include "actors.image" $.Values.images.python | quote }}}
             - {name: DURABLE_ACTORS_GKE_NAMESPACE, value: {{ include "actors.sandboxNamespace" $ | quote }}}
             - {name: DURABLE_ACTORS_GKE_ZONE, value: {{ $.Values.placement.zone | quote }}}
+            {{- with $.Values.actors.podAnnotations }}
+            - {name: DURABLE_ACTORS_GKE_POD_ANNOTATIONS, value: {{ toJson . | quote }}}
+            {{- end }}
             {{- if $.Values.nodeCache.enabled }}
             - name: DURABLE_ACTORS_GKE_NODE_CACHE_URL
               value: {{ printf "http://%s.%s.svc.cluster.local:7103" (include "actors.nodeCacheName" $) $.Release.Namespace | quote }}
+            {{- if $.Values.nodeCache.sqliteSlots.enabled }}
+            - {name: DURABLE_ACTORS_GKE_SQLITE_SLOT_GIB, value: {{ $.Values.nodeCache.sqliteSlots.sizeGiB | quote }}}
+            {{- end }}
             {{- end }}
             - {name: DURABLE_ACTORS_PERSISTENCE, value: {{ $.Values.storage.mode | quote }}}
+            - {name: DURABLE_ACTORS_OWNERSHIP_STORE, value: {{ $.Values.storage.ownership | quote }}}
+            - {name: DURABLE_ACTORS_MANIFEST_STORE, value: {{ $.Values.storage.manifests | quote }}}
             - {name: DURABLE_ACTORS_BUCKET, value: {{ $.Values.storage.bucket | quote }}}
             - {name: DURABLE_ACTORS_ARTIFACT_BUCKET, value: {{ $.Values.storage.bucket | quote }}}
             {{- if eq $.Values.storage.mode "rapid" }}
@@ -183,11 +207,17 @@ spec:
         - name: tmp
           emptyDir: {}
         {{- if and $.Values.telemetry.collector.enabled $.Values.telemetry.collector.platform.issuer }}
-        # The collector accepts platform events only with a token for this audience.
         - name: platform-telemetry
           projected:
             sources:
               - serviceAccountToken: {audience: durable-actors-platform-telemetry, expirationSeconds: 3600, path: token}
+        {{- end }}
+        {{- if eq $workload.role "control_plane" }}
+        - name: secret-key
+          secret:
+            secretName: {{ $.Values.credentialsSecret | quote }}
+            items:
+              - {key: {{ $.Values.secrets.keySecretKey | quote }}, path: key}
         {{- end }}
 {{- end }}
 ---

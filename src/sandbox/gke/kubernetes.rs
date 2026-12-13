@@ -2,12 +2,15 @@ use std::collections::BTreeMap;
 
 use futures_util::StreamExt;
 use k8s_openapi::{
-    api::core::v1::{Container, EnvVar, NodeSelectorRequirement, Pod, PodSpec},
+    api::core::v1::{
+        Container, EmptyDirVolumeSource, EnvVar, NodeSelectorRequirement, Pod, PodSpec, Volume,
+        VolumeMount,
+    },
     apimachinery::pkg::api::resource::Quantity,
 };
 use kube::{
     Api, Client, ResourceExt,
-    api::{DeleteParams, PostParams, Preconditions},
+    api::{DeleteParams, Patch, PatchParams, PostParams, Preconditions},
     runtime::{
         WatchStreamExt,
         reflector::{self, ObjectRef, Store, store::Writer},
@@ -23,6 +26,10 @@ use crate::sandbox::kube_retry::retry_throttled;
 const MANAGED: &str = "app.kubernetes.io/managed-by=terse";
 /// The RuntimeClass GKE provides for gVisor.
 pub(crate) const GKE_RUNTIME_CLASS: &str = "gvisor";
+/// The volume the node cache moves an actor's database in and out of from outside the sandbox.
+const SLOT_VOLUME: &str = "slot";
+/// Names a spare's pool, one image at one size. Only unclaimed spares carry it.
+const SPARE_POOL: &str = "terse.ai/spare-pool";
 
 #[derive(Clone, Debug)]
 pub(crate) struct GkeConfig {
@@ -30,7 +37,11 @@ pub(crate) struct GkeConfig {
     pub zones: BTreeMap<String, Vec<String>>,
     pub reap_concurrency: usize,
     pub node_cache_url: Option<String>,
+    /// The size of each spare's database slot, which kubelet enforces and deletes with the pod.
+    pub sqlite_slot_gib: Option<u32>,
     pub runtime_class: String,
+    /// Added to every spare pod, for cluster tooling such as log agents.
+    pub pod_annotations: BTreeMap<String, String>,
 }
 
 /// Reads pod state from one shared watch so provisioning costs a single API call per pod.
@@ -131,7 +142,9 @@ impl SandboxCluster for Kubernetes {
             self.zones(&request.canonical_region)?,
             &token,
             self.config.node_cache_url.as_deref(),
+            self.config.sqlite_slot_gib,
             &self.config.runtime_class,
+            &self.config.pod_annotations,
         )?;
         let ready = self.start(pod).await?;
         let ip: std::net::IpAddr = ready
@@ -163,6 +176,15 @@ impl SandboxCluster for Kubernetes {
                 .and_then(|spec| spec.node_name.clone())
                 .unwrap_or_default(),
         })
+    }
+
+    fn claimed(&self, spare: &SpareHandle) {
+        let (pods, name) = (self.pods.clone(), spare.name.clone());
+        tokio::spawn(async move {
+            if let Err(error) = leave_pool(&pods, &name).await {
+                tracing::warn!(%error, %name, "claimed sandbox still counts as a spare");
+            }
+        });
     }
 
     async fn retire_spare(&self, spare: &SpareHandle) -> Result<()> {
@@ -278,10 +300,25 @@ fn spare_pod(
     zones: &[String],
     token: &str,
     node_cache_url: Option<&str>,
+    sqlite_slot_gib: Option<u32>,
     runtime_class: &str,
+    annotations: &BTreeMap<String, String>,
 ) -> Result<Pod> {
     let mut pod: Pod = serde_yaml::from_str(SPARE_POD).context("spare pod manifest")?;
     pod.metadata.name = Some(request.name.clone());
+    if !annotations.is_empty() {
+        pod.metadata
+            .annotations
+            .get_or_insert_with(BTreeMap::new)
+            .extend(annotations.clone());
+    }
+    pod.metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert(
+            SPARE_POOL.into(),
+            crate::sandbox::spare_pool_id(&request.image_ref, &request.resources)?,
+        );
     let spec = pod
         .spec
         .as_mut()
@@ -300,7 +337,21 @@ fn spare_pod(
         .env
         .get_or_insert_with(Vec::new)
         .extend(spare_env(request, token, node_cache_url)?);
-    if runtime_class != GKE_RUNTIME_CLASS {
+    let slot = node_cache_url.and(sqlite_slot_gib);
+    if let Some(gib) = slot {
+        add_slot(spec, gib);
+    }
+    if runtime_class == GKE_RUNTIME_CLASS {
+        if slot.is_some() {
+            pod.metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new)
+                .insert(
+                    format!("dev.gvisor.empty-dir.{SLOT_VOLUME}.force-shared"),
+                    "true".into(),
+                );
+        }
+    } else {
         spec.runtime_class_name = Some(runtime_class.to_owned());
         let mounts = mount_annotations(spec);
         pod.metadata
@@ -309,6 +360,28 @@ fn spare_pod(
             .extend(mounts);
     }
     Ok(pod)
+}
+
+/// The scratch volume the actor's database lives in, which the node cache finds by the pod's UID
+/// in the host token. Kubelet caps it and deletes it with the pod, along with any database the
+/// host never parked.
+fn add_slot(spec: &mut PodSpec, gib: u32) {
+    spec.volumes.get_or_insert_with(Vec::new).push(Volume {
+        name: SLOT_VOLUME.into(),
+        empty_dir: Some(EmptyDirVolumeSource {
+            size_limit: Some(Quantity(format!("{gib}Gi"))),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    spec.containers[0]
+        .volume_mounts
+        .get_or_insert_with(Vec::new)
+        .push(VolumeMount {
+            name: SLOT_VOLUME.into(),
+            mount_path: "/slot".into(),
+            ..Default::default()
+        });
 }
 
 fn zone_requirement(spec: &mut PodSpec) -> Result<&mut NodeSelectorRequirement> {
@@ -382,6 +455,7 @@ fn mount_annotations(spec: &PodSpec) -> BTreeMap<String, String> {
         .filter(|volume| volume.empty_dir.is_some())
         .flat_map(|volume| {
             let share = match mounting_containers(spec, &volume.name) {
+                _ if volume.name == SLOT_VOLUME => "shared",
                 1 => "container",
                 _ => "pod",
             };
@@ -454,6 +528,15 @@ async fn delete_pod(pods: &Api<Pod>, name: &str, uid: &str) -> Result<()> {
         ..DeleteParams::default()
     };
     match retry_throttled(|| pods.delete(name, &params)).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(error)) if error.code == 404 => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+async fn leave_pool(pods: &Api<Pod>, name: &str) -> Result<()> {
+    let patch = Patch::Merge(serde_json::json!({"metadata": {"labels": {SPARE_POOL: null}}}));
+    let params = PatchParams::default();
+    match retry_throttled(|| pods.patch(name, &params, &patch)).await {
         Ok(_) => Ok(()),
         Err(kube::Error::Api(error)) if error.code == 404 => Ok(()),
         Err(error) => Err(error.into()),

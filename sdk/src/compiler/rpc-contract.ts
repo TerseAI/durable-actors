@@ -44,7 +44,7 @@ function publicMethods(checker: ts.TypeChecker, actor: ts.ClassDeclaration) {
             continue
         }
         if (["onAlarm", "onSleep"].includes(name)) {
-            validateAlarmLifecycle(label, member)
+            validateLifecycle(label, member, name)
             continue
         }
         if (["onConnect", "onMessage", "onDisconnect"].includes(name)) continue
@@ -63,11 +63,13 @@ function publicMethods(checker: ts.TypeChecker, actor: ts.ClassDeclaration) {
     return methods.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
 }
 
-function validateAlarmLifecycle(label: string, member: ts.MethodDeclaration): void {
+function validateLifecycle(label: string, member: ts.MethodDeclaration, name: string): void {
     if (!member.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) || member.asteriskToken)
         throw new ActorDefinitionError(`${label}: lifecycle hook must be async`)
-    if (member.parameters.length !== 0)
-        throw new ActorDefinitionError(`${label}: lifecycle hook must take no arguments`)
+    if (name === "onSleep" && member.parameters.length !== 0)
+        throw new ActorDefinitionError(`${label}: lifecycle hook takes no arguments`)
+    if (member.parameters.length > 1)
+        throw new ActorDefinitionError(`${label}: lifecycle hook takes at most one argument`)
 }
 
 function isPublicInstance(member: ts.ClassElement): boolean {

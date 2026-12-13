@@ -1,4 +1,4 @@
-use axum::{Router, extract::WebSocketUpgrade, response::Response, routing::get};
+use axum::{Router, body::Body, response::Response, routing::get};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::oneshot;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -466,6 +466,34 @@ fn sandboxes_run_under_gkes_runtime_class_unless_another_is_named() -> Result<()
 }
 
 #[test]
+fn spare_pod_annotations_come_from_a_json_object() -> Result<()> {
+    let mut values = process_environment();
+    let config = ControlPlaneProcessConfig::from_lookup(|name| {
+        values.get(name).map(|value| (*value).into())
+    })?;
+    assert!(gke(&config).pod_annotations.is_empty());
+    values.insert(
+        "DURABLE_ACTORS_GKE_POD_ANNOTATIONS",
+        r#"{"ad.datadoghq.com/runtime.logs":"[]"}"#,
+    );
+    let config = ControlPlaneProcessConfig::from_lookup(|name| {
+        values.get(name).map(|value| (*value).into())
+    })?;
+    assert_eq!(
+        gke(&config).pod_annotations["ad.datadoghq.com/runtime.logs"],
+        "[]"
+    );
+    values.insert("DURABLE_ACTORS_GKE_POD_ANNOTATIONS", "[]");
+    assert!(
+        ControlPlaneProcessConfig::from_lookup(|name| values
+            .get(name)
+            .map(|value| (*value).into()))
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn compute_region_accepts_multiple_zones_and_rejects_empty_or_mismatched_sets() -> Result<()> {
     let mut values = process_environment();
     values.insert(
@@ -487,30 +515,15 @@ fn compute_region_accepts_multiple_zones_and_rejects_empty_or_mismatched_sets() 
     Ok(())
 }
 
-#[test]
-fn configures_socket_events_without_a_separate_key() -> Result<()> {
-    let mut complete = HashMap::from([(
-        "DURABLE_ACTORS_SOCKET_EVENT_URL",
-        "https://api.example.com/events",
-    )]);
-    let sink =
-        socket_event_sink_config(&mut |name| complete.get(name).map(|value| (*value).into()))?
-            .context("socket event sink was not configured")?;
-    assert_eq!(sink.url, "https://api.example.com/events");
-    complete.remove("DURABLE_ACTORS_SOCKET_EVENT_URL");
-    assert!(
-        socket_event_sink_config(&mut |name| complete.get(name).map(|value| (*value).into()))?
-            .is_none()
-    );
-    Ok(())
-}
-
-async fn echo_websocket(upgrade: WebSocketUpgrade) -> Response {
-    upgrade.on_upgrade(async |mut socket| {
-        if let Some(Ok(message)) = socket.recv().await {
-            let _ = socket.send(message).await;
+async fn echo_websocket(upgrade: yawc::IncomingUpgrade) -> Response {
+    let (response, socket) = upgrade.upgrade(yawc::Options::default()).unwrap();
+    tokio::spawn(async move {
+        let mut socket = socket.await.unwrap();
+        if let Ok(frame) = socket.next_frame().await {
+            let _ = socket.send(frame).await;
         }
-    })
+    });
+    response.map(Body::new)
 }
 
 fn process_environment() -> HashMap<&'static str, &'static str> {
@@ -547,6 +560,22 @@ fn process_environment() -> HashMap<&'static str, &'static str> {
             "postgresql://localhost/actors",
         ),
     ])
+}
+
+#[test]
+fn invoke_size_limit_defaults_to_32_mib_and_is_configurable() -> Result<()> {
+    let mut values = process_environment();
+    let parse = |values: &HashMap<&str, &str>| {
+        ControlPlaneProcessConfig::from_lookup(|name| values.get(name).map(|value| (*value).into()))
+    };
+    assert_eq!(parse(&values)?.max_invoke_bytes, 32 * 1024 * 1024);
+    values.insert("DURABLE_ACTORS_MAX_INVOKE_BYTES", "1048576");
+    assert_eq!(parse(&values)?.max_invoke_bytes, 1048576);
+    for invalid in ["0", "-1", "oops"] {
+        values.insert("DURABLE_ACTORS_MAX_INVOKE_BYTES", invalid);
+        assert!(parse(&values).is_err());
+    }
+    Ok(())
 }
 
 #[test]
@@ -828,17 +857,11 @@ fn modal_configuration_does_not_require_kubernetes() -> Result<()> {
     let config = parse(&values)?;
     assert_eq!(config.region.as_deref(), Some("north-america-west"));
     assert_eq!(config.sandbox_provider.pool.regions, ["north-america-west"]);
-    assert_eq!(config.sandbox_provider.secret_namespace, "terse-sandboxes");
     let SandboxBackend::Modal(modal) = config.sandbox_provider.backend else {
         panic!("expected Modal")
     };
     assert_eq!(modal.app_name, "modal-test");
     assert_eq!(modal.timeout, Duration::from_secs(3600));
-    values.insert("DURABLE_ACTORS_GKE_NAMESPACE", "project-secrets");
-    assert_eq!(
-        parse(&values)?.sandbox_provider.secret_namespace,
-        "project-secrets"
-    );
     for (key, value) in [
         ("DURABLE_ACTORS_SANDBOX_PROVIDER", "unknown"),
         ("DURABLE_ACTORS_CONTROL_PLANE_URL", "http://localhost:7100"),

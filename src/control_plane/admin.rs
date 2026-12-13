@@ -255,9 +255,10 @@ impl AdminService {
         project_id: String,
         subject: String,
         expires_at_ms: i64,
+        scope: super::session::SessionScope,
     ) -> Result<super::issuer::IssuedActorToken> {
         self.issuer
-            .issue_session(project_id, subject, expires_at_ms)
+            .issue_session(project_id, subject, expires_at_ms, scope)
     }
 
     pub(super) fn authorize_discovery(

@@ -24,7 +24,7 @@ async fn redis_shutdown_reports_reach_another_control_plane() -> Result<()> {
 }
 
 async fn handoff(routes: Option<Arc<dyn RouteStore>>) -> Result<()> {
-    let fixture = Fixture::start_with_routes(vec![], true, routes).await?;
+    let fixture = Fixture::start_with_routes(vec![], true, routes, None).await?;
     let target = fixture.find_actor().await?;
     let token = target["token"].as_str().unwrap();
     let principal = fixture
@@ -51,7 +51,12 @@ async fn handoff(routes: Option<Arc<dyn RouteStore>>) -> Result<()> {
             .is_err()
     );
     let key = principal.actor.storage_key();
-    let mut placement = fixture.placements.get_owner(&key).await?.unwrap();
+    let mut placement = fixture
+        .placements
+        .ownerships
+        .get_owner(&key)
+        .await?
+        .unwrap();
     placement.lease.expires_at_ms = 0;
     fixture
         .placements
@@ -98,6 +103,8 @@ async fn report(
                     resources: Default::default(),
                     resident: Some(kind != LifecycleKind::Stopped),
                     last_active_at_ms: None,
+                    active_ms: None,
+                    database_bytes: None,
                     waiting: vec![],
                 },
             },
