@@ -285,7 +285,14 @@ export class SessionConnection implements ActorConnection {
     }
 
     private emit<Type extends keyof ActorConnectionEventMap>(type: Type, event: ActorConnectionEventMap[Type]): void {
-        for (const listener of this.listeners.get(type) ?? []) (listener as (event: unknown) => void)(event)
+        for (const listener of this.listeners.get(type) ?? []) {
+            try {
+                ;(listener as (event: unknown) => void)(event)
+            } catch (error) {
+                if (typeof globalThis.reportError === "function") globalThis.reportError(error)
+                else console.error(error)
+            }
+        }
     }
 }
 

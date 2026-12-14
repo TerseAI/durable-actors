@@ -74,6 +74,35 @@ for (const code of [1006, 4101]) {
     })
 }
 
+test("a throwing close listener does not strand queued messages after a drop", async t => {
+    const f = fixture()
+    const connection = f.connect()
+    const socket = await f.opened()
+    const failure = new Error("listener failed")
+    const reported: unknown[] = []
+    const original = Object.getOwnPropertyDescriptor(globalThis, "reportError")
+    Object.defineProperty(globalThis, "reportError", {
+        configurable: true,
+        value: (error: unknown) => reported.push(error)
+    })
+    t.after(() => {
+        if (original) Object.defineProperty(globalThis, "reportError", original)
+        else Reflect.deleteProperty(globalThis, "reportError")
+    })
+    connection.addEventListener("close", () => {
+        throw failure
+    })
+    connection.addEventListener("close", () => connection.send("queued"))
+
+    socket.close(1006)
+
+    assert.deepEqual(reported, [failure])
+    assert.equal(f.timers.at(-1)?.delayMs, 250)
+    await f.fire()
+    assert.equal(f.sockets.length, 2)
+    assert.deepEqual((await f.opened()).sent, [JSON.stringify("queued")])
+})
+
 test("rejected sessions and 4000-range closes stop reconnecting", async () => {
     const f = fixture()
     const connection = f.connect()
