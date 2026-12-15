@@ -180,8 +180,6 @@ type Socket = ActorSocket<Metadata, Outgoing>
 
 Clients connect with an actor session; see [Calling actors from a browser](#calling-actors-from-a-browser). A backend can instead hand a client a raw socket URL from `prepareWebsocket({ actorId, metadata })`; the client opens its `websocketUrl` before `connectByMs`, and that socket stays authorized until it closes.
 
-When an actor reference calls `connect()` and the control plane rejects its socket discovery credentials with HTTP 401, the promise rejects with `ActorInvocationError` code `unauthenticated`. Check the backend credentials before trying again.
-
 ## Calling actors from a browser
 
 A browser talks to one actor directly with a short-lived session. Your backend checks the user's access, then issues a session that covers only that actor:

@@ -104,7 +104,7 @@ class RemoteActorClient extends HttpActorClient {
         )
         if (!response.ok)
             throw new ActorInvocationError(
-                response.status === 401 ? "unauthenticated" : "unavailable",
+                response.status === 401 || response.status === 403 ? "unauthenticated" : "unavailable",
                 requestId,
                 `Socket setup returned HTTP ${response.status}`
             )

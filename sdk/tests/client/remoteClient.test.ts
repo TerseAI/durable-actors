@@ -95,6 +95,7 @@ test("cold and warm HTTP invocations report their respective timings", async () 
 test("socket discovery distinguishes rejected credentials from service failures", async () => {
     for (const [status, code] of [
         [401, "unauthenticated"],
+        [403, "unauthenticated"],
         [503, "unavailable"]
     ] as const) {
         const client = new RemoteActorClient(
