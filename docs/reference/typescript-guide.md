@@ -53,8 +53,6 @@ console.log(await account.getBalance())
 
 Run it with `bun run --bun client`, which runs `bun client.ts`. Bun loads `.env`, so the client connects to port 7111.
 
-If the HTTP connection drops while the SDK reads the response body, the call fails with `outcome_unknown`. The method may have run. Retrying a write could apply it twice.
-
 An actor starts when one of its methods is called, stays in memory while it is busy, and shuts down after sitting idle. Regenerate the client after changing an actor's methods.
 
 ## Ephemeral fields
