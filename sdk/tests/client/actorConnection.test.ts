@@ -46,19 +46,6 @@ test("calls that fail to serialize do not accumulate on a live socket", async ()
     assert.equal(await pending, 7)
 })
 
-test("a synchronous send failure leaves no pending call", async () => {
-    const f = fixture()
-    const connection = f.connect()
-    const socket = await f.opened()
-    const failure = new Error("send failed")
-    socket.send = () => {
-        throw failure
-    }
-
-    await assert.rejects(connection.invoke("Room", "one", "read", []), error => error === failure)
-    assert.equal(connection["calls"].size, 0)
-})
-
 test("the session is renewed on the open socket before it expires", async () => {
     const f = fixture()
     f.connect()

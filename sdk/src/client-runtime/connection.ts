@@ -126,14 +126,9 @@ export class SessionConnection implements ActorConnection {
         if (this.stopped) return Promise.reject(new Error("Actor connection is closed"))
         const call = ++this.nextCall
         return new Promise((resolve, reject) => {
+            const frame = JSON.stringify({ $call: call, method, args })
             this.calls.set(call, { resolve, reject, sent: false })
-            try {
-                const frame = JSON.stringify({ $call: call, method, args })
-                if (!this.stopped) this.write({ frame, call })
-            } catch (error) {
-                this.calls.delete(call)
-                reject(error)
-            }
+            this.write({ frame, call })
         })
     }
 
