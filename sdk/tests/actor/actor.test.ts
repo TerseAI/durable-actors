@@ -133,6 +133,21 @@ test("onAlarm is a lifecycle hook, not an RPC method", () => {
     assert.equal(reference.onAlarm, undefined)
 })
 
+test("onSleep is a lifecycle hook, not an RPC method", () => {
+    class WakeSleepProbe extends Actor {
+        async onSleep(): Promise<void> {}
+        async ping(): Promise<void> {}
+    }
+    const definition = registerActorClass(WakeSleepProbe, {
+        actorName: "WakeSleepProbe",
+        fields: []
+    })
+    assert.deepEqual([...definition.methods], ["ping"])
+    const reference = WakeSleepProbe.get("one")
+    // @ts-expect-error lifecycle hooks are not callable through actor references
+    assert.equal(reference.onSleep, undefined)
+})
+
 test("onAlarm takes at most one argument", () => {
     class AlarmArgumentsProbe extends Actor {
         // @ts-expect-error onAlarm receives one argument
