@@ -267,7 +267,9 @@ async fn a_budget_is_emptied_when_its_last_lease_drops() {
 #[test]
 fn the_pool_leaves_memory_free_for_requested_vms() {
     let budget = Budget::new(1024);
-    let pooled = budget.take_leaving(512, 256).expect("fits with room to spare");
+    let pooled = budget
+        .take_leaving(512, 256)
+        .expect("fits with room to spare");
     assert_eq!(budget.used(), 512);
     assert!(budget.take_leaving(512, 256).is_none());
     assert!(budget.take(512).is_some());
