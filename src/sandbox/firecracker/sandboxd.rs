@@ -51,7 +51,7 @@ pub async fn serve(shutdown: impl Future<Output = ()> + Send + 'static) -> Resul
     vms.prepare().await?;
     tokio::spawn(vms.clone().maintain());
     tokio::spawn(vms.clone().keep_vmms_warm());
-    let listener = tokio::net::TcpListener::bind(&config.bind).await?;
+    let listener = crate::entrypoint::bind_listener(config.bind.as_str()).await?;
     tracing::info!(bind = %config.bind, node = %config.node, "sandboxd is ready");
     let routes = Router::new()
         .route("/inventory", get(inventory))
