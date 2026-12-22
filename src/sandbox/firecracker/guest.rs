@@ -425,12 +425,17 @@ fn handle(line: &str, host: Pid) -> Result<Value> {
 fn resume(request: &Value, host: Pid) -> Result<Value> {
     let started = Instant::now();
     // The host waits for these disks only once it has an actor, so the guest answers sooner.
-    // sandboxd defers them when it may swap in a slot disk it restores the actor into.
-    if request["defer_mount"].as_bool() != Some(true) {
-        thread::spawn(move || {
-            let _ = mount_or_kill(host);
-        });
-    }
+    // sandboxd defers the slot when it may swap in a disk it restores the actor into.
+    let deferred = request["defer_mount"].as_bool() == Some(true);
+    thread::spawn(move || {
+        let mounted = match deferred {
+            true => mount_scratch_once(),
+            false => mount_disks(),
+        };
+        if mounted.is_err() {
+            let _ = kill(host, Signal::SIGKILL);
+        }
+    });
     let entropy = set_clock_and_entropy(request)?;
     randomize_ports(&entropy)?;
     let clock_ms = elapsed_ms(started);
@@ -474,7 +479,7 @@ fn mount_or_kill(host: Pid) -> Result<()> {
 
 fn mount_disks() -> Result<()> {
     mount_slot()?;
-    mount_scratch()?;
+    mount_scratch_once()?;
     fs::write(SLOT_MOUNTED, "")?;
     Ok(())
 }
@@ -766,6 +771,19 @@ fn mount_slot() -> Result<()> {
         fs::create_dir(directory)?;
     }
     fs::set_permissions("/slot", fs::Permissions::from_mode(0o700)).context("close /slot")
+}
+
+/// Scratch is never swapped, so it mounts at resume even when the slot waits.
+fn mount_scratch_once() -> Result<()> {
+    static MOUNTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut mounted = MOUNTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !*mounted {
+        mount_scratch()?;
+        *mounted = true;
+    }
+    Ok(())
 }
 
 /// The executor may run what it writes here.
