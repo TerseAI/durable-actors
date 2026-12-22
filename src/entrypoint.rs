@@ -64,26 +64,6 @@ async fn wait_for_parent_stdin_close() {
     let _ = receiver.await;
 }
 
-/// Hundreds of VMs starting at once connect together; the default backlog of 128 drops the rest,
-/// which then wait out a 1 s SYN retransmit.
-const LISTEN_BACKLOG: u32 = 4096;
-
-pub async fn bind_listener(
-    address: impl tokio::net::ToSocketAddrs,
-) -> std::io::Result<tokio::net::TcpListener> {
-    let address = tokio::net::lookup_host(address)
-        .await?
-        .next()
-        .ok_or_else(|| std::io::Error::other("no address to bind"))?;
-    let socket = match address {
-        std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
-        std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
-    };
-    socket.set_reuseaddr(true)?;
-    socket.bind(address)?;
-    socket.listen(LISTEN_BACKLOG)
-}
-
 /// Replies go out in pieces, which Nagle would hold 40 ms for the peer's delayed ACK. A killed
 /// sandbox or VM never closes its connections: idle ones are probed, and ones with
 /// unacknowledged data are dropped after 30 s.

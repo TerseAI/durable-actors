@@ -2,14 +2,14 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     future::Future,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
 use futures_util::future::join_all;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::{
     process::Child,
     sync::{Notify, Semaphore},
@@ -19,7 +19,7 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use super::{
     bases::ParkedBases,
-    code_disk::{self, CodeDisks},
+    code_disk::CodeDisks,
     config::SandboxdConfig,
     disks::{BlankDisks, SCRATCH, SCRATCH_IMAGE, SLOT, SLOT_IMAGE},
     jail::{Jail, Limits},
@@ -55,7 +55,6 @@ const IDLE_CELL_USEC: u64 = 2_000;
 const STOP_GRACE: Duration = Duration::from_secs(45);
 const KILL_WAIT: Duration = Duration::from_secs(5);
 const RESTORED_SLOT: &str = "slot-restored.img";
-const RESTORE_AHEAD_WORKERS: usize = 8;
 
 pub(super) struct Vms {
     config: Arc<SandboxdConfig>,
@@ -73,15 +72,12 @@ pub(super) struct Vms {
     telemetry: Telemetry,
     state: Mutex<State>,
     standby_wanted: Notify,
-    restored_wanted: Notify,
     actors: Mutex<HashMap<ActorKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Default)]
 struct State {
     standby: VecDeque<StandbyVmm>,
-    restored: VecDeque<RestoredVm>,
-    restoring: usize,
     /// Used oldest first: a VM restored right after its actor's previous VM stopped gets other
     /// ports, so the control plane never reuses a connection pooled to the stopped one.
     free_cells: VecDeque<u32>,
@@ -95,20 +91,6 @@ struct StandbyVmm {
     cell: u32,
     jail: Jail,
     vmm: Child,
-}
-
-/// Restored from the default size's snapshot ahead of its request, with its host connected and
-/// waiting for an assignment.
-struct RestoredVm {
-    memory: Lease,
-    vm: Resumed,
-}
-
-struct Resumed {
-    cell: u32,
-    jail: Jail,
-    vmm: Child,
-    token: String,
 }
 
 struct Vm {
@@ -193,7 +175,6 @@ impl Vms {
                 ..State::default()
             }),
             standby_wanted: Notify::new(),
-            restored_wanted: Notify::new(),
             actors: Mutex::default(),
             config,
         })
@@ -226,14 +207,12 @@ impl Vms {
         });
     }
 
-    /// Pooled VMs count as free memory: any VM can take theirs.
     pub fn inventory(&self) -> Inventory {
         let state = self.state.lock().unwrap();
-        let pooled_mib: u64 = state.restored.iter().map(|vm| vm.memory.amount).sum();
         Inventory {
             node: self.config.node.clone(),
             memory_mib: self.config.memory_mib,
-            used_mib: self.memory.used() - pooled_mib,
+            used_mib: self.memory.used(),
             cpu_millis: self.config.cpu_millis,
             reserved_cpu_millis: self.cpu.used(),
             vms: state.vms.keys().cloned().collect(),
@@ -308,7 +287,7 @@ impl Vms {
         tokio::spawn(async move { vms.drain().await });
     }
 
-    pub async fn stop(self: &Arc<Self>) {
+    pub async fn stop(&self) {
         {
             let mut state = self.state.lock().unwrap();
             state.draining = true;
@@ -317,7 +296,7 @@ impl Vms {
         self.drain().await;
     }
 
-    async fn drain(self: &Arc<Self>) {
+    async fn drain(&self) {
         let deadline = tokio::time::Instant::now() + self.config.drain_deadline;
         self.drain_vms().await;
         self.base_uploads.close();
@@ -332,9 +311,7 @@ impl Vms {
         }
     }
 
-    async fn drain_vms(self: &Arc<Self>) {
-        let pooled = std::mem::take(&mut self.state.lock().unwrap().restored);
-        pooled.into_iter().for_each(|vm| self.discard_restored(vm));
+    async fn drain_vms(&self) {
         let deadline = self.config.drain_deadline;
         tracing::info!(event = "sandboxd_draining", deadline_s = deadline.as_secs());
         if self.emptied(deadline).await {
@@ -404,11 +381,7 @@ impl Vms {
         }
     }
 
-    fn reserve(
-        self: &Arc<Self>,
-        request: &CreateVm,
-        size: VmSize,
-    ) -> Result<Reserved, CreateError> {
+    fn reserve(&self, request: &CreateVm, size: VmSize) -> Result<Reserved, CreateError> {
         let mut state = self.state.lock().unwrap();
         if state.draining {
             return Err(CreateError::Unavailable("the node is draining"));
@@ -427,31 +400,23 @@ impl Vms {
                 .vms
                 .insert(format!("{}~retired-{}", request.name, old.cell), old);
         }
+        let memory = self
+            .memory
+            .take(u64::from(size.memory_mib))
+            .ok_or(CreateError::Unavailable("the node's VM memory is full"))?;
         let cpu = self
             .cpu
             .take(request.reserved_cpu_millis())
             .ok_or(CreateError::Unavailable(
                 "the node's VM CPU is all reserved",
             ))?;
-        let restored = match size == self.restored_size() {
-            true => self.take_restored(&mut state),
-            false => None,
-        };
-        let (memory, resumed) = match restored {
-            Some(RestoredVm { memory, vm }) => (memory, Some(vm)),
-            None => (self.take_memory(&mut state, size)?, None),
-        };
-        let standby = match resumed {
-            Some(_) => None,
-            None => state.standby.pop_front(),
-        };
+        let standby = state.standby.pop_front();
         if standby.is_some() {
             self.standby_wanted.notify_one();
         }
-        let cell = match (&resumed, &standby) {
-            (Some(resumed), _) => resumed.cell,
-            (None, Some(standby)) => standby.cell,
-            (None, None) => state
+        let cell = match &standby {
+            Some(standby) => standby.cell,
+            None => state
                 .free_cells
                 .pop_front()
                 .ok_or(CreateError::Unavailable("the node has no free VM cell"))?,
@@ -478,82 +443,16 @@ impl Vms {
                 slot_deferred: false,
             },
         );
-        Ok(Reserved {
-            id,
-            cell,
-            standby,
-            resumed,
-        })
-    }
-
-    /// A pooled VM whose VMM died is removed instead of handed out.
-    fn take_restored(self: &Arc<Self>, state: &mut State) -> Option<RestoredVm> {
-        while let Some(mut restored) = state.restored.pop_front() {
-            self.restored_wanted.notify_one();
-            if matches!(restored.vm.vmm.try_wait(), Ok(None)) {
-                return Some(restored);
-            }
-            self.discard_restored(restored);
-        }
-        None
-    }
-
-    /// Pooled VMs give up their memory to a VM of another size.
-    fn take_memory(
-        self: &Arc<Self>,
-        state: &mut State,
-        size: VmSize,
-    ) -> Result<Lease, CreateError> {
-        loop {
-            if let Some(memory) = self.memory.take(u64::from(size.memory_mib)) {
-                return Ok(memory);
-            }
-            let restored = state
-                .restored
-                .pop_back()
-                .ok_or(CreateError::Unavailable("the node's VM memory is full"))?;
-            self.discard_restored(restored);
-        }
-    }
-
-    fn discard_restored(self: &Arc<Self>, RestoredVm { memory, vm }: RestoredVm) {
-        drop(memory);
-        let vms = self.clone();
-        tokio::spawn(async move { vms.remove_resumed(vm).await });
-    }
-
-    async fn remove_resumed(
-        &self,
-        Resumed {
-            cell,
-            jail,
-            mut vmm,
-            ..
-        }: Resumed,
-    ) {
-        let _ = vmm.kill().await;
-        jail.remove().await;
-        super::jail::forget_connections(cell).await;
-        self.state.lock().unwrap().free_cells.push_back(cell);
-        self.standby_wanted.notify_one();
-        self.restored_wanted.notify_one();
+        Ok(Reserved { id, cell, standby })
     }
 
     async fn start(
         self: &Arc<Self>,
         request: &CreateVm,
         size: VmSize,
-        Reserved {
-            id,
-            cell,
-            standby,
-            resumed,
-        }: Reserved,
+        Reserved { id, cell, standby }: Reserved,
         assigned: bool,
     ) -> Result<SpareHandle> {
-        if let Some(resumed) = resumed {
-            return self.claim(request, size, id, resumed, assigned).await;
-        }
         let marks = Marks::start();
         let bundle = request
             .code
@@ -595,101 +494,12 @@ impl Vms {
                 tokio::spawn(self.size_snapshots.clone().share_hot(size, hot, recorded));
             }
         }
-        tracing::info!(event = "firecracker_vm_marks", vm = %request.name, prerestored = false,
+        tracing::info!(event = "firecracker_vm_marks", vm = %request.name,
             queued_ms = queued, prepared_ms = prepared, spawned_ms = spawned, wired_ms = wired,
             loaded_ms = loaded, guest_ms = guest, code_disk = furnished.code,
             guest_clock_ms = steps.clock_ms, guest_limit_ms = steps.limit_ms,
             guest_code_ms = steps.code_ms, guest_ready_ms = steps.ready_ms);
         Ok(self.handle(&request.name, cell, token))
-    }
-
-    /// A resumed VM takes its actor's code, parked disk and limits; its host already holds its
-    /// connections.
-    async fn claim(
-        self: &Arc<Self>,
-        request: &CreateVm,
-        size: VmSize,
-        id: u64,
-        Resumed {
-            cell,
-            jail,
-            vmm,
-            token,
-        }: Resumed,
-        assigned: bool,
-    ) -> Result<SpareHandle> {
-        let marks = Marks::start();
-        let bundle = request
-            .code
-            .as_deref()
-            .map(ActorBundle::decode)
-            .transpose()?;
-        let disk = bundle.as_ref().and_then(|bundle| bundle.disk.as_ref());
-        let limits = Limits::actor(request, size.memory_mib + VMM_OVERHEAD_MIB);
-        let (_, deferred, ()) = tokio::try_join!(
-            self.swap_code(&jail, disk),
-            self.swap_parked(&jail, request, id, assigned),
-            jail.limit(&limits),
-        )?;
-        let furnished = marks.lap();
-        self.wire(request, id, &jail, vmm)?;
-        let claim = json!({
-            "op": "claim",
-            "memory_max_bytes": executor_memory_max_bytes(&request.resources),
-            "code": disk.is_some(),
-        });
-        let mount = async {
-            match deferred {
-                true => Ok(Value::Null),
-                false => jail.guest(json!({"op": "mount"})).await,
-            }
-        };
-        let (claimed, _) = tokio::try_join!(jail.guest(claim), mount)?;
-        let guest = marks.lap();
-        tracing::info!(event = "firecracker_vm_marks", vm = %request.name, prerestored = true,
-            furnished_ms = furnished, guest_ms = guest, code_disk = disk.is_some(),
-            guest_limit_ms = claimed["limit_ms"].as_f64(), guest_code_ms = claimed["code_ms"].as_f64());
-        Ok(self.handle(&request.name, cell, token))
-    }
-
-    async fn swap_code(
-        &self,
-        jail: &Jail,
-        disk: Option<&crate::bundle::DeploymentDisk>,
-    ) -> Result<()> {
-        let Some(disk) = disk else {
-            return Ok(());
-        };
-        self.code.obtain(disk).await?;
-        tokio::fs::remove_file(jail.path(code_disk::NAME)).await?;
-        self.code.link_into(&self.config, jail, Some(disk))?;
-        let drive = json!({"drive_id": "code", "path_on_host": code_disk::NAME});
-        jail.api("PATCH", "/drives/code", drive).await?;
-        Ok(())
-    }
-
-    /// Whether the slot waits for the assignment, which may name a restore for the node to make.
-    async fn swap_parked(
-        &self,
-        jail: &Jail,
-        request: &CreateVm,
-        id: u64,
-        assigned: bool,
-    ) -> Result<bool> {
-        self.exclusively(&request.actor, async {
-            let parked = self.parked.take(&request.actor);
-            let deferred = assigned && parked.is_none();
-            if let Some(parked) = &parked {
-                self.swap_slot(jail, parked).await?;
-            }
-            self.parked.discard(&request.actor).await;
-            if let Some(vm) = self.state.lock().unwrap().vm_mut(id) {
-                vm.furnished = true;
-                vm.slot_deferred = deferred;
-            }
-            Ok(deferred)
-        })
-        .await
     }
 
     async fn jail(&self, cell: u32, standby: Option<StandbyVmm>) -> Result<(Jail, Option<Child>)> {
@@ -797,113 +607,6 @@ impl Vms {
         Ok(StandbyVmm { cell, jail, vmm })
     }
 
-    pub async fn keep_vms_restored(self: Arc<Self>) {
-        if self.config.prerestored_vms == 0 {
-            return;
-        }
-        let workers = (0..RESTORE_AHEAD_WORKERS).map(|_| self.clone().restore_ahead_worker());
-        join_all(workers).await;
-    }
-
-    async fn restore_ahead_worker(self: Arc<Self>) {
-        loop {
-            let Some((cell, memory)) = self.next_restore_ahead() else {
-                self.restored_wanted.notified().await;
-                continue;
-            };
-            let resumed = self.restore_ahead(cell).await;
-            let failed = {
-                let mut state = self.state.lock().unwrap();
-                state.restoring -= 1;
-                match resumed {
-                    Ok(vm) if state.draining => {
-                        self.discard_restored(RestoredVm { memory, vm });
-                        None
-                    }
-                    Ok(vm) => {
-                        state.restored.push_back(RestoredVm { memory, vm });
-                        None
-                    }
-                    Err(error) => {
-                        state.free_cells.push_back(cell);
-                        Some(error)
-                    }
-                }
-            };
-            if let Some(error) = failed {
-                tracing::warn!(error = %format!("{error:#}"), cell, "VM not restored ahead");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-    }
-
-    /// The pool grows only while a quarter of the node's VM memory stays free.
-    fn next_restore_ahead(&self) -> Option<(u32, Lease)> {
-        let mut state = self.state.lock().unwrap();
-        if state.draining || state.restored.len() + state.restoring >= self.config.prerestored_vms {
-            return None;
-        }
-        let memory = self.memory.take_leaving(
-            u64::from(self.restored_size().memory_mib),
-            self.config.memory_mib / 4,
-        )?;
-        let cell = state.free_cells.pop_front()?;
-        state.restoring += 1;
-        Some((cell, memory))
-    }
-
-    async fn restore_ahead(&self, cell: u32) -> Result<Resumed> {
-        let size = self.restored_size();
-        let _permit = self.spare_restore_permit().await;
-        self.size_snapshots.get(&self.config, size).await?;
-        let (jail, _) = self.jail(cell, None).await?;
-        match self.resume_ahead(&jail, cell, size).await {
-            Ok((vmm, token)) => Ok(Resumed {
-                cell,
-                jail,
-                vmm,
-                token,
-            }),
-            Err(error) => {
-                jail.remove().await;
-                Err(error)
-            }
-        }
-    }
-
-    /// Requested starts go first: the pool takes a permit only when one is free.
-    async fn spare_restore_permit(&self) -> tokio::sync::SemaphorePermit<'_> {
-        loop {
-            if let Ok(permit) = self.restores.try_acquire() {
-                return permit;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-
-    async fn resume_ahead(&self, jail: &Jail, cell: u32, size: VmSize) -> Result<(Child, String)> {
-        let furnished = self.furnish(jail, size, None, None, false).await?;
-        let limits = Limits::idle(size.memory_mib + VMM_OVERHEAD_MIB);
-        let vmm = jail.spawn(&self.config.images, cell, &limits).await?;
-        let hot = furnished.hot.exists().then_some(furnished.hot);
-        let (_started, starts) = std::sync::mpsc::channel();
-        load_snapshot(jail, furnished.memory, hot, starts).await?;
-        let token = token();
-        let start = GuestStart {
-            defer_mount: true,
-            token: &token,
-            memory_max_bytes: executor_memory_max_bytes(&self.config.default_resources),
-            code: false,
-            timeout: self.config.ready_timeout,
-        };
-        resume(jail, start, &jail.id).await?;
-        Ok((vmm, token))
-    }
-
-    fn restored_size(&self) -> VmSize {
-        vm_size(&self.config, &self.config.default_resources)
-    }
-
     async fn furnish(
         &self,
         jail: &Jail,
@@ -976,11 +679,7 @@ impl Vms {
     async fn swap_in_restored(&self, jail: &Jail, name: &str, source: RestoreSource) -> Result<()> {
         let blank = self.disks.take().await?;
         let disk = self.node_restores.disk(name, source, blank).await?;
-        self.swap_slot(jail, &disk.image()).await
-    }
-
-    async fn swap_slot(&self, jail: &Jail, disk: &Path) -> Result<()> {
-        jail.adopt(disk, RESTORED_SLOT).await?;
+        jail.adopt(&disk.image(), RESTORED_SLOT).await?;
         let drive = json!({"drive_id": "slot", "path_on_host": RESTORED_SLOT});
         jail.api("PATCH", "/drives/slot", drive).await?;
         tokio::fs::rename(jail.path(RESTORED_SLOT), jail.path(SLOT)).await?;
@@ -1127,7 +826,6 @@ impl Vms {
         super::jail::forget_connections(vm.cell).await;
         self.state.lock().unwrap().free_cells.push_back(vm.cell);
         self.standby_wanted.notify_one();
-        self.restored_wanted.notify_one();
     }
 
     async fn report_usage_every(self: Arc<Self>, every: Duration) {
@@ -1258,7 +956,6 @@ struct Reserved {
     id: u64,
     cell: u32,
     standby: Option<StandbyVmm>,
-    resumed: Option<Resumed>,
 }
 
 impl State {
@@ -1305,27 +1002,12 @@ impl Budget {
         })
     }
 
-    /// Takes `amount` only if `free` stays untaken after it.
-    pub fn take_leaving(self: &Arc<Self>, amount: u64, free: u64) -> Option<Lease> {
-        self.take(amount + free).map(|mut lease| {
-            lease.release(free);
-            lease
-        })
-    }
-
     pub fn used(&self) -> u64 {
         *self.used.borrow()
     }
 
     async fn emptied(&self) {
         let _ = self.used.subscribe().wait_for(|used| *used == 0).await;
-    }
-}
-
-impl Lease {
-    fn release(&mut self, amount: u64) {
-        self.budget.used.send_modify(|used| *used -= amount);
-        self.amount -= amount;
     }
 }
 

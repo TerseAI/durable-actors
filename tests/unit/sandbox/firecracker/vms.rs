@@ -59,7 +59,6 @@ fn config(directory: &std::path::Path) -> SandboxdConfig {
         cells: 4,
         restore_concurrency: 1,
         standby_vmms: 0,
-        prerestored_vms: 0,
         huge_pages: false,
         uncapped_vcpus: 1,
         ready_timeout: Duration::from_secs(1),
@@ -261,18 +260,5 @@ async fn a_budget_is_emptied_when_its_last_lease_drops() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(budget.used(), 0);
-}
-
-#[test]
-fn the_pool_leaves_memory_free_for_requested_vms() {
-    let budget = Budget::new(1024);
-    let pooled = budget
-        .take_leaving(512, 256)
-        .expect("fits with room to spare");
-    assert_eq!(budget.used(), 512);
-    assert!(budget.take_leaving(512, 256).is_none());
-    assert!(budget.take(512).is_some());
-    drop(pooled);
     assert_eq!(budget.used(), 0);
 }

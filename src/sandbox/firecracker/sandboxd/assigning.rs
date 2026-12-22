@@ -25,8 +25,6 @@ const MAX_CREATE_BYTES: usize = 64 << 10;
 const MAX_DECLINE_BYTES: usize = 64 << 10;
 /// Bounds a control plane that started a VM and then went quiet.
 const ASSIGNMENT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-const CONNECT_RETRIES: std::time::Duration = std::time::Duration::from_secs(1);
-const CONNECT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
 /// Set on answers that come from the host, or that cannot say whether the host had the assignment.
 pub(crate) const OUTCOME: &str = "x-assignment-outcome";
 
@@ -171,7 +169,7 @@ async fn deliver(
         request = request.timeout(ASSIGNMENT_TIMEOUT);
     }
     drop(assignment);
-    let response = match send_until_connected(request).await {
+    let response = match request.send().await {
         Ok(response) => response,
         Err(error) if error.is_connect() => {
             tracing::warn!(event = "firecracker_host_unreachable", error = %error,
@@ -188,24 +186,6 @@ async fn deliver(
     match answer(spare, response).await {
         Ok(answer) => answer,
         Err(_) => outcome(StatusCode::BAD_GATEWAY, "unknown", Bytes::new()),
-    }
-}
-
-/// A just-resumed guest may refuse a connection; nothing reached its host, so it is sent again.
-async fn send_until_connected(
-    request: reqwest::RequestBuilder,
-) -> reqwest::Result<reqwest::Response> {
-    let deadline = Instant::now() + CONNECT_RETRIES;
-    loop {
-        let Some(attempt) = request.try_clone() else {
-            return request.send().await;
-        };
-        match attempt.send().await {
-            Err(error) if error.is_connect() && Instant::now() < deadline => {
-                tokio::time::sleep(CONNECT_RETRY_DELAY).await;
-            }
-            sent => return sent,
-        }
     }
 }
 

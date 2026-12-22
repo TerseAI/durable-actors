@@ -185,7 +185,7 @@ pub async fn serve_control_plane(
     let _guard = stop.clone().drop_guard();
     let (routes, sockets) = control_plane_routes(config, stop).await?;
     info!(bind = %bind, "durable-actors control plane is ready");
-    let listener = crate::entrypoint::bind_listener(bind)
+    let listener = tokio::net::TcpListener::bind(bind)
         .await
         .context("bind durable-actors control plane")?;
     let shutdown = futures_util::FutureExt::shared(shutdown);
