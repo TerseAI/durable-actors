@@ -17,6 +17,8 @@ pub(super) struct SandboxdConfig {
     pub cells: u32,
     pub restore_concurrency: usize,
     pub standby_vmms: usize,
+    /// VMs of the default size restored ahead of their requests; 0 restores each on request.
+    pub prerestored_vms: usize,
     pub huge_pages: bool,
     pub uncapped_vcpus: u32,
     pub ready_timeout: Duration,
@@ -80,6 +82,7 @@ impl SandboxdConfig {
                 Ok(count) => count.parse()?,
                 Err(_) => standby_vmms_for(online_cpus()?, or("SANDBOXD_CELLS", "256").parse()?),
             },
+            prerestored_vms: or("SANDBOXD_PRERESTORED_VMS", "0").parse()?,
             huge_pages: or("SANDBOXD_HUGE_PAGES", "0") == "1",
             uncapped_vcpus: match std::env::var("SANDBOXD_UNCAPPED_VCPUS") {
                 Ok(vcpus) => vcpus.parse()?,

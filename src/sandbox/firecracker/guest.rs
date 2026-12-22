@@ -401,6 +401,7 @@ fn handle(line: &str, host: Pid) -> Result<Value> {
     let request: Value = serde_json::from_str(line)?;
     match request["op"].as_str() {
         Some("resume") => resume(&request, host),
+        Some("claim") => claim(&request),
         Some("started") => {
             let timeout = request["await_s"].as_f64().context("await_s missing")?;
             // The host writes its readiness, a JSON object, once its actor has started.
@@ -443,10 +444,7 @@ fn resume(request: &Value, host: Pid) -> Result<Value> {
     let limited_ms = elapsed_ms(started);
     let token = request["token"].as_str().context("token missing")?;
     if request["code"].as_bool() == Some(true) {
-        mount_code()?;
-        if Path::new(IMAGE).is_dir() {
-            mount_environment()?;
-        }
+        mount_actor_code()?;
     }
     hand_to_host(RESUME, token.as_bytes())?;
     let handed_ms = elapsed_ms(started);
@@ -459,6 +457,25 @@ fn resume(request: &Value, host: Pid) -> Result<Value> {
         "ready_ms": elapsed_ms(started) - handed_ms,
         "realtime_ns": now_ns()?,
     }))
+}
+
+/// A VM resumed ahead of its actor takes the actor's memory limit and code.
+fn claim(request: &Value) -> Result<Value> {
+    let started = Instant::now();
+    limit_memory(request["memory_max_bytes"].as_u64())?;
+    let limit_ms = elapsed_ms(started);
+    if request["code"].as_bool() == Some(true) {
+        mount_actor_code()?;
+    }
+    Ok(json!({"limit_ms": limit_ms, "code_ms": elapsed_ms(started) - limit_ms}))
+}
+
+fn mount_actor_code() -> Result<()> {
+    mount_code()?;
+    if Path::new(IMAGE).is_dir() {
+        mount_environment()?;
+    }
+    Ok(())
 }
 
 fn mount_deferred(host: Pid) -> Result<Value> {
