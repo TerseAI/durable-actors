@@ -55,20 +55,24 @@ export function JsonBlock({ value }: { value: unknown }) {
 }
 
 export function CopyJsonButton({ value }: { value: unknown }) {
+    return <CopyButton text={JSON.stringify(value, null, 2)} label="Copy JSON" />
+}
+
+export function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
     const [copied, setCopied] = useState(false)
     return (
         <Button
             variant="outline"
             size="xs"
             onClick={() =>
-                void navigator.clipboard.writeText(JSON.stringify(value, null, 2)).then(() => {
+                void navigator.clipboard.writeText(text).then(() => {
                     setCopied(true)
                     setTimeout(() => setCopied(false), 1500)
                 })
             }
         >
             {copied ? <Check /> : <Copy />}
-            {copied ? "Copied" : "Copy JSON"}
+            {copied ? "Copied" : label}
         </Button>
     )
 }

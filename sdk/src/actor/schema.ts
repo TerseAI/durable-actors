@@ -21,6 +21,8 @@ interface ActorFieldSchema {
 interface ActorSchema {
     readonly actorName: string
     readonly fields: readonly ActorFieldSchema[]
+    // Absent from artifacts built before RPC methods were compiled; those fall back to every prototype method.
+    readonly methods?: readonly string[]
     readonly sandbox?: ComputeOptions
     readonly interleaveMethods?: readonly string[]
     readonly contract?: SocketContract

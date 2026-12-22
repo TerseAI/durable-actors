@@ -4,7 +4,7 @@ import { killLabels } from "../../lib/kills.js"
 import type { EntryRecord } from "../../types/Entries.js"
 import { Button } from "../ui/button.js"
 import { DrawerDescription, DrawerHeader, DrawerTitle } from "../ui/drawer.js"
-import { CopyJsonButton, JsonBlock } from "../ui/jsonView.js"
+import { CopyButton, CopyJsonButton, JsonBlock } from "../ui/jsonView.js"
 
 type DetailRecord = Exclude<EntryRecord, { type: "request" }>
 type Fact = [label: string, value: string | null]
@@ -27,7 +27,12 @@ export function EntryDetails({ entry, record, onShowConnection }: { entry: Entry
             </DrawerHeader>
             <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
                 {record.type === "log" && (
-                    <pre className="mb-4 rounded-lg border bg-(--code-bg) px-3.5 py-2.5 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap">{record.item.message}</pre>
+                    <section className="mb-4">
+                        <pre className="rounded-lg border bg-(--code-bg) px-3.5 py-2.5 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap">{record.item.message}</pre>
+                        <div className="mt-2">
+                            <CopyButton text={record.item.message} />
+                        </div>
+                    </section>
                 )}
                 <dl className="border-t">
                     {[...facts, ...recordFacts(record)].map(

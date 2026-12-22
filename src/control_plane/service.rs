@@ -392,6 +392,20 @@ impl ControlPlaneService {
             .await
     }
 
+    pub(super) async fn served_home_region(
+        &self,
+        actor: &ActorKey,
+        requested: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(requested) = requested else {
+            return Ok(None);
+        };
+        let spec = self.runtime_deployment(&actor.project_id).await?;
+        Ok(spec
+            .is_some_and(|spec| served_region(&spec, actor, self.region.as_deref(), requested))
+            .then(|| requested.into()))
+    }
+
     pub(super) fn validate_home_region(&self, assignment: Option<&str>) -> Result<()> {
         if let Some(assignment) = assignment {
             crate::placement::validate_region(assignment)?;
@@ -431,16 +445,6 @@ impl ControlPlaneService {
         actor.validate()?;
         self.validate_home_region(home_region)?;
         if let Some(RouteEntry::Active(cached)) = self.routes.get(actor).await {
-            if let Some(assigned) = home_region
-                && (assigned != cached.placement.home_region
-                    || (!cached.overrides_regions
-                        && self
-                            .region
-                            .as_deref()
-                            .is_some_and(|region| region != assigned)))
-            {
-                return Err(RegionConflict.into());
-            }
             return self.issue_actor_target(
                 actor,
                 RoutedActor {
@@ -792,6 +796,7 @@ impl ControlPlaneService {
                     home_region,
                     timings.as_deref_mut(),
                     operation,
+                    deadline,
                 )
                 .await
             {
@@ -841,6 +846,7 @@ impl ControlPlaneService {
         home_region: Option<&str>,
         mut timings: Option<&mut TargetResolutionTimings>,
         operation: Option<&InitialOperation>,
+        deadline: tokio::time::Instant,
     ) -> Result<RoutedActor> {
         self.validate_home_region(home_region)?;
         let generation = self.routes.generation(&actor.project_id).await;
@@ -853,20 +859,17 @@ impl ControlPlaneService {
             .sandboxes
             .get(&actor.actor_name)
             .is_some_and(|options| options.regions.is_some());
-        if !overrides_regions && let (Some(default), Some(assigned)) = (&self.region, home_region) {
-            if default != assigned {
-                return Err(RegionConflict.into());
-            }
-        }
+        let home_region = home_region
+            .filter(|assigned| served_region(&spec, actor, self.region.as_deref(), assigned));
         if let Some(timings) = timings.as_deref_mut() {
             timings.deployment_loaded_at_ms = Some(timings.elapsed_ms());
         }
         let (current, owner_hint) = owner?;
-        if let (Some(assigned), Some(placement)) = (home_region, current.as_ref())
-            && assigned != placement.home_region
-        {
-            return Err(RegionConflict.into());
-        }
+        let home_region = home_region.filter(|assigned| {
+            current
+                .as_ref()
+                .is_none_or(|placement| placement.home_region == *assigned)
+        });
         let regions =
             placement_regions(&spec, actor, storage_region, home_region, current.as_ref())?;
         if let Some(timings) = timings.as_deref_mut() {
@@ -875,7 +878,7 @@ impl ControlPlaneService {
         let lease_checked = current.as_ref().is_some_and(|placement| {
             host_matches_config(&placement.owner, &spec.host_config_key())
         });
-        let active = self.active_target(actor, &current, &spec).await?;
+        let active = self.active_target(actor, &current, &spec, deadline).await?;
         if lease_checked && let Some(timings) = timings.as_deref_mut() {
             timings.lease_checked_at_ms = Some(timings.elapsed_ms());
         }
@@ -893,6 +896,7 @@ impl ControlPlaneService {
                 owner_hint.as_ref(),
                 &regions,
                 operation,
+                deadline,
             )
             .await?;
         if let Some(timings) = timings.as_deref_mut() {
@@ -924,6 +928,7 @@ impl ControlPlaneService {
         Ok((placement, owner.map(|owner| owner.on_node(node))))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn provision_in_regions(
         &self,
         actor: &ActorKey,
@@ -932,6 +937,7 @@ impl ControlPlaneService {
         owner_hint: Option<&OwnershipHint>,
         regions: &[String],
         operation: Option<&InitialOperation>,
+        deadline: tokio::time::Instant,
     ) -> Result<RoutedActor> {
         let mut last_error = None;
         for region in regions {
@@ -957,9 +963,13 @@ impl ControlPlaneService {
                         .filter(|placement| placement.lease.expires_at_ms > now);
                     if let Some(placement) = &current {
                         if !regions.contains(&placement.home_region) {
-                            return Err(RegionConflict.into());
+                            return Err(
+                                RegionConflict::new(&placement.home_region, &regions).into()
+                            );
                         }
-                        if let Some(mut target) = self.active_target(actor, &current, spec).await? {
+                        if let Some(mut target) =
+                            self.active_target(actor, &current, spec, deadline).await?
+                        {
                             target.host_state = HostState::Cold;
                             return Ok(target);
                         }
@@ -983,112 +993,20 @@ impl ControlPlaneService {
         owner_hint: Option<&OwnershipHint>,
         operation: Option<&InitialOperation>,
     ) -> Result<RoutedActor> {
-        let region = current
-            .map(|p| p.home_region.clone())
-            .unwrap_or_else(|| requested_region.to_owned());
-        let host = new_host_id(&spec.host_config_key());
-        let session = uuid::Uuid::new_v4().to_string();
-        let node = owner_hint.and_then(OwnershipHint::node);
-        let started = Instant::now();
-        let claimed = self
-            .ownerships
-            .claim(actor, &host, &session, &region, owner_hint.cloned())
-            .await;
-        let claim = match claimed {
-            Ok(Claim::Won(claim)) => claim,
-            Ok(Claim::Held) => return Err(OwnershipHeld.into()),
-            Err(error) => return Err(error),
+        let start = HostStart {
+            ownerships: self.ownerships.clone(),
+            provisioner: self.provisioner.clone(),
+            routes: self.routes.clone(),
+            actor: actor.clone(),
+            spec: spec.clone(),
+            region: current
+                .map(|p| p.home_region.clone())
+                .unwrap_or_else(|| requested_region.to_owned()),
+            owner_hint: owner_hint.cloned(),
+            operation: operation.cloned(),
         };
-        let claim_ms = elapsed_ms(started);
-        self.provisioner
-            .prestart(spec, &region, actor, &session, node);
-        let prestarted = Prestarted {
-            provisioner: &*self.provisioner,
-            session: &session,
-        };
-        let provisioned = self
-            .provisioner
-            .ensure_actor_host(spec, &region, actor, &claim, node, operation)
-            .await;
-        drop(prestarted);
-        tracing::info!(event = "actor_host_ensured", actor_id = %actor.actor_id, session_id = %session,
-            claim_ms, total_ms = elapsed_ms(started), ok = provisioned.is_ok());
-        let (lease, owner_epoch, initial_reply) = match provisioned {
-            Ok(ready) => ready,
-            Err(error) if error.is::<Unassigned>() => {
-                self.release_claim(&claim).await;
-                return Err(error);
-            }
-            Err(error) if error.is::<AssignmentOutcomeUnknown>() => return Err(error),
-            Err(error) if crate::sandbox::assignment::worth_another_sandbox(&error) => {
-                // The sandbox ran nothing and is retired, so the next host need not wait out its lease.
-                self.release_claim(&claim).await;
-                return Err(error.context(HostFailed));
-            }
-            Err(error) => return Err(error.context(HostFailed)),
-        };
-        ensure!(
-            owner_epoch == claim.record.epoch
-                && lease.id == claim.record.lease.id
-                && lease.session_id == claim.record.lease.session_id,
-            "host readiness does not match its ownership claim"
-        );
-        let ownerships = self.ownerships.clone();
-        let (routed, ready) = (actor.clone(), lease.clone());
-        tokio::spawn(async move {
-            if let Err(error) = ownerships.record_route(&routed, &ready).await {
-                warn!(error = %format!("{error:#}"), "claimed host route left to its first renewal");
-            }
-        });
-        self.keep_node(actor, &lease.id);
-        Ok(RoutedActor {
-            initial_reply,
-            host_state: HostState::Cold,
-            placement: ObjectPlacement {
-                lease: lease.clone(),
-                object: actor.storage_key(),
-                owner: lease.id.clone(),
-                owner_epoch,
-                home_region: region,
-                state_version: 0,
-                state_object: None,
-                last_request_id: None,
-            },
-            host_config_key: spec.host_config_key(),
-        })
-    }
-
-    /// The host's own start report can arrive before the pool knows its node, so the node is
-    /// kept here too, where the pool already does.
-    fn keep_node(&self, actor: &ActorKey, host: &HostId) {
-        let (provisioner, routes) = (self.provisioner.clone(), self.routes.clone());
-        let (actor, host) = (actor.clone(), host.clone());
-        tokio::spawn(async move {
-            if let Some(node) = provisioner.host_node(&host).await {
-                routes.keep_last_node(&actor, &node).await;
-            }
-        });
-    }
-
-    /// Gives back a claim no host received, leaving the record as its predecessor sealed it.
-    async fn release_claim(&self, claim: &ActorClaim) {
-        let unchanged = crate::ownership::SessionCheckpoint {
-            snapshot: claim.record.base.clone(),
-            progress: claim.progress,
-        };
-        let lease = &claim.record.lease;
-        if let Err(error) = self
-            .ownerships
-            .release(
-                &claim.record.actor,
-                &lease.id,
-                &lease.session_id,
-                Some(unchanged),
-            )
-            .await
-        {
-            warn!(error = %format!("{error:#}"), "unassigned ownership claim left to expire");
-        }
+        // Detached so a caller that stops waiting cannot strand the claim and its sandbox.
+        tokio::spawn(start.run()).await?
     }
 
     fn log_manifests(&self) -> Result<&Arc<dyn crate::bucket::ManifestStore>> {
@@ -1129,6 +1047,7 @@ impl ControlPlaneService {
         actor: &ActorKey,
         current: &Option<ObjectPlacement>,
         spec: &HostLaunchSpec,
+        deadline: tokio::time::Instant,
     ) -> Result<Option<RoutedActor>> {
         let Some(placement) = current else {
             return Ok(None);
@@ -1179,13 +1098,169 @@ impl ControlPlaneService {
         {
             return Ok(None);
         }
-        self.provisioner.wait_ready(&placement.owner).await?;
+        tokio::time::timeout_at(deadline, self.provisioner.wait_ready(&placement.owner))
+            .await
+            .map_err(|_| ClaimPending)??;
         Ok(Some(RoutedActor {
             initial_reply: None,
             host_state: HostState::Warm,
             placement: placement.clone(),
             host_config_key: config_key.into(),
         }))
+    }
+}
+
+struct HostStart {
+    ownerships: Arc<Ownerships>,
+    provisioner: Arc<dyn HostProvisioner>,
+    routes: Arc<dyn super::routes::RouteStore>,
+    actor: ActorKey,
+    spec: HostLaunchSpec,
+    region: String,
+    owner_hint: Option<OwnershipHint>,
+    operation: Option<InitialOperation>,
+}
+
+impl HostStart {
+    async fn run(self) -> Result<RoutedActor> {
+        let started = Instant::now();
+        let session = uuid::Uuid::new_v4().to_string();
+        let claim = self.claim(&session).await?;
+        let claim_ms = elapsed_ms(started);
+        let node = self.owner_hint.as_ref().and_then(OwnershipHint::node);
+        self.provisioner
+            .prestart(&self.spec, &self.region, &self.actor, &session, node);
+        let prestarted = Prestarted {
+            provisioner: &*self.provisioner,
+            session: &session,
+        };
+        let provisioned = self.provision(&claim).await;
+        drop(prestarted);
+        tracing::info!(event = "actor_host_ensured", actor_id = %self.actor.actor_id, session_id = %session,
+            claim_ms, total_ms = elapsed_ms(started), ok = provisioned.is_ok());
+        let (lease, owner_epoch, initial_reply) = provisioned?;
+        ensure!(
+            owner_epoch == claim.record.epoch
+                && lease.id == claim.record.lease.id
+                && lease.session_id == claim.record.lease.session_id,
+            "host readiness does not match its ownership claim"
+        );
+        self.record_route(&lease);
+        self.keep_node(&lease.id);
+        Ok(self.routed(lease, owner_epoch, initial_reply))
+    }
+
+    async fn claim(&self, session: &str) -> Result<ActorClaim> {
+        let host = new_host_id(&self.spec.host_config_key());
+        match self
+            .ownerships
+            .claim(
+                &self.actor,
+                &host,
+                session,
+                &self.region,
+                self.owner_hint.clone(),
+            )
+            .await?
+        {
+            Claim::Won(claim) => Ok(claim),
+            Claim::Held => Err(OwnershipHeld.into()),
+        }
+    }
+
+    async fn provision(&self, claim: &ActorClaim) -> Result<(HostLease, u64, Option<JsonText>)> {
+        let node = self.owner_hint.as_ref().and_then(OwnershipHint::node);
+        match self
+            .provisioner
+            .ensure_actor_host(
+                &self.spec,
+                &self.region,
+                &self.actor,
+                claim,
+                node,
+                self.operation.as_ref(),
+            )
+            .await
+        {
+            Ok(ready) => Ok(ready),
+            Err(error) if error.is::<Unassigned>() => {
+                self.release_claim(claim).await;
+                Err(error)
+            }
+            Err(error) if error.is::<AssignmentOutcomeUnknown>() => Err(error),
+            Err(error) if crate::sandbox::assignment::worth_another_sandbox(&error) => {
+                // The sandbox ran nothing and is retired, so the next host need not wait out its lease.
+                self.release_claim(claim).await;
+                Err(error.context(HostFailed))
+            }
+            Err(error) => Err(error.context(HostFailed)),
+        }
+    }
+
+    /// Gives back a claim no host received, leaving the record as its predecessor sealed it.
+    async fn release_claim(&self, claim: &ActorClaim) {
+        let unchanged = crate::ownership::SessionCheckpoint {
+            snapshot: claim.record.base.clone(),
+            progress: claim.progress,
+        };
+        let lease = &claim.record.lease;
+        if let Err(error) = self
+            .ownerships
+            .release(
+                &claim.record.actor,
+                &lease.id,
+                &lease.session_id,
+                Some(unchanged),
+            )
+            .await
+        {
+            warn!(error = %format!("{error:#}"), "unassigned ownership claim left to expire");
+        }
+    }
+
+    /// The host's own start report can arrive before the pool knows its node, so the node is
+    /// kept here too, where the pool already does.
+    fn keep_node(&self, host: &HostId) {
+        let (provisioner, routes) = (self.provisioner.clone(), self.routes.clone());
+        let (actor, host) = (self.actor.clone(), host.clone());
+        tokio::spawn(async move {
+            if let Some(node) = provisioner.host_node(&host).await {
+                routes.keep_last_node(&actor, &node).await;
+            }
+        });
+    }
+
+    fn record_route(&self, lease: &HostLease) {
+        let ownerships = self.ownerships.clone();
+        let (routed, ready) = (self.actor.clone(), lease.clone());
+        tokio::spawn(async move {
+            if let Err(error) = ownerships.record_route(&routed, &ready).await {
+                warn!(error = %format!("{error:#}"), "claimed host route left to its first renewal");
+            }
+        });
+    }
+
+    fn routed(
+        self,
+        lease: HostLease,
+        owner_epoch: u64,
+        initial_reply: Option<JsonText>,
+    ) -> RoutedActor {
+        RoutedActor {
+            initial_reply,
+            host_state: HostState::Cold,
+            host_config_key: self.spec.host_config_key(),
+            placement: ObjectPlacement {
+                object: self.actor.storage_key(),
+                owner: lease.id.clone(),
+                lease,
+                owner_epoch,
+                home_region: self.region,
+                state_version: 0,
+                state_object: None,
+                last_request_id: None,
+            },
+        }
     }
 }
 
@@ -1358,8 +1433,10 @@ fn placement_regions(
     if let Some(region) =
         assignment.or_else(|| current.map(|placement| placement.home_region.as_str()))
     {
-        if allowed.is_some_and(|regions| !regions.iter().any(|allowed| allowed == region)) {
-            return Err(RegionConflict.into());
+        if let Some(regions) = allowed
+            && !regions.iter().any(|allowed| allowed == region)
+        {
+            return Err(RegionConflict::new(region, regions).into());
         }
         return Ok(vec![region.into()]);
     }
@@ -1377,13 +1454,46 @@ fn placement_regions(
     Ok(regions)
 }
 
+/// A requested homeRegion is a hint: one this deployment cannot serve falls back to the actor's
+/// owner region, then the class's allowed regions, then the control-plane region.
+fn served_region(
+    spec: &HostLaunchSpec,
+    actor: &ActorKey,
+    control_plane: Option<&str>,
+    region: &str,
+) -> bool {
+    match spec
+        .sandboxes
+        .get(&actor.actor_name)
+        .and_then(|options| options.regions.as_ref())
+    {
+        Some(allowed) => allowed.iter().any(|allowed| allowed == region),
+        None => control_plane.is_none_or(|served| served == region),
+    }
+}
+
 #[derive(Debug)]
-pub(super) struct RegionConflict;
+pub(super) struct RegionConflict {
+    region: String,
+    allowed: Vec<String>,
+}
+
+impl RegionConflict {
+    fn new(region: &str, allowed: &[String]) -> Self {
+        Self {
+            region: region.into(),
+            allowed: allowed.to_vec(),
+        }
+    }
+}
 
 impl std::fmt::Display for RegionConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "homeRegion conflicts with the control-plane region, allowed sandbox regions, or existing actor ownership",
+        write!(
+            f,
+            "actor home region {} is not among the allowed regions {}",
+            self.region,
+            self.allowed.join(", ")
         )
     }
 }

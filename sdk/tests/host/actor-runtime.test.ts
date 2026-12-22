@@ -235,6 +235,45 @@ test("ephemeral caches survive resident calls and reset after atomic failure or 
     assertReply(await restored.handle(command), expected)
 })
 
+test("only compiled public methods are callable", async () => {
+    class Guarded extends Actor {
+        async ping(): Promise<string> {
+            return this.label()
+        }
+
+        private label(): string {
+            return "pong"
+        }
+
+        private async secret(): Promise<string> {
+            return "secret"
+        }
+
+        protected async guarded(): Promise<string> {
+            return "guarded"
+        }
+    }
+    const definition = registerActorClass(Guarded, { actorName: "Guarded", fields: [], methods: ["ping"] })
+    const runtime = new ActorRuntime(definition, () => {})
+    const call = (method: string) =>
+        runtime.handle({
+            type: "invoke",
+            request_id: method,
+            actor: { ...actorIdentity, actor_name: "Guarded" },
+            method,
+            args: []
+        })
+
+    assertReply(await call("ping"), { type: "invoked", result: "pong" })
+    for (const method of ["secret", "guarded", "label"])
+        assertReply(await call(method), {
+            type: "failed",
+            code: "method_not_found",
+            message: `actor method Guarded.${method} was not found`
+        })
+    assert.equal((Guarded.get("one") as unknown as Record<string, unknown>).secret, undefined)
+})
+
 test("a result is what JSON.stringify makes of the value returned", async () => {
     class Converted extends Actor {
         async report(): Promise<unknown> {

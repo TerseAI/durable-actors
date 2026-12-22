@@ -430,15 +430,11 @@ impl Session {
             reason: closed.reason,
             was_clean,
         };
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            dispatch(&self.state, &self.admission, event),
-        )
-        .await;
-        self.state
-            .dispatcher
-            .release(&self.admission, &connection_id)
-            .await;
+        let (state, admission) = (self.state.clone(), self.admission.clone());
+        tokio::spawn(async move {
+            let _ = dispatch(&state, &admission, event).await;
+            state.dispatcher.release(&admission, &connection_id).await;
+        });
     }
 }
 

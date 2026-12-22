@@ -46,7 +46,21 @@ class ActorCompiler {
     }
 
     compileDeployment(entrypoint: string, options: CompilerOptions = {}) {
-        const { checker, actors, schemas, program, sdk } = this.describe(entrypoint, options)
+        const { checker, actors, schemas: described, program, sdk } = this.describe(entrypoint, options)
+        const rpc = new Map(
+            described.map(schema => [
+                schema.actorName,
+                rpcContract(
+                    checker,
+                    actors.find(actor => actor.name!.text === schema.actorName)!,
+                    sdk.Unchecked
+                )
+            ])
+        )
+        const schemas = described.map(schema => ({
+            ...schema,
+            methods: rpc.get(schema.actorName)!.methods.map(method => method.name)
+        }))
         const api = {
             actors: [...schemas]
                 .sort((left, right) =>
@@ -64,11 +78,7 @@ class ActorCompiler {
                             "State"
                         ])
                     },
-                    rpc: rpcContract(
-                        checker,
-                        actors.find(actor => actor.name!.text === schema.actorName)!,
-                        sdk.Unchecked
-                    )
+                    rpc: rpc.get(schema.actorName)!
                 }))
         }
         const contract: PublicActorContract = {

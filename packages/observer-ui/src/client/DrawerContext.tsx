@@ -33,9 +33,9 @@ export function DrawerProvider({ children }: { children: ReactNode }) {
     return (
         <DrawerContext.Provider value={{ openKey: state.open ? state.entry.key : null, show, close }}>
             {children}
-            <Drawer direction="right" autoFocus open={state.open} onOpenChange={open => !open && close()}>
+            <Drawer direction="right" handleOnly autoFocus open={state.open} onOpenChange={open => !open && close()}>
                 <DrawerContent
-                    className="bg-card font-satoshi text-card-foreground antialiased shadow-(--shadow-dialog) data-[vaul-drawer-direction=right]:w-full"
+                    className="bg-card font-satoshi text-card-foreground antialiased select-text! shadow-(--shadow-dialog) data-[vaul-drawer-direction=right]:w-full"
                     onCloseAutoFocus={event => {
                         event.preventDefault()
                         trigger.current?.focus({ preventScroll: true })

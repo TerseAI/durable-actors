@@ -64,7 +64,7 @@ interface PendingCall {
  *
  * Each socket close emits `close`. After a drop it reconnects, with `readyState` back at 0, unless
  * the gateway closed it with a code from 4000 to 4099, which leaves it at 3. Calls in flight
- * during a drop fail with `outcome_unknown` and are not resent; calls made while disconnected are
+ * when the socket closes fail with `outcome_unknown` and are not resent; calls made while disconnected are
  * sent once it reconnects.
  */
 export class SessionConnection implements ActorConnection {
@@ -138,6 +138,7 @@ export class SessionConnection implements ActorConnection {
                 new ActorInvocationError("payload_too_large", String(call), "the call exceeds 32 MiB")
             )
         return new Promise((resolve, reject) => {
+            const frame = JSON.stringify({ $call: call, method, args })
             this.calls.set(call, { resolve, reject, sent: false })
             this.write({ frame, call })
         })
@@ -246,13 +247,14 @@ export class SessionConnection implements ActorConnection {
             }
         if (this.stopped) return
         if (code >= 4000 && code < 4100) return this.stop(code, reason, wasClean)
+        this.readyState = CONNECTING
         this.emit("close", { type: "close", code, reason, wasClean })
+        if (this.stopped) return
         if (code >= 4100 && code < 4200) void this.connect()
         else this.retry()
     }
 
     private retry(): void {
-        this.readyState = CONNECTING
         const delayMs = Math.min(10_000, 250 * 2 ** this.attempts++) * (0.8 + 0.4 * this.random())
         this.cancelTimer = this.schedule(() => void this.connect(), delayMs)
     }
@@ -285,7 +287,13 @@ export class SessionConnection implements ActorConnection {
         this.readyState = CLOSED
         this.cancelTimer?.()
         for (const [id, call] of this.calls)
-            call.reject(new ActorInvocationError("unavailable", String(id), `the connection closed: ${reason}`))
+            call.reject(
+                new ActorInvocationError(
+                    call.sent ? "outcome_unknown" : "unavailable",
+                    String(id),
+                    `the connection closed: ${reason}`
+                )
+            )
         this.calls.clear()
         this.outbox.length = 0
         this.emit("close", { type: "close", code, reason, wasClean })
