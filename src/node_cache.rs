@@ -49,7 +49,7 @@ pub async fn serve_node_cache(shutdown: impl Future<Output = ()> + Send + 'stati
         .await?,
     );
     let tokens = keys::HostTokens::load(config.verifier);
-    let listener = TcpListener::bind(config.bind).await?;
+    let listener = crate::entrypoint::bind_listener(config.bind).await?;
     tracing::info!(bind = %config.bind, "node cache is ready");
     let router = server::router(store, slots, tokens, bucket, Some(config.control_plane_url));
     axum::serve(crate::entrypoint::accept_options(listener), router)
