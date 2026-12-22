@@ -313,9 +313,15 @@ impl FileArrivals {
         Ok(Self(arrivals))
     }
 
+    /// A pooled VM waits here for minutes, and on nested virtualization every wakeup costs its
+    /// vCPUs; inotify wakes it, so the timeout only covers a missed event.
     async fn next(&mut self) {
-        if let Ok(None) = tokio::time::timeout(Duration::from_millis(20), self.0.recv()).await {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        const RECHECK: Duration = match cfg!(target_os = "linux") {
+            true => Duration::from_secs(1),
+            false => Duration::from_millis(20),
+        };
+        if let Ok(None) = tokio::time::timeout(RECHECK, self.0.recv()).await {
+            tokio::time::sleep(RECHECK).await;
         }
     }
 }
