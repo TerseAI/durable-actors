@@ -7,7 +7,7 @@ use crate::{
 };
 use aws_lc_rs::{rand::SystemRandom, signature::Ed25519KeyPair};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{collections::HashMap, path::PathBuf, process::Stdio};
+use std::{path::PathBuf, process::Stdio};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -301,4 +301,79 @@ async fn control_plane_failure_prevents_spare_readiness() {
             .is_err()
     );
     assert!(prewarm_control_plane(None).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_outlives_a_restore_longer_than_its_lease() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let files = Arc::new(FileBucket::new(data.path().to_path_buf())?);
+    let clock = Arc::new(TokioClock(tokio::time::Instant::now()));
+    let ownerships = crate::ownership::Ownerships::new(
+        Arc::new(crate::ownership::BucketOwnership::new(files.clone())),
+        Arc::new(crate::bucket::RuntimeStorageReader::new(
+            files,
+            clock.clone(),
+        )?),
+    );
+    let actor = ActorKey {
+        project_id: "default".into(),
+        actor_name: "Counter".into(),
+        actor_id: "one".into(),
+    };
+    let host = HostId::new("host.v3.test.one");
+    let crate::ownership::Claim::Won(mut claim) = ownerships
+        .claim(&actor, &host, "session", "north-america-east", None)
+        .await?
+    else {
+        anyhow::bail!("a new actor's claim must win");
+    };
+    let request = HostLeaseRequest {
+        id: host,
+        session_id: "session".into(),
+        route: "http://host".into(),
+        duration_ms: 60_000,
+    };
+    let leases = OwnedLeases(ownerships, actor.clone());
+
+    renew_until(
+        tokio::time::sleep(Duration::from_secs(150)),
+        &leases,
+        &request,
+        Duration::from_secs(10),
+        &mut claim.record.lease,
+    )
+    .await;
+
+    let now = crate::clock::Clock::now_ms(clock.as_ref())?;
+    assert!(claim.record.lease.expires_at_ms > now + 45_000);
+    let other = HostId::new("host.v3.test.two");
+    assert!(matches!(
+        leases
+            .0
+            .claim(&actor, &other, "other", "north-america-east", None)
+            .await?,
+        crate::ownership::Claim::Held
+    ));
+    Ok(())
+}
+
+struct TokioClock(tokio::time::Instant);
+
+impl crate::clock::Clock for TokioClock {
+    fn now_ms(&self) -> Result<u64> {
+        Ok(1_000_000 + u64::try_from(self.0.elapsed().as_millis())?)
+    }
+}
+
+struct OwnedLeases(crate::ownership::Ownerships, ActorKey);
+
+#[async_trait::async_trait]
+impl HostLeases for OwnedLeases {
+    async fn renew_lease(&self, request: &HostLeaseRequest) -> Result<HostLease> {
+        self.0.renew(&self.1, request).await
+    }
+
+    async fn release_lease(&self, _: Option<crate::ownership::SessionCheckpoint>) -> Result<()> {
+        unreachable!()
+    }
 }

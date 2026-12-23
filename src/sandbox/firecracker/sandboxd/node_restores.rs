@@ -22,9 +22,9 @@ use crate::{
     storage::SnapshotRef,
 };
 
-/// Well within the claim's lease, which the host renews only once it activates; a slower restore
-/// gives way to the host's own.
-const DEADLINE: Duration = Duration::from_secs(40);
+/// Enough for the largest database on a busy node, and half the assignment's timeout, so the host can
+/// still restore the actor itself.
+const DEADLINE: Duration = Duration::from_secs(300);
 const CONCURRENT_RESTORES: usize = 4;
 const CONCURRENT_BASES: usize = 2;
 

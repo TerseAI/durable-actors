@@ -1,4 +1,4 @@
-use std::{future::Future, path::Path, sync::Arc, time::Duration};
+use std::{collections::HashMap, future::Future, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use tokio::net::TcpListener;
@@ -6,9 +6,15 @@ use tokio::net::TcpListener;
 use super::config::{ActorHostConfig, executor_runtime};
 use super::executor_cgroup::ExecutorCgroup;
 use super::process::{HostStartupTimings, serve_assigned_host, spawn_executor_process};
+use super::storage::HostLeases;
 use crate::actor::{ActorExecutorListener, WarmExecutor};
 use crate::bucket::WarmStorage;
+use crate::control_plane::ControlPlaneClient;
+use crate::host_leases::{HostLease, HostLeaseRequest};
 use crate::litestream::{Litestream, Replicator};
+use crate::sandbox::assignment::ASSIGNMENT_TIMEOUT;
+
+const CLAIM_RENEWAL_DELAY: Duration = Duration::from_secs(10);
 
 pub(super) struct WarmHost {
     /// Held only until the executor has loaded them with the actor's code.
@@ -26,7 +32,7 @@ pub(super) struct WarmHost {
 
 pub(super) struct WarmControlPlane {
     pub url: String,
-    pub client: crate::control_plane::ControlPlaneClient,
+    pub client: ControlPlaneClient,
 }
 
 pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) -> Result<()> {
@@ -75,7 +81,7 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     let assigned = {
         let reconnecting = reconnect(node_cache.as_ref());
         tokio::pin!(reconnecting);
-        let assigned = loop {
+        let mut assigned = loop {
             tokio::select! {
                 value = &mut receive => break value?,
                 opened = &mut reconnecting, if connections.is_none() => connections = Some(opened?),
@@ -93,7 +99,7 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
         };
         let awaited = std::time::Instant::now();
         if connections.is_none() {
-            connections = Some(reconnecting.await?);
+            connections = Some(keep_claim(&mut assigned.environment, reconnecting).await?);
             tracing::info!(
                 event = "spare_connections_awaited",
                 duration_ms = awaited.elapsed().as_secs_f64() * 1000.0
@@ -143,6 +149,72 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     drop(stop_guard);
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     result
+}
+
+/// The node can take longer to restore a large database than the claim's lease lasts, and the host
+/// renews that lease itself only once it activates.
+async fn keep_claim<T>(
+    environment: &mut HashMap<String, String>,
+    ready: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::pin!(ready);
+    if let Ok(ready) = tokio::time::timeout(CLAIM_RENEWAL_DELAY, &mut ready).await {
+        return ready;
+    }
+    let Ok(config) = ActorHostConfig::from_lookup(|name| environment.get(name).cloned()) else {
+        return ready.await;
+    };
+    let Some(route) = config.network.route else {
+        return ready.await;
+    };
+    let access = config.control_plane;
+    let leases = ControlPlaneClient::connect(&access.url, &access.host_token).await?;
+    let request = HostLeaseRequest {
+        id: config.identity.host_id,
+        session_id: config.identity.session_id,
+        route,
+        duration_ms: u64::try_from(config.lease.duration.as_millis())?,
+    };
+    let mut claim = config.assignment.claim;
+    let ready = tokio::time::timeout(ASSIGNMENT_TIMEOUT, ready);
+    let ready = renew_until(
+        ready,
+        &leases,
+        &request,
+        config.lease.renew_every,
+        &mut claim.record.lease,
+    )
+    .await
+    .context("the VM's slot was never supplied")??;
+    environment.insert(
+        "DURABLE_ACTORS_OWNERSHIP_CLAIM".into(),
+        serde_json::to_string(&claim)?,
+    );
+    Ok(ready)
+}
+
+async fn renew_until<T>(
+    done: impl Future<Output = T>,
+    leases: &dyn HostLeases,
+    request: &HostLeaseRequest,
+    every: Duration,
+    lease: &mut HostLease,
+) -> T {
+    let renewing = async {
+        loop {
+            match leases.renew_lease(request).await {
+                Ok(renewed) => *lease = renewed,
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "claim renewal failed");
+                }
+            }
+            tokio::time::sleep(every).await;
+        }
+    };
+    tokio::select! {
+        done = done => done,
+        () = renewing => unreachable!("claim renewal stopped"),
+    }
 }
 
 type Connections = (
@@ -335,7 +407,7 @@ async fn prewarm_control_plane(url: Option<String>) -> Result<WarmControlPlane> 
 }
 
 fn assigned_config(
-    environment: &std::collections::HashMap<String, String>,
+    environment: &HashMap<String, String>,
     runtime: crate::bundle::ActorRuntime,
 ) -> Result<ActorHostConfig> {
     let config = ActorHostConfig::from_lookup(|name| environment.get(name).cloned())?;
