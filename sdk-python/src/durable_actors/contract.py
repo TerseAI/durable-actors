@@ -137,6 +137,10 @@ def _describe_actor(actor: type[ActorBase[Any, Any, Any, Any]]) -> Definition:
         ),
         (JsonValue, JsonValue, JsonValue, str),
     )
+    # typing fills an omitted Outgoing with its default as written: the Incoming type variable.
+    metadata, incoming, outgoing, tag = socket_types
+    if outgoing is getattr(base, "__parameters__")[1]:
+        socket_types = (metadata, incoming, incoming, tag)
     return Definition(actor, fields, dict(sorted(methods.items())), reentrant_methods, socket_types)
 
 
