@@ -262,3 +262,101 @@ async fn a_budget_is_emptied_when_its_last_lease_drops() {
         .unwrap();
     assert_eq!(budget.used(), 0);
 }
+
+fn of_actor(name: &str) -> CreateVm {
+    CreateVm {
+        actor: request("actor").actor,
+        ..request(name)
+    }
+}
+
+/// A VM that parks a disk holding `contents` once it exits on its own.
+fn stopping(vms: &Arc<Vms>, name: &str, contents: &str) -> Result<()> {
+    let reserved = vms
+        .reserve(&of_actor(name), vms.size(&Default::default()))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let slot = {
+        let mut state = vms.state.lock().unwrap();
+        let vm = state.vm_mut(reserved.id).unwrap();
+        vm.furnished = true;
+        vm.jail.path(SLOT)
+    };
+    std::fs::create_dir_all(slot.parent().unwrap())?;
+    std::fs::write(slot, contents)?;
+    let mut process = tokio::process::Command::new("sh")
+        .args(["-c", "sleep 0.1; echo FC_EXIT unmounted"])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let exit = relay_console(&mut process, name);
+    vms.attach(reserved.id, process, exit, Vec::new())
+}
+
+fn starting(vms: &Arc<Vms>, name: &str, awaits_disk: bool) -> Result<u64> {
+    let reserved = vms
+        .reserve(&of_actor(name), vms.size(&Default::default()))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let mut state = vms.state.lock().unwrap();
+    let vm = state.vm_mut(reserved.id).unwrap();
+    vm.furnished = true;
+    vm.awaits_disk = awaits_disk;
+    Ok(reserved.id)
+}
+
+#[tokio::test]
+async fn a_vm_awaiting_its_disk_gets_the_one_a_stopping_vm_parks() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let vms = vms(directory.path()).await?;
+    let actor = of_actor("").actor;
+    stopping(&vms, "do-actor-old", "database")?;
+    let new = starting(&vms, "do-actor-new", true)?;
+
+    vms.predecessors_exited(new, &actor).await;
+    let parked = vms
+        .exclusively(&actor, async { vms.take_parked(new, &actor) })
+        .await;
+
+    let parked = parked.context("the old VM's disk was not parked")?;
+    assert_eq!(std::fs::read_to_string(parked)?, "database");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stopping_vm_parks_nothing_once_a_newer_one_has_its_disk() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let vms = vms(directory.path()).await?;
+    let actor = of_actor("").actor;
+    stopping(&vms, "do-actor-old", "stale")?;
+    let new = starting(&vms, "do-actor-new", false)?;
+
+    vms.predecessors_exited(new, &actor).await;
+    let parked = vms
+        .exclusively(&actor, async { vms.take_parked(new, &actor) })
+        .await;
+
+    assert_eq!(parked, None);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_vm_waits_only_briefly_for_one_that_does_not_stop() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let vms = vms(directory.path()).await?;
+    running(&vms, "do-actor-old")?;
+    let new = vms
+        .reserve(
+            &CreateVm {
+                actor: request("do-actor-old").actor,
+                ..request("do-actor-new")
+            },
+            vms.size(&Default::default()),
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let started = tokio::time::Instant::now();
+
+    vms.predecessors_exited(new.id, &request("do-actor-old").actor)
+        .await;
+
+    assert_eq!(started.elapsed(), PREDECESSOR_WAIT);
+    Ok(())
+}
