@@ -5,7 +5,7 @@ import pytest
 from fixtures.typecheck import checker_command
 from pydantic import BaseModel
 
-from durable_actors import Actor, emitted, ephemeral, interleave, persisted
+from durable_actors import Actor, AsyncActor, JsonValue, emitted, ephemeral, interleave, persisted
 from durable_actors.contract import describe_actor, public_contract
 
 
@@ -216,6 +216,32 @@ def test_socket_model_names_may_match_contract_root_names():
     contract = public_contract([Room])["actors"][0]["socket"]["schema"]
     Draft7Validator({**contract, "$ref": "#/definitions/Metadata"}).validate({"member": "one"})
     Draft7Validator({**contract, "$ref": "#/definitions/Incoming"}).validate({"text": "hello"})
+
+
+def test_outgoing_messages_default_to_incoming_messages():
+    class Explicit(Actor[None, Message, Message]):
+        pass
+
+    class Implicit(Actor[None, Message]):
+        pass
+
+    class AsyncImplicit(AsyncActor[None, Message]):
+        pass
+
+    class MetadataOnly(Actor[Message]):
+        pass
+
+    expected = describe_actor(Explicit).socket_types
+    assert describe_actor(Implicit).socket_types == expected
+    assert describe_actor(AsyncImplicit).socket_types == expected
+    assert describe_actor(MetadataOnly).socket_types == (Message, JsonValue, JsonValue, str)
+    schemas = [
+        public_contract([actor])["actors"][0]["socket"]["schema"]
+        for actor in (Explicit, Implicit, AsyncImplicit)
+    ]
+    assert schemas[1] == schemas[0]
+    assert schemas[2] == schemas[0]
+    public_contract([MetadataOnly])
 
 
 def test_nonfinite_json_and_unbound_type_variables_are_rejected():
