@@ -764,6 +764,14 @@ impl Vms {
         })
     }
 
+    fn awaited(&self, actor: &ActorKey) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .vms
+            .values()
+            .any(|vm| vm.actor == *actor && vm.awaits_disk && !vm.retiring)
+    }
+
     async fn exclusively<T>(&self, actor: &ActorKey, work: impl Future<Output = T>) -> T {
         let result = {
             let _held = self.lock_actor(actor).await;
@@ -876,7 +884,8 @@ impl Vms {
             "a newer VM of the actor started"
         );
         let parked = self.parked.park(&vm.actor, &vm.jail.path(SLOT)).await?;
-        if let Some(disk) = parked {
+        // A skipped base stays due, and copying one holds up the VM waiting for this disk.
+        if let Some(disk) = parked.filter(|_| !self.awaited(&vm.actor)) {
             self.bases
                 .upload(&self.base_uploads, vm.actor.clone(), disk, held);
         }
