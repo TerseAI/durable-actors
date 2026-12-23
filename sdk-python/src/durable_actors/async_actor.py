@@ -64,6 +64,10 @@ class AsyncActor(ActorBase[Metadata, Incoming, Outgoing, Tag]):
             """
             pass
 
+    async def on_sleep(self) -> None:
+        """Run during a graceful eviction before the instance is discarded. Not run on a crash."""
+        pass
+
     async def get_connections(
         self, tag: Tag | None = None
     ) -> list[ActorSocket[Metadata, Outgoing, Tag]]:

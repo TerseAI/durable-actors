@@ -39,6 +39,8 @@ interface Actor<Metadata = JsonValue, Incoming = JsonValue, Outgoing = Incoming,
      * A throwing callback is retried up to 6 times with exponential backoff, starting 2 seconds after the first failure.
      */
     onAlarm?(alarm: ActorAlarmInfo): Promise<void>
+    /** Runs during graceful eviction or worker shutdown before the instance is discarded. */
+    onSleep?(): Promise<void>
 }
 
 /**
@@ -236,6 +238,8 @@ function discoverMethods(actorClass: ActorClass, actorName: string, rpcMethods?:
             throw new ActorDefinitionError(
                 `actor method ${actorName}.${name} must be async. For a sync helper, use a \`#private\` method or a module-level function.`
             )
+        if (name === "onSleep" && descriptor.value.length !== 0)
+            throw new ActorDefinitionError(`actor lifecycle hook ${actorName}.${name} must take no arguments`)
         if (name === "onAlarm" && descriptor.value.length > 1)
             throw new ActorDefinitionError(`actor lifecycle hook ${actorName}.onAlarm takes at most one argument`)
         if (lifecycleMethods.has(name)) return []
@@ -243,7 +247,7 @@ function discoverMethods(actorClass: ActorClass, actorName: string, rpcMethods?:
     })
 }
 
-const lifecycleMethods = new Set(["onConnect", "onMessage", "onDisconnect", "onAlarm"])
+const lifecycleMethods = new Set(["onConnect", "onMessage", "onDisconnect", "onAlarm", "onSleep"])
 
 function validateActorClass(actorClass: ActorClass, actorName: string): void {
     if (Object.getPrototypeOf(actorClass.prototype) !== Actor.prototype)
@@ -311,7 +315,7 @@ type ActorReference<Instance extends AnyActor> = {
     /** Sends to all connections without running actor code. Messages are not saved. */
     broadcast(message: SocketOutgoing<Instance>): Promise<void>
 }
-type ActorLifecycleMethod = "onConnect" | "onMessage" | "onDisconnect" | "onAlarm"
+type ActorLifecycleMethod = "onConnect" | "onMessage" | "onDisconnect" | "onAlarm" | "onSleep"
 type SocketMetadata<Instance extends AnyActor> = Instance[typeof actorTypes]["metadata"]
 type SocketIncoming<Instance extends AnyActor> = Instance[typeof actorTypes]["incoming"]
 type SocketOutgoing<Instance extends AnyActor> = Instance[typeof actorTypes]["outgoing"]
