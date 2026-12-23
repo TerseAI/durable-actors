@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -12,7 +12,7 @@ use futures_util::future::join_all;
 use serde_json::json;
 use tokio::{
     process::Child,
-    sync::{Notify, Semaphore},
+    sync::{Notify, OwnedMutexGuard, Semaphore},
     task::JoinHandle,
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -54,7 +54,9 @@ const IDLE_CELL_USEC: u64 = 2_000;
 /// 28 s for the host to seal its actor and release its lease, then 10 s to park its database.
 const STOP_GRACE: Duration = Duration::from_secs(45);
 const KILL_WAIT: Duration = Duration::from_secs(5);
-const RESTORED_SLOT: &str = "slot-restored.img";
+/// A stopping VM usually exits within 50 ms of releasing its lease.
+const PREDECESSOR_WAIT: Duration = Duration::from_secs(1);
+const SUPPLIED_SLOT: &str = "slot-supplied.img";
 
 pub(super) struct Vms {
     config: Arc<SandboxdConfig>,
@@ -110,6 +112,8 @@ struct Vm {
     furnished: bool,
     /// Its guest mounts the slot once the node has restored its actor, or found nothing to restore.
     slot_deferred: bool,
+    /// Until it takes a disk, its actor's previous VM may still park one for it.
+    awaits_disk: bool,
 }
 
 /// The VMM process belongs to the task that waits for it to exit.
@@ -122,6 +126,7 @@ struct Vmm {
 struct Signals {
     kill: CancellationToken,
     stopping: CancellationToken,
+    exited: CancellationToken,
     reaped: CancellationToken,
 }
 
@@ -441,6 +446,7 @@ impl Vms {
                 oom_kills: 0,
                 furnished: false,
                 slot_deferred: false,
+                awaits_disk: false,
             },
         );
         Ok(Reserved { id, cell, standby })
@@ -535,6 +541,7 @@ impl Vms {
             if let Some(vm) = self.state.lock().unwrap().vm_mut(id) {
                 vm.furnished = true;
                 vm.slot_deferred = deferred;
+                vm.awaits_disk = deferred;
             }
             furnished
         })
@@ -639,7 +646,7 @@ impl Vms {
     /// its guest mount it. A blank disk stays when there is nothing to restore or the restore
     /// fails, and the host restores in the VM instead.
     pub fn supply_slot(self: &Arc<Self>, name: &str, environment: &HashMap<String, String>) {
-        let jail = {
+        let (id, actor, jail) = {
             let mut state = self.state.lock().unwrap();
             let Some(vm) = state.vms.get_mut(name) else {
                 return;
@@ -647,17 +654,25 @@ impl Vms {
             if !std::mem::take(&mut vm.slot_deferred) {
                 return;
             }
-            vm.jail.clone()
+            (vm.id, vm.actor.clone(), vm.jail.clone())
         };
         let source = RestoreSource::from_assignment(environment);
         let (vms, name) = (self.clone(), name.to_owned());
-        tokio::spawn(async move { vms.supply(&jail, &name, source).await });
+        tokio::spawn(async move { vms.supply(id, &actor, &jail, &name, source).await });
     }
 
-    async fn supply(&self, jail: &Jail, name: &str, source: Option<RestoreSource>) {
+    async fn supply(
+        &self,
+        id: u64,
+        actor: &ActorKey,
+        jail: &Jail,
+        name: &str,
+        source: Option<RestoreSource>,
+    ) {
         let started = Instant::now();
+        let reused = self.reuse_parked(id, actor, jail, name).await;
         let restored = match source {
-            Some(source) => match self.swap_in_restored(jail, name, source).await {
+            Some(source) if !reused => match self.swap_in_restored(jail, name, source).await {
                 Ok(()) => true,
                 Err(error) => {
                     tracing::warn!(event = "firecracker_node_restore_failed", vm = %name,
@@ -665,24 +680,64 @@ impl Vms {
                     false
                 }
             },
-            None => false,
+            _ => false,
         };
         match jail.guest(json!({"op": "mount"})).await {
             Ok(_) => tracing::info!(event = "firecracker_slot_supplied", vm = %name, restored,
-                duration_ms = started.elapsed().as_secs_f64() * 1000.0),
+                reused, duration_ms = started.elapsed().as_secs_f64() * 1000.0),
             Err(error) => tracing::warn!(event = "firecracker_slot_mount_failed", vm = %name,
                 error = %format!("{error:#}")),
         }
     }
 
-    /// Parking takes the slot by its usual name, so the restored disk takes it once attached.
+    async fn reuse_parked(&self, id: u64, actor: &ActorKey, jail: &Jail, name: &str) -> bool {
+        self.predecessors_exited(id, actor).await;
+        self.exclusively(actor, async {
+            let Some(disk) = self.take_parked(id, actor) else {
+                return false;
+            };
+            let swapped = self.swap_in(jail, &disk).await;
+            self.parked.discard(actor).await;
+            if let Err(error) = &swapped {
+                tracing::warn!(event = "firecracker_parked_disk_not_reused", vm = %name,
+                    error = %format!("{error:#}"));
+            }
+            swapped.is_ok()
+        })
+        .await
+    }
+
+    async fn predecessors_exited(&self, id: u64, actor: &ActorKey) {
+        let exits: Vec<_> = self
+            .state
+            .lock()
+            .unwrap()
+            .vms
+            .values()
+            .filter(|vm| vm.id < id && vm.actor == *actor)
+            .filter_map(|vm| Some(vm.vmm.as_ref()?.signals.exited.clone()))
+            .collect();
+        let exited = join_all(exits.iter().map(CancellationToken::cancelled));
+        let _ = tokio::time::timeout(PREDECESSOR_WAIT, exited).await;
+    }
+
+    fn take_parked(&self, id: u64, actor: &ActorKey) -> Option<PathBuf> {
+        self.state.lock().unwrap().vm_mut(id)?.awaits_disk = false;
+        self.parked.take(actor)
+    }
+
     async fn swap_in_restored(&self, jail: &Jail, name: &str, source: RestoreSource) -> Result<()> {
         let blank = self.disks.take().await?;
         let disk = self.node_restores.disk(name, source, blank).await?;
-        jail.adopt(&disk.image(), RESTORED_SLOT).await?;
-        let drive = json!({"drive_id": "slot", "path_on_host": RESTORED_SLOT});
+        self.swap_in(jail, &disk.image()).await
+    }
+
+    /// Parking takes the slot by its usual name, so the supplied disk takes it once attached.
+    async fn swap_in(&self, jail: &Jail, disk: &Path) -> Result<()> {
+        jail.adopt(disk, SUPPLIED_SLOT).await?;
+        let drive = json!({"drive_id": "slot", "path_on_host": SUPPLIED_SLOT});
         jail.api("PATCH", "/drives/slot", drive).await?;
-        tokio::fs::rename(jail.path(RESTORED_SLOT), jail.path(SLOT)).await?;
+        tokio::fs::rename(jail.path(SUPPLIED_SLOT), jail.path(SLOT)).await?;
         Ok(())
     }
 
@@ -704,12 +759,17 @@ impl Vms {
     }
 
     fn superseded(&self, name: &str, actor: &ActorKey) -> bool {
-        self.state
-            .lock()
-            .unwrap()
+        self.state.lock().unwrap().vms.iter().any(|(other, vm)| {
+            other != name && vm.actor == *actor && vm.furnished && !vm.awaits_disk && !vm.retiring
+        })
+    }
+
+    fn awaited(&self, actor: &ActorKey) -> bool {
+        let state = self.state.lock().unwrap();
+        state
             .vms
-            .iter()
-            .any(|(other, vm)| other != name && vm.actor == *actor && vm.furnished && !vm.retiring)
+            .values()
+            .any(|vm| vm.actor == *actor && vm.awaits_disk && !vm.retiring)
     }
 
     async fn exclusively<T>(&self, actor: &ActorKey, work: impl Future<Output = T>) -> T {
@@ -724,7 +784,7 @@ impl Vms {
         result
     }
 
-    async fn lock_actor(&self, actor: &ActorKey) -> tokio::sync::OwnedMutexGuard<()> {
+    async fn lock_actor(&self, actor: &ActorKey) -> OwnedMutexGuard<()> {
         let lock = self
             .actors
             .lock()
@@ -764,20 +824,33 @@ impl Vms {
                     let _ = process.kill().await;
                 }
             }
-            vms.reap(id).await;
+            vms.reap(id, &watched.exited).await;
             watched.reaped.cancel();
         });
         Vmm { signals, exited }
     }
 
-    async fn reap(&self, id: u64) {
-        let exited = self.state.lock().unwrap().remove(id);
-        if let Some((sandbox, vm)) = exited {
-            self.finish(vm, sandbox).await;
+    /// Holds the actor's lock before the exit shows, so whoever saw it finds the disk parked.
+    async fn reap(&self, id: u64, exited: &CancellationToken) {
+        let actor = self
+            .state
+            .lock()
+            .unwrap()
+            .vm_mut(id)
+            .map(|vm| vm.actor.clone());
+        let Some(actor) = actor else {
+            exited.cancel();
+            return;
+        };
+        let held = self.lock_actor(&actor).await;
+        let vm = self.state.lock().unwrap().remove(id);
+        exited.cancel();
+        if let Some((sandbox, vm)) = vm {
+            self.finish(vm, sandbox, held).await;
         }
     }
 
-    async fn finish(&self, vm: Vm, sandbox: String) {
+    async fn finish(&self, vm: Vm, sandbox: String, held: OwnedMutexGuard<()>) {
         vm.exit.settle(EXIT_NOTE_GRACE).await;
         let exit = classify(
             vm.retiring,
@@ -787,11 +860,11 @@ impl Vms {
         tracing::info!(event = "firecracker_vm_exited", vm = %sandbox, exit = ?exit,
             retired = vm.retiring);
         let kept = match &exit {
-            Exit::Unmounted => self.park(&vm, &sandbox).await,
+            Exit::Unmounted => self.park(&vm, &sandbox, held).await,
             Exit::Failed => {
                 self.telemetry
                     .killed(&vm.actor, &sandbox, KillReason::Killed);
-                self.park(&vm, &sandbox).await
+                self.park(&vm, &sandbox, held).await
             }
             Exit::Killed(reason) => {
                 self.telemetry.killed(&vm.actor, &sandbox, *reason);
@@ -805,14 +878,14 @@ impl Vms {
         self.dispose(vm).await;
     }
 
-    async fn park(&self, vm: &Vm, sandbox: &str) -> Result<()> {
-        let held = self.lock_actor(&vm.actor).await;
+    async fn park(&self, vm: &Vm, sandbox: &str, held: OwnedMutexGuard<()>) -> Result<()> {
         ensure!(
             !self.superseded(sandbox, &vm.actor),
             "a newer VM of the actor started"
         );
         let parked = self.parked.park(&vm.actor, &vm.jail.path(SLOT)).await?;
-        if let Some(disk) = parked {
+        // A skipped base stays due, and copying one holds up the VM waiting for this disk.
+        if let Some(disk) = parked.filter(|_| !self.awaited(&vm.actor)) {
             self.bases
                 .upload(&self.base_uploads, vm.actor.clone(), disk, held);
         }
