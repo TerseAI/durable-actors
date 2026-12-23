@@ -4,7 +4,7 @@ The actor project for the [Pi example pair](../README.md). Each prompt to actor 
 
 ## Run locally
 
-Requires Bun 1.4.2+ and an OpenAI API key. From the repository root:
+Requires Bun 1.4.4+ and an OpenAI API key. From the repository root:
 
 ```sh
 bun install

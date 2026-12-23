@@ -31,7 +31,7 @@ jobs:
         steps:
             - uses: oven-sh/setup-bun@v2
               with:
-                  bun-version: "1.4.2"
+                  bun-version: "1.4.4"
             - name: Read release version
               id: version
               env:
@@ -286,7 +286,7 @@ jobs:
         steps:
             - uses: oven-sh/setup-bun@v2
               with:
-                  bun-version: "1.4.2"
+                  bun-version: "1.4.4"
             - name: Checkout the tagged commit
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -497,14 +497,41 @@ jobs:
                   compression-level: 0
                   retention-days: 1
 
+            - name: Build sandboxd image
+              if: matrix.arch == 'amd64'
+              uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2.3.0
+              with:
+                  context: .
+                  target: sandboxd
+                  platforms: ${{ matrix.platform }}
+                  outputs: type=docker,dest=${{ runner.temp }}/runtime-image.tar
+                  tags: ${{ env.IMAGE }}:${{ needs.preflight.outputs.version }}-sandboxd-${{ matrix.arch }}
+                  labels: |
+                      org.opencontainers.image.source=https://github.com/TerseAI/durable-actors
+                      org.opencontainers.image.revision=${{ github.sha }}
+                      org.opencontainers.image.version=${{ needs.preflight.outputs.version }}
+                      org.opencontainers.image.licenses=MIT
+
+            - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+              if: matrix.arch == 'amd64'
+              with:
+                  name: runtime-image-sandboxd-${{ matrix.arch }}
+                  path: ${{ runner.temp }}/runtime-image.tar
+                  if-no-files-found: error
+                  compression-level: 0
+                  retention-days: 1
+
     image-push:
         name: Push runtime image (${{ matrix.target }}, ${{ matrix.arch }})
         needs: [preflight, main-ci, image-build]
         strategy:
             fail-fast: false
             matrix:
-                target: [control-plane, typescript, python, collector]
+                target: [control-plane, typescript, python, collector, sandboxd]
                 arch: [amd64, arm64]
+                exclude:
+                    - target: sandboxd
+                      arch: arm64
         runs-on: blacksmith-2vcpu-ubuntu-2404
         timeout-minutes: 15
         permissions:
@@ -543,6 +570,7 @@ jobs:
             typescript-digest: ${{ steps.manifest.outputs.typescript-digest }}
             python-digest: ${{ steps.manifest.outputs.python-digest }}
             collector-digest: ${{ steps.manifest.outputs.collector-digest }}
+            sandboxd-digest: ${{ steps.manifest.outputs.sandboxd-digest }}
         needs: [preflight, image-push]
         runs-on: blacksmith-2vcpu-ubuntu-2404
         timeout-minutes: 10
@@ -569,12 +597,14 @@ jobs:
                   VERSION: ${{ needs.preflight.outputs.version }}
               run: |
                   set -euo pipefail
-                  for target in control-plane typescript python collector; do
+                  for target in control-plane typescript python collector sandboxd; do
+                      arches=(amd64 arm64)
+                      # Firecracker ships x86_64 binaries only.
+                      if [[ "$target" == sandboxd ]]; then arches=(amd64); fi
                       docker buildx imagetools create \
                         --tag "${IMAGE}:${VERSION}-${target}" \
                         --tag "${IMAGE}:latest-${target}" \
-                        "${IMAGE}:${VERSION}-${target}-amd64" \
-                        "${IMAGE}:${VERSION}-${target}-arm64"
+                        "${arches[@]/#/${IMAGE}:${VERSION}-${target}-}"
                       inspection="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}-${target}")"
                       digest="$(awk '/^Digest:/ { print $2; exit }' <<< "$inspection")"
                       if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -608,6 +638,12 @@ jobs:
                   subject-name: ${{ env.IMAGE }}
                   subject-digest: ${{ steps.manifest.outputs.collector-digest }}
 
+            - name: Attest sandboxd image provenance
+              uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+              with:
+                  subject-name: ${{ env.IMAGE }}
+                  subject-digest: ${{ steps.manifest.outputs.sandboxd-digest }}
+
     helm:
         name: Publish Helm chart
         needs: [preflight, image]
@@ -618,7 +654,7 @@ jobs:
         steps:
             - uses: oven-sh/setup-bun@v2
               with:
-                  bun-version: "1.4.2"
+                  bun-version: "1.4.4"
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
             - name: Install Helm
               run: |

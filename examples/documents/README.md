@@ -4,7 +4,7 @@ A Tiptap editor with Yjs for concurrent edits and durable actors for saved docum
 
 ## Run locally
 
-Requires Bun 1.4.2+.
+Requires Bun 1.4.4+.
 
 ```sh
 bunx durable-actors init documents-example --template documents

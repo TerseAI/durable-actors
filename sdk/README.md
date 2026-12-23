@@ -6,7 +6,7 @@ Durable actors and typed clients, backed by the Rust runtime.
 
 ## Quickstart
 
-Requires Bun 1.4.2+.
+Requires Bun 1.4.4+.
 
 ```sh
 bunx durable-actors init my-actors

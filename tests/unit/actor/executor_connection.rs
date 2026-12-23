@@ -79,6 +79,7 @@ async fn generic_executor_connects_before_code_and_hydrates_after_assignment() -
     peer.await??;
     Ok(())
 }
+
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::{

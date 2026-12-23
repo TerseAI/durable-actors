@@ -26,6 +26,7 @@ fn credentials_are_scoped_to_one_actor_and_its_deployed_code() -> Result<()> {
             generation: 1,
             sha256: "unused".into(),
         }],
+        disk: None,
     };
     let scoped = scopes("authority", &local, Some("code"), &actor, Some(&code))?;
     assert_eq!(
@@ -236,6 +237,7 @@ async fn each_token_fits_the_boundary_limit_at_the_longest_identifiers() -> Resu
             generation: 1,
             sha256: "unused".into(),
         }],
+        disk: None,
     };
     let rapid = serde_json::from_value(serde_json::json!({"type":"rapid",
         "archive_bucket": bucket("archive"), "buckets":[

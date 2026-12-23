@@ -4,7 +4,7 @@ The actor project for the [persistence example pair](../README.md). Start it wit
 
 [PersistenceTests](src/actors.ts) exercises immediate persisted writes, atomic rollback, interleaving, and recovery after worker crashes. `bun run check` checks its types.
 
-To set up the local integration tests, use Bun 1.4.2 or newer and Rust 1.91 or newer. From the repository root:
+To set up the local integration tests, use Bun 1.4.4 or newer and Rust 1.91 or newer. From the repository root:
 
 ```sh
 bun install --frozen-lockfile

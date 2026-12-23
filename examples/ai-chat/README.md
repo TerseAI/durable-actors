@@ -4,7 +4,7 @@ An Express + React app that streams replies with the Vercel AI SDK and saves con
 
 ## Run locally
 
-Requires Bun 1.4.2+ and an OpenAI API key.
+Requires Bun 1.4.4+ and an OpenAI API key.
 
 ```sh
 bunx durable-actors init ai-chat-example --template ai-chat

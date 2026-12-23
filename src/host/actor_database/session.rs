@@ -1,6 +1,7 @@
 use super::{
     ActorActivation, ActorStorage, CommitOrigin, DatabaseReply, DatabaseTimings,
-    PreparedActivation, PreparedInvocation, sqlite::SqliteDatabase,
+    PreparedActivation, PreparedInvocation,
+    sqlite::{KeptResults, SqliteDatabase},
 };
 use crate::host::HostEndpoint;
 use crate::node_cache::{NodeCacheClient, SlotFile};
@@ -121,10 +122,7 @@ impl DatabaseSession {
             ));
         }
         Ok(match result {
-            Some(result) => PreparedInvocation::Completed(ActorExecutionResult::Completed {
-                result: result.into(),
-                effects: vec![],
-            }),
+            Some(result) => PreparedInvocation::Completed(result),
             None => PreparedInvocation::Execute,
         })
     }
@@ -193,7 +191,8 @@ impl DatabaseSession {
         }
         let immediate = call.immediate();
         let commit = matches!(call, DatabaseCall::Commit);
-        let executed = match cached.database.call(call, rows).await {
+        let request = origin.replayable.then_some(invocation.request_id.as_str());
+        let executed = match cached.database.call_for(call, rows, request).await {
             Ok(executed) => executed,
             Err(error) => {
                 return Ok(DatabaseReply::Rejected {
@@ -202,11 +201,16 @@ impl DatabaseSession {
                 });
             }
         };
+        let first_write = executed.wrote && !cached.written;
+        cached.written |= executed.wrote;
         if executed.committed {
             let previous = cached.synced;
             cached.synced = self.replication.sync(&cached.sqlite.path()).await?;
             // SQLite counts a row rewritten with identical bytes as a change but appends no WAL frames.
-            if immediate && cached.synced > previous {
+            // A first write that leaves the data unchanged still publishes the defaults it settles.
+            let unpublished_defaults =
+                first_write && cached.published.is_none() && cached.synced > 0;
+            if immediate && (cached.synced > previous || unpublished_defaults) {
                 self.publish_immediate(invocation, owner_epoch, cached, origin)
                     .await?;
             }
@@ -312,19 +316,29 @@ impl DatabaseSession {
             cached.owner_epoch == owner_epoch,
             "database completion ownership changed"
         );
-        let publication = match (cached.unpublished(committed), result) {
+        let publication = match (
+            cached.unpublished(committed.filter(|_| cached.written)),
+            result,
+        ) {
             (Some(txid), Some(result)) => {
+                cached.keep(&invocation.request_id, &result);
                 self.publish_result(invocation, owner_epoch, &mut cached, result, txid, origin)
                     .await
             }
             (Some(_), None) => Err(anyhow::anyhow!(
                 "a result passed on as it arrived cannot be kept with its state"
             )),
-            (None, _) => Ok(()),
+            (None, Some(result)) => {
+                cached.keep(&invocation.request_id, &result);
+                Ok(())
+            }
+            (None, None) => Ok(()),
         };
         let version = cached.state_version;
         if publication.is_err() {
             self.activation = None;
+        } else if let Some(head) = cached.published_snapshot() {
+            self.storage.request_node_base(head).await;
         }
         self.cached_state = if publication.is_err() && cached.pending.is_none() {
             None
@@ -485,6 +499,7 @@ impl DatabaseSession {
         cached.sqlite_head = parent.filter(|_| cached.synced > 0);
         cached.state_version = state_version;
         cached.published = Some(cached.synced);
+        cached.written = true;
         Ok(cached)
     }
 
@@ -494,13 +509,28 @@ impl DatabaseSession {
         resume: bool,
         (slot, parked): (Option<PathBuf>, Option<SlotFile>),
     ) -> Result<(SqliteCapture, &'static str)> {
-        let full_snapshots = self.storage.full_snapshots();
         let txid = loaded.snapshot.sqlite.txid;
         if let (Some(path), Some(file)) = (&slot, &parked)
             && let Some(capture) = self.reopen(path, file, txid, resume).await
         {
             return Ok((capture, "slot"));
         }
+        let restored = self.restore_sqlite(loaded, resume, slot.clone()).await;
+        // The node refuses to check out a slot whose database directory exists.
+        if restored.is_err()
+            && let Some(path) = slot
+        {
+            let _ = tokio::fs::remove_dir(path).await;
+        }
+        restored
+    }
+
+    async fn restore_sqlite(
+        &self,
+        loaded: &VerifiedSnapshot,
+        resume: bool,
+        slot: Option<PathBuf>,
+    ) -> Result<(SqliteCapture, &'static str)> {
         if let Some(storage) = self.storage.slot_storage() {
             return self.restore_in_slot(storage, loaded, resume, slot).await;
         }
@@ -510,7 +540,7 @@ impl DatabaseSession {
             self.replication.clone(),
             restored.sqlite.files,
             restored.sqlite.txid,
-            full_snapshots,
+            self.storage.full_snapshots(),
             resume,
         )
         .await?;
@@ -595,9 +625,33 @@ impl DatabaseSession {
         }
     }
 
+    /// Answers a retry of one of the actor's last requests that wrote without running it again:
+    /// with its result when kept, and otherwise with a failure saying it already ran.
+    async fn replay(
+        &self,
+        cached: &mut ResidentDatabase,
+        request_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<ActorExecutionResult>> {
+        let result = match self.replay_last(cached, request_id, owner_epoch).await? {
+            Some(result) => Some(result),
+            None if cached.database.completed(request_id) => cached.kept.get(request_id).cloned(),
+            None => return Ok(None),
+        };
+        Ok(Some(match result {
+            Some(result) => ActorExecutionResult::Completed {
+                result: result.into(),
+                effects: vec![],
+            },
+            None => ActorExecutionResult::Failed {
+                failure: ActorInvocationFailure::already_completed(),
+            },
+        }))
+    }
+
     /// A reopened database skipped its head's snapshot, so the head's stored result is read only
     /// when the head's own request is retried.
-    async fn replay(
+    async fn replay_last(
         &self,
         cached: &mut ResidentDatabase,
         request_id: &str,
@@ -885,9 +939,13 @@ struct ResidentDatabase {
     owner_epoch: u64,
     state_version: u64,
     published: Option<u64>,
+    /// Whether the actor has changed its data. Until then its stored fields are only its defaults,
+    /// which its next activation recreates, so nothing is published.
+    written: bool,
     synced: u64,
     last_request_id: Option<String>,
     last_result: Option<JsonText>,
+    kept: KeptResults,
     next_write: Option<WritePlan>,
     pending: Option<PendingStateCommit>,
 }
@@ -912,8 +970,10 @@ impl ResidentDatabase {
             owner_epoch,
             state_version: 0,
             published: None,
+            written: false,
             last_request_id: None,
             last_result: None,
+            kept: KeptResults::default(),
             next_write: None,
             pending: None,
         })
@@ -958,6 +1018,13 @@ impl ResidentDatabase {
     ) {
         self.last_request_id = completion.as_ref().map(|_| request_id);
         self.last_result = completion.map(|completion| completion.result);
+    }
+
+    /// Keeps the result of a request whose ID committed with its writes.
+    fn keep(&mut self, request_id: &str, result: &JsonText) {
+        if self.database.completed(request_id) {
+            self.kept.keep(request_id, result);
+        }
     }
 
     fn replay(&self, request_id: &str) -> Option<JsonText> {

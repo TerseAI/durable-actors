@@ -682,6 +682,23 @@ async fn event_stream_forwards_each_recorded_request() -> Result<()> {
 }
 
 #[tokio::test]
+async fn request_history_names_why_a_request_failed() -> Result<()> {
+    let fixture = Fixture::start().await?;
+    let mut trace = request_trace("one-failed", "Room", "one", 1000, RequestOutcome::Failed);
+    trace.error_code = Some("out_of_memory".into());
+    fixture.record(trace).await?;
+    let page: Value = fixture
+        .get("/v1/projects/default/observe/requests?actorName=Room&actorId=one")
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(page["records"][0]["outcome"], "failed");
+    assert_eq!(page["records"][0]["errorCode"], "out_of_memory");
+    Ok(())
+}
+
+#[tokio::test]
 async fn request_histogram_counts_outcomes_and_timings_per_bucket() -> Result<()> {
     let fixture = Fixture::start().await?;
     for (id, actor_id, time, outcome) in [
@@ -980,6 +997,7 @@ fn request_trace(
         host_state: HostState::Warm,
         routing_ms: 0.0,
         outcome,
+        error_code: None,
         metadata: None,
     }
 }

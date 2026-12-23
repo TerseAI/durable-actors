@@ -36,6 +36,10 @@ pub(crate) enum InitialRequest {
     },
 }
 
+/// How long a host assigned no call gets to start its actor: a large database restores for
+/// minutes first.
+pub(crate) const ASSIGNMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 #[derive(Debug)]
 pub(crate) struct AssignmentOutcomeUnknown;
 

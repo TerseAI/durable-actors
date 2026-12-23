@@ -21,6 +21,7 @@ pub(super) fn event(id: &str) -> TraceEvent {
             host_state: HostState::Warm,
             routing_ms: 25.0,
             outcome: RequestOutcome::Completed,
+            error_code: None,
             metadata: None,
         },
     }

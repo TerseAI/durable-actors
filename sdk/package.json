@@ -6,9 +6,9 @@
     "license": "MIT",
     "sideEffects": false,
     "engines": {
-        "bun": ">=1.4.2"
+        "bun": ">=1.4.4"
     },
-    "packageManager": "bun@1.4.2",
+    "packageManager": "bun@1.4.4",
     "keywords": [
         "actors",
         "distributed-systems",

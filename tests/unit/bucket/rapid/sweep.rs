@@ -159,7 +159,7 @@ async fn deletes_what_the_older_kept_base_covers_once_old_enough() -> Result<()>
     history(&store, false);
     let summary = sweep(&store, SystemTime::now() - 30 * DAY, false).await?;
     assert_eq!(summary.actors, 2);
-    assert_eq!(summary.objects, 4);
+    assert_eq!((summary.objects, summary.deleted), (4, 4));
     assert_eq!(
         store.names(),
         [
@@ -196,7 +196,7 @@ async fn a_dry_run_counts_without_deleting() -> Result<()> {
     history(&store, false);
     let before = store.names();
     let summary = sweep(&store, SystemTime::now() - 30 * DAY, true).await?;
-    assert_eq!(summary.objects, 4);
+    assert_eq!((summary.objects, summary.deleted), (4, 0));
     assert_eq!(store.names(), before);
     assert!(store.deleted.lock().unwrap().is_empty());
     Ok(())

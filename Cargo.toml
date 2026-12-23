@@ -28,6 +28,7 @@ clap = { version = "4", features = ["derive", "env"] }
 tempfile = "3"
 axum = { version = "0.8", features = ["http2"] }
 bytes = "1"
+xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 yawc = { version = "0.5", default-features = false, features = ["axum"] }
 crc32c = "0.6"
 http-body = "1"
@@ -49,8 +50,10 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }
+socket2 = { version = "0.6", features = ["all"] }
 serde_yaml = "0.9"
 google-cloud-storage = "=1.20.0"
+google-cloud-gax = "1.15.0"
 google-cloud-auth = "1.15.0"
 google-cloud-pubsub = "1.6.0"
 anyhow = "1.0.104"
@@ -78,8 +81,13 @@ rmcp = { version = "3.9.0", features = ["transport-streamable-http-server"] }
 tower = { version = "0.5", features = ["util"] }
 serde_urlencoded = "0.7"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+ext4-view = { version = "1", features = ["std"] }
 command-fds = { version = "0.3.3", features = ["tokio"] }
-nix = { version = "0.31", features = ["fs", "process", "resource"] }
+nix = { version = "0.31", features = ["fs", "inotify", "mman", "mount", "poll", "process", "reboot", "resource", "signal", "socket", "time", "uio", "user"] }
+zstd = "0.13"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+vsock = "0.5.5"
 
 [build-dependencies]
 protoc-bin-vendored = "3"

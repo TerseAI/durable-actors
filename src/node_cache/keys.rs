@@ -25,11 +25,19 @@ pub(super) struct HostTokens {
 
 impl HostTokens {
     pub fn load(config: VerifierConfig) -> Arc<Self> {
-        let tokens = Arc::new(Self {
-            verifier: RwLock::new(None),
-        });
+        let tokens = Self::unloaded();
         tokio::spawn(refresh(Arc::downgrade(&tokens), config));
         tokens
+    }
+
+    pub fn unloaded() -> Arc<Self> {
+        Arc::new(Self {
+            verifier: RwLock::new(None),
+        })
+    }
+
+    pub fn set(&self, verifier: ActorJwtVerifier) {
+        *self.verifier.write().unwrap() = Some(verifier);
     }
 
     pub fn fixed(verifier: ActorJwtVerifier) -> Arc<Self> {
@@ -57,7 +65,7 @@ async fn refresh(tokens: Weak<HostTokens>, config: VerifierConfig) {
         };
         let delay = match fetched {
             Ok(verifier) => {
-                *tokens.verifier.write().unwrap() = Some(verifier);
+                tokens.set(verifier);
                 REFRESH_INTERVAL
             }
             Err(error) => {
@@ -70,7 +78,10 @@ async fn refresh(tokens: Weak<HostTokens>, config: VerifierConfig) {
     }
 }
 
-async fn fetch(http: &reqwest::Client, config: &VerifierConfig) -> Result<ActorJwtVerifier> {
+pub(super) async fn fetch(
+    http: &reqwest::Client,
+    config: &VerifierConfig,
+) -> Result<ActorJwtVerifier> {
     let keys = http
         .get(&config.jwks_url)
         .timeout(Duration::from_secs(10))

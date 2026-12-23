@@ -271,11 +271,17 @@ struct ReleasedLeases(std::sync::Mutex<Vec<(ActorKey, HostId, String)>>);
 
 #[async_trait]
 impl AbandonedLeases for ReleasedLeases {
-    async fn release(&self, actor: &ActorKey, host: &HostId, session_id: &str) -> Result<()> {
+    async fn release(
+        &self,
+        actor: &ActorKey,
+        host: &HostId,
+        session_id: Option<&str>,
+    ) -> Result<()> {
+        let session = session_id.unwrap_or_default().to_owned();
         self.0
             .lock()
             .unwrap()
-            .push((actor.clone(), host.clone(), session_id.to_owned()));
+            .push((actor.clone(), host.clone(), session));
         Ok(())
     }
 }
@@ -337,6 +343,8 @@ impl LocalFixture {
             session_id: format!("session-{id}"),
             host_token: "unused".into(),
             slot_token: None,
+            preferred_node: None,
+            reserve_cpu: false,
             jwt_public_keys: "unused".into(),
             otlp_endpoint: None,
             control_plane_url: "http://127.0.0.1:7100".into(),
@@ -347,6 +355,7 @@ impl LocalFixture {
             actor_entrypoint: None,
             secret_refs: vec![],
             host_idle_timeout_ms: 300_000,
+            host_request_timeout_ms: None,
         }
     }
 
@@ -442,6 +451,8 @@ async fn shutdown_rejects_new_hosts_before_starting_a_process() -> Result<()> {
         session_id: "session".into(),
         host_token: "unused".into(),
         slot_token: None,
+        preferred_node: None,
+        reserve_cpu: false,
         jwt_public_keys: "unused".into(),
         otlp_endpoint: None,
         control_plane_url: "http://127.0.0.1:7100".into(),
@@ -452,6 +463,7 @@ async fn shutdown_rejects_new_hosts_before_starting_a_process() -> Result<()> {
         actor_entrypoint: None,
         secret_refs: vec![],
         host_idle_timeout_ms: 300_000,
+        host_request_timeout_ms: None,
     };
     assert_eq!(
         host_environment(&request, &directory).get("DURABLE_ACTORS_LOG_MODE"),

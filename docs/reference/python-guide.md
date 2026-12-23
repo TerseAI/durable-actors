@@ -1,5 +1,7 @@
 # Python guide
 
+Python actors run on the `gke` and `modal` providers only. The `firecracker` provider rejects Python deployments.
+
 ## Before you start
 
 Install Python 3.11+ and uv. The CLI installs its matching native runtime through a platform wheel for Linux or macOS, on x64 or ARM64.
@@ -346,3 +348,5 @@ class BankAccount(Actor):
 ```
 
 `cpu` and `memory_mib` are requests; `cpu_limit` and `memory_limit_mib` cap them and must be at least the request. An omitted limit inherits the server default, which may leave CPU uncapped, and is raised to fit your request. The server rejects deployments outside its configured range. Actors without `@compute` resources start on prewarmed sandboxes, as do sizes the server keeps a spare tier for; other sizes start a new sandbox.
+
+`request_timeout_ms` limits each call, WebSocket event and alarm, from 1000 to 900000 ms (the default). A call past its limit fails with the code `timed_out`, and the next call starts the actor again from its saved state.

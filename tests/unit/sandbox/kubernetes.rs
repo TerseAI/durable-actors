@@ -18,6 +18,7 @@ fn customer_pod_enforces_isolation_and_allows_node_scale_down() -> Result<()> {
             memory_mib: 4096,
             memory_limit_mib: Some(4096),
         },
+        placement: None,
     };
     let pod = spare_pod(
         &request,
@@ -605,6 +606,7 @@ fn spare_request(name: &str) -> CreateSpareRequest {
         image_ref: "runtime@sha256:abc".into(),
         canonical_region: "north-america-west".into(),
         resources: ResourceLimits::default(),
+        placement: None,
     }
 }
 
