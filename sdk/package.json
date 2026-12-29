@@ -109,7 +109,7 @@
         "import-meta-resolve": "^4.2.0",
         "open": "^10.2.0",
         "prettier": "^3.9.6",
-        "tar": "^7.5.22",
+        "tar": "^8.2.3",
         "typescript": "~5.9.3",
         "typescript-json-schema": "^0.68.0",
         "validate-npm-package-name": "^6.0.2",
