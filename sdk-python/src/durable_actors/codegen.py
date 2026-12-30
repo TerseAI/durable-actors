@@ -108,7 +108,7 @@ def generate_models(actor: Document) -> tuple[str, dict[str, str], list[str]]:
     )
     if not isinstance(source, str):
         raise ValueError("expected a single generated models module")
-    source = compatible_aliases(omittable_fields(source))
+    source = python_patterns(compatible_aliases(omittable_fields(source)))
     models = [
         node.name
         for node in ast.parse(source).body
@@ -740,6 +740,40 @@ def compatible_aliases(source: str) -> str:
             ),
         )
     return ast.unparse(ast.fix_missing_locations(tree)) + "\n"
+
+
+def python_patterns(source: str) -> str:
+    # Pydantic validates compiled patterns with Python's re, which supports look-around.
+    tree = ast.parse(source)
+    patterns = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.keyword)
+        and node.arg == "pattern"
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+        and not rust_pattern(node.value.value)
+    ]
+    if not patterns:
+        return source
+    for node in patterns:
+        node.value = ast.Call(
+            func=ast.Attribute(value=ast.Name(id="_re", ctx=ast.Load()), attr="compile"),
+            args=[node.value],
+            keywords=[],
+        )
+    tree.body.insert(1, ast.Import(names=[ast.alias(name="re", asname="_re")]))
+    return ast.unparse(ast.fix_missing_locations(tree)) + "\n"
+
+
+def rust_pattern(pattern: str) -> bool:
+    from pydantic_core import SchemaError, SchemaValidator, core_schema
+
+    try:
+        SchemaValidator(core_schema.str_schema(pattern=pattern))
+    except SchemaError:
+        return False
+    return True
 
 
 def mark_omittable(value: Any, definitions: Document) -> None:

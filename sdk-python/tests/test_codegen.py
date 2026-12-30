@@ -569,3 +569,103 @@ async def test_generated_async_client_invokes_and_decodes_shared_models(tmp_path
             result = await actor.echo(message)
     assert type(result) is generated.actors.Echo.Message
     assert result == message
+
+
+class DecimalCalls:
+    def __init__(self):
+        self.calls = []
+
+    def broadcast(self, actor_name, actor_id, message):
+        raise AssertionError("not used")
+
+    def prepare_websocket(self, actor_name, actor_id, metadata, *, home_region=None):
+        raise AssertionError("not used")
+
+    def invoke(self, actor_name, actor_id, method, args):
+        self.calls.append(args)
+        return args[0]
+
+
+def decimal_actors():
+    from decimal import Decimal
+    from typing import Annotated
+
+    from pydantic import BaseModel, ConfigDict, Field
+
+    from durable_actors import Actor, persisted
+
+    class Price(BaseModel):
+        amount: Decimal
+
+    class Code(BaseModel):
+        model_config = ConfigDict(regex_engine="python-re")
+        value: Annotated[str, Field(pattern=r"^(?=.*\d)[a-z0-9]+$")]
+
+    class Ledger(Actor):
+        total: Decimal = persisted(Decimal("0"))
+
+        def add(self, amount: Decimal) -> Decimal:
+            return amount
+
+        def price(self, value: Price) -> Price:
+            return value
+
+        def code(self, value: Code) -> Code:
+            return value
+
+    return Ledger
+
+
+def test_generated_client_imports_and_enforces_decimal_patterns(tmp_path, monkeypatch):
+    from pydantic import ValidationError
+
+    generate_client(public_contract([decimal_actors()]), tmp_path / "decimal_client")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    generated = importlib.import_module("decimal_client")
+    models = generated.actors.Ledger
+    client = models.get("one", DecimalCalls())
+    assert client.add("1.50") == "1.50"
+    assert client.price(models.PriceInput(amount="-2.5")).amount == "-2.5"
+    assert models.State(total="3").total == "3"
+    for invalid in ("abc", "1.2.3", "", "-"):
+        with pytest.raises(ValidationError):
+            client.add(invalid)
+        with pytest.raises(ValidationError):
+            models.PriceInput(amount=invalid)
+    assert client.code(models.Code(value="ab1")).value == "ab1"
+    with pytest.raises(ValidationError):
+        models.Code(value="abc")
+
+
+async def test_generated_async_client_accepts_decimal_arguments(tmp_path, monkeypatch):
+    from pydantic import ValidationError
+
+    generate_client(public_contract([decimal_actors()]), tmp_path / "async_decimal_client")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    generated = importlib.import_module("async_decimal_client")
+
+    class Calls(DecimalCalls):
+        async def invoke(self, actor_name, actor_id, method, args):
+            return args[0]
+
+    client = generated.async_actors.Ledger.get("one", Calls())
+    assert await client.add("1.50") == "1.50"
+    with pytest.raises(ValidationError):
+        await client.add("abc")
+
+
+def test_generated_patterns_accepted_by_default_engine_stay_plain_strings(tmp_path):
+    from typing import Annotated
+
+    from pydantic import Field
+
+    from durable_actors import Actor
+
+    class Plain(Actor):
+        def echo(self, value: Annotated[str, Field(pattern=r"^[a-z]+$")]) -> str:
+            return value
+
+    generate_client(public_contract([Plain]), tmp_path / "plain_client")
+    source = (tmp_path / "plain_client/_plain_models.py").read_text()
+    assert "pattern='^[a-z]+$'" in source
+    assert "re.compile" not in source and "import re" not in source
