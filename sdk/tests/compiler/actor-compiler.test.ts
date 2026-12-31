@@ -91,6 +91,37 @@ test("emittable fields must be public persisted fields with one emission annotat
     }
 })
 
+test("compiles projects that rely on ambient @types and deprecated options", async () => {
+    const root = await createProject()
+    try {
+        const ambient = path.join(root, "node_modules/@types/ambient")
+        await mkdir(ambient, { recursive: true })
+        await writeFile(path.join(ambient, "index.d.ts"), "declare const ambientLimit: number")
+        await writeFile(
+            path.join(root, "tsconfig.json"),
+            JSON.stringify({
+                compilerOptions: {
+                    target: "ES2022",
+                    module: "NodeNext",
+                    strict: true,
+                    baseUrl: ".",
+                    typeRoots: ["node_modules/@types"]
+                }
+            })
+        )
+        const entrypoint = path.join(root, "src/actors.ts")
+        await writeFile(
+            entrypoint,
+            `import { Actor } from "durable-actors"
+            export class Room extends Actor { async read(): Promise<number> { return ambientLimit } }`
+        )
+        const contract = new ActorCompiler().compileContract(entrypoint)
+        assert.equal(contract.actors[0].actorName, "Room")
+    } finally {
+        await rm(root, { recursive: true, force: true })
+    }
+})
+
 test("accepts mapped object types and still rejects symbol keys", async () => {
     const root = await createProject()
     try {
