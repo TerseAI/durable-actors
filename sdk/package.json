@@ -87,18 +87,18 @@
         "LICENSE.md"
     ],
     "scripts": {
-        "build": "bun run --bun build:observer && bun run --bun build:client && tsc -p tsconfig.build.json && bun run --bun build:declarations && bun scripts/build-template.mjs",
+        "build": "bun run --bun build:observer && bun run --bun build:client && bun node_modules/@typescript/native/bin/tsc -p tsconfig.build.json && bun run --bun build:libraries && bun scripts/build-template.mjs",
         "check": "bun run --bun format:check && bun run --bun test && bun run --bun package:check",
         "clean": "rm -rf dist .test-dist",
         "package:check": "bun test --timeout 60000 tests/scripts/codegen-api.test.mjs tests/scripts/build-artifact.test.mjs tests/scripts/standalone-client.test.mjs tests/scripts/host-runtime.test.mjs",
         "prepack": "bun run --bun clean && bun run --bun build && bun run --bun package:check",
-        "test": "bun run --bun clean && bun run --bun build && bun tests/prepare.mjs && tsc -p tsconfig.test.json && bun test --parallel --timeout 60000 ./.test-dist/tests",
+        "test": "bun run --bun clean && bun run --bun build && bun tests/prepare.mjs && bun node_modules/@typescript/native/bin/tsc -p tsconfig.test.json && bun test --parallel --timeout 60000 ./.test-dist/tests",
         "format": "prettier --config ../.prettierrc --write \"src/**/*.ts\" \"tests/**/*.ts\" \"scripts/*.mjs\" \"tests/**/*.mjs\"",
         "format:check": "prettier --config ../.prettierrc --check \"src/**/*.ts\" \"tests/**/*.ts\" \"scripts/*.mjs\" \"tests/**/*.mjs\"",
         "build:observer": "bun run --bun --cwd ../packages/observer-ui build",
         "docs": "typedoc --options typedoc.json",
         "build:client": "bun scripts/build-client-runtime.mjs",
-        "build:declarations": "bun scripts/build-declaration-compiler.mjs"
+        "build:libraries": "bun scripts/bundle-compiler-libraries.mjs"
     },
     "dependencies": {
         "@types/json-schema": "^7.0.15",
@@ -110,8 +110,7 @@
         "open": "^10.2.0",
         "prettier": "^3.9.6",
         "tar": "^7.5.22",
-        "typescript": "~5.9.3",
-        "typescript-json-schema": "^0.68.0",
+        "typescript": "~6.0.3",
         "validate-npm-package-name": "^6.0.2",
         "vite": "^8.3.0",
         "ws": "^8.18.3",
@@ -129,9 +128,11 @@
         "@types/node": "^22.0.0",
         "@types/validate-npm-package-name": "^4.0.2",
         "@types/ws": "^8.18.1",
+        "@typescript/native": "npm:typescript@~7.1.2",
         "drizzle-orm": "0.45.4",
         "dts-bundle-generator": "9.5.1",
         "typedoc": "^0.28.20",
-        "typedoc-plugin-missing-exports": "^4.1.4"
+        "typedoc-plugin-missing-exports": "^4.1.4",
+        "typescript-json-schema": "^0.68.0"
     }
 }

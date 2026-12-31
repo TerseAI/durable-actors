@@ -47,7 +47,7 @@ class KernelRandom {
     #replaceWebCrypto(): void {
         const prototype = Object.getPrototypeOf(crypto) as Crypto
         const validated = prototype.getRandomValues
-        prototype.getRandomValues = <T extends ArrayBufferView>(array: T): T =>
+        prototype.getRandomValues = <T extends ArrayBufferView<ArrayBuffer>>(array: T): T =>
             this.#fill(validated.call(crypto, array) as T)
         prototype.randomUUID = () => this.#uuid()
     }

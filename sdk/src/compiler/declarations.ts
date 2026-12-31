@@ -108,6 +108,7 @@ function writeBundleConfig(
                 module: "NodeNext",
                 strict: true,
                 skipLibCheck: true,
+                ignoreDeprecations: "6.0",
                 baseUrl: options.baseUrl ?? options.pathsBasePath,
                 paths: options.paths,
                 exactOptionalPropertyTypes: options.exactOptionalPropertyTypes ?? false,

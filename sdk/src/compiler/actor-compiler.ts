@@ -162,7 +162,10 @@ class ActorCompiler {
             module: ts.ModuleKind.NodeNext,
             strict: true,
             skipLibCheck: true,
+            // TypeScript 6 stopped including every @types package by default.
+            types: ["*"],
             ...configured,
+            ignoreDeprecations: "6.0",
             allowJs: true,
             checkJs: false,
             noEmit: true
