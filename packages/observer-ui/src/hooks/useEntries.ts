@@ -40,8 +40,13 @@ export function useEntries(baseUrl: string, timeWindow: TimeWindow, filter: Entr
         if (pages && last?.nextCursor && last.records.length === 0) void setSize(pages.length + 1)
     }, [pages, last, setSize])
     const loaded = pages ? [...(streamed ?? []), ...pages.flatMap(page => page.records.map(toEntry)), ...lifecycle] : null
+    // A live window's drawn end can lag newly received events until the next clock tick.
     return {
-        entries: loaded && newestFirst(loaded.filter(entry => shownBy(entry, filter) && (cutoffMs === null || entry.atMs >= cutoffMs))),
+        entries:
+            loaded &&
+            newestFirst(
+                loaded.filter(entry => shownBy(entry, filter) && entry.atMs >= timeWindow.fromMs && (timeWindow.live || entry.atMs <= timeWindow.toMs) && (cutoffMs === null || entry.atMs >= cutoffMs))
+            ),
         hasOlder: Boolean(last?.nextCursor),
         loadingOlder: Boolean(pages && history.size > pages.length && (!history.error || history.isValidating)),
         // After a failed page, asking for one past the loaded pages retries it instead of skipping ahead.
